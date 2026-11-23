@@ -44,3 +44,5 @@ vendor/
 /face_worker/__pycache__/
 /face_worker/*.pyc
 
+/phone_worker/models/
+/phone_worker/outputs/

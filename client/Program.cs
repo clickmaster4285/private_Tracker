@@ -332,6 +332,7 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
     {
         EnvLoader.Load();
         client.Core.FaceVerifyYield.Set("soft_lock");
+        client.Core.FaceCameraHandoff.Clear(); // a crashed earlier check must not keep the camera away
         // Preload CPU onnxruntime.dll (+ CRT) before any ORT type touch.
         client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
         client.Services.FaceVerify.FaceVerifyAppKiller.StartIfEnabled();
@@ -346,6 +347,7 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
     {
         client.Services.FaceVerify.FaceVerifyAppKiller.Stop();
         client.Core.FaceVerifyYield.Clear();
+        client.Core.FaceCameraHandoff.Clear(); // tracker takes the camera back
         try { faceMutex.ReleaseMutex(); } catch { /* ignore */ }
         try { faceMutex.Dispose(); } catch { /* ignore */ }
     }

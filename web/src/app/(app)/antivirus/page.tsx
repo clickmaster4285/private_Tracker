@@ -261,8 +261,8 @@ function HowItWorks() {
 
 function AntivirusInner() {
   const [filters, setFilters] = useUrlQueryState(
-    { search: {}, health: {} },
-    { search: '', health: '' },
+    { search: {}, health: {}, history: {} },
+    { search: '', health: '', history: '' },
     { debounceMs: 300 },
   );
 
@@ -272,6 +272,7 @@ function AntivirusInner() {
       antivirusApi.listStatus({
         search: filters.search || undefined,
         health: filters.health || undefined,
+        history: filters.history === '1' ? '1' : undefined,
         page: pageParam,
         perPage: PER_PAGE,
       }),
@@ -360,6 +361,17 @@ function AntivirusInner() {
             {c.label} {counts ? `(${c.count(counts)})` : ''}
           </button>
         ))}
+        <label
+          className="ml-auto inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none"
+          title="Also list earlier installs / reinstalls of the same PC (normally only its newest report is shown)"
+        >
+          <input
+            type="checkbox"
+            checked={filters.history === '1'}
+            onChange={(e) => setFilters({ history: e.target.checked ? '1' : '' })}
+          />
+          Show old installs
+        </label>
       </div>
 
       {query.isLoading && (

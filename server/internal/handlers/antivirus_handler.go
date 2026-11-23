@@ -52,6 +52,7 @@ func (h *AntivirusHandler) ListStatus(c echo.Context) error {
 	resp, err := h.svc.ListStatus(c.Request().Context(), repository.AntivirusListFilter{
 		Search:  c.QueryParam("search"),
 		Health:  c.QueryParam("health"),
+		History: c.QueryParam("history") == "1" || c.QueryParam("history") == "true",
 		Page:    page,
 		PerPage: perPage,
 	})

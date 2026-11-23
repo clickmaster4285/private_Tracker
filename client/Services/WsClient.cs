@@ -65,8 +65,9 @@ public sealed class WsClient : BackgroundService
         var backoffSec = Math.Max(1, _config.WsReconnectBaseSec);
         while (!stoppingToken.IsCancellationRequested)
         {
-            // Soft-lock / update priority: park reconnect so we do not burn CPU/network mid-verify.
-            if (UpdatePriority.ShouldYield || FaceVerifyYield.ShouldYield)
+            // Soft-lock: park reconnect mid-verify. A pending update keeps presence up so the
+            // employee stays "Online" (and live stream reachable) until the install restarts us.
+            if (FaceVerifyYield.ShouldYield)
             {
                 try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
                 catch (OperationCanceledException) { break; }

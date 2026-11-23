@@ -72,7 +72,9 @@ public sealed class LiveStreamClient : BackgroundService
             try { employee = await _store.GetEmployeeInfoAsync(stoppingToken); }
             catch (Exception ex) { _logger.LogDebug(ex, "LiveStreamClient: employee lookup failed"); }
 
-            if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield)
+            // A pending update does NOT stop the live stream (it is light next to the download);
+            // only the install itself restarts the tracker. Soft-lock still parks it.
+            if (client.Core.FaceVerifyYield.ShouldYield)
             {
                 _capture.SetStreamActive(false);
                 try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }

@@ -16,8 +16,10 @@ namespace client.Services;
 /// sensor LED remain ON for the shift duration, providing continuous presence awareness
 /// and feeding real-time webcam frames into live-stream WebRTC viewers.
 ///
-/// Yields immediately when soft-lock (<see cref="FaceVerifyYield"/>) runs so face-unlock
-/// has exclusive camera access. Turns off when the employee is outside their shift, logs out,
+/// It is the single camera owner: every frame is also published to shared memory
+/// (<see cref="WebcamSharedMemory"/>) so the face check reads it without opening the camera.
+/// It releases the camera only for a silent update or when the face check asks for it
+/// directly (<see cref="FaceCameraHandoff"/>, fallback when shared frames are unavailable). Turns off when the employee is outside their shift, logs out,
 /// or during application shutdown.
 /// </summary>
 public sealed class WebcamCaptureService : BackgroundService
@@ -27,6 +29,8 @@ public sealed class WebcamCaptureService : BackgroundService
     private readonly ILogger<WebcamCaptureService> _logger;
 
     private VideoCapture? _cam;
+    private WebcamSharedMemoryWriter? _shmWriter;
+    private int _consecutiveReadFails;
     private volatile bool _isWebcamActive;
     private volatile bool _isWebcamAvailable;
     private readonly object _frameGate = new();
@@ -105,11 +109,16 @@ public sealed class WebcamCaptureService : BackgroundService
 
         while (!ct.IsCancellationRequested)
         {
-            // 1. Yield check: if soft-lock face verify is active, release camera immediately
-            if (FaceVerifyYield.ShouldYield || UpdatePriority.ShouldYield)
+            // 1. Camera hand-off to the face check (fallback when shared frames are unavailable).
+            // FaceVerifyYield is intentionally NOT a camera kill trigger anymore because
+            // the soft-lock process consumes frames from shared memory without opening the camera.
+            // Also release it when the face check could not use shared frames and asked for
+            // the camera directly (FaceCameraHandoff) — otherwise both would fight for it.
+            // A pending update keeps the camera on (the install restarts the tracker anyway).
+            if (FaceCameraHandoff.IsRequested)
             {
                 if (_isWebcamActive)
-                    CloseCamera("yield_requested");
+                    CloseCamera("face_check_direct_camera");
                 try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
                 continue;
             }
@@ -154,10 +163,14 @@ public sealed class WebcamCaptureService : BackgroundService
 
             if (!inShift)
             {
-                if (_isWebcamActive)
-                    CloseCamera("outside_shift");
-                try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { break; }
-                continue;
+                // Soft-lock face verification actively needs the camera even before shift unlock
+                if (!FaceVerifyYield.ShouldYield)
+                {
+                    if (_isWebcamActive)
+                        CloseCamera("outside_shift");
+                    try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { break; }
+                    continue;
+                }
             }
 
             // 4. Employee is logged in according to shift -> Webcam must remain ON!
@@ -166,7 +179,7 @@ public sealed class WebcamCaptureService : BackgroundService
                 if (!TryOpenCamera())
                 {
                     // Camera not available or unplugged; wait before retry
-                    try { await Task.Delay(10000, ct); } catch (OperationCanceledException) { break; }
+                    try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; }
                     continue;
                 }
             }
@@ -236,10 +249,10 @@ public sealed class WebcamCaptureService : BackgroundService
 
         while (!ct.IsCancellationRequested && _cam != null && _cam.IsOpened())
         {
-            // Yield check
-            if (FaceVerifyYield.ShouldYield || UpdatePriority.ShouldYield)
+            // Yield: silent update, or the face check asked for the camera directly.
+            if (FaceCameraHandoff.IsRequested)
             {
-                CloseCamera("yield_requested");
+                CloseCamera("face_check_direct_camera");
                 return;
             }
 
@@ -255,16 +268,17 @@ public sealed class WebcamCaptureService : BackgroundService
                     return;
                 }
 
-                // 24/7 mode (ALPHA_WEBCAM_ALWAYS_ON): no shift check.
-                var decision = _config.WebcamAlwaysOn
-                    ? null
-                    : ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow,
-                        (await ShiftSource.LoadAsync(employeeId, _config, ct)).Schedule, _config.FaceShiftEarlyMinutes);
-                if (decision != null && !decision.Allowed)
+                // 24/7 mode (ALPHA_WEBCAM_ALWAYS_ON) or active soft-lock verification: keep camera active.
+                if (!_config.WebcamAlwaysOn && !FaceVerifyYield.ShouldYield)
                 {
-                    _logger.LogInformation("WebcamCaptureService: shift ended for {EmpId} — turning off webcam", employeeId);
-                    CloseCamera("shift_ended");
-                    return;
+                    var decision = ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow,
+                        (await ShiftSource.LoadAsync(employeeId, _config, ct)).Schedule, _config.FaceShiftEarlyMinutes);
+                    if (decision != null && !decision.Allowed)
+                    {
+                        _logger.LogInformation("WebcamCaptureService: shift ended for {EmpId} — turning off webcam", employeeId);
+                        CloseCamera("shift_ended");
+                        return;
+                    }
                 }
             }
 
@@ -274,13 +288,34 @@ public sealed class WebcamCaptureService : BackgroundService
             {
                 if (!_cam.Read(frame) || frame.Empty())
                 {
-                    _logger.LogWarning("WebcamCaptureService: failed to read frame (webcam disconnected?)");
-                    CloseCamera("frame_read_failed");
-                    await Task.Delay(3000, ct);
-                    return;
+                    _consecutiveReadFails++;
+                    if (_consecutiveReadFails >= 5)
+                    {
+                        _logger.LogWarning("WebcamCaptureService: 5 consecutive frame read failures — reopening camera");
+                        CloseCamera("frame_read_failed");
+                        await Task.Delay(1000, ct);
+                        return;
+                    }
+                    await Task.Delay(30, ct);
+                    continue;
+                }
+                _consecutiveReadFails = 0;
+
+                // 1. Publish to Shared Memory for out-of-process consumers (e.g. --face-verify)
+                // Writes raw BGR frame from OpenCV in < 0.1ms without converting to BGRA first.
+                _shmWriter ??= new WebcamSharedMemoryWriter();
+                if (!_shmWriter.IsReady)
+                {
+                    // Mapping could not be created (rare): retry on a later frame, never crash capture.
+                    _shmWriter.Dispose();
+                    _shmWriter = null;
+                }
+                else
+                {
+                    _shmWriter.WriteFrame(frame.Width, frame.Height, frame.Data, (int)frame.Step(), isBgra: false);
                 }
 
-                // Convert BGR (camera native) to BGRA (ScreenFrame / VP8 encoder format)
+                // 2. Convert BGR (camera native) to BGRA (ScreenFrame / VP8 encoder format)
                 Cv2.CvtColor(frame, bgra, ColorConversionCodes.BGR2BGRA);
                 var w = bgra.Width;
                 var h = bgra.Height;
@@ -311,7 +346,7 @@ public sealed class WebcamCaptureService : BackgroundService
             {
                 _logger.LogWarning(ex, "WebcamCaptureService: exception in capture loop");
                 CloseCamera("capture_exception");
-                await Task.Delay(3000, ct);
+                await Task.Delay(1000, ct);
                 return;
             }
 
@@ -332,6 +367,8 @@ public sealed class WebcamCaptureService : BackgroundService
         }
 
         _isWebcamActive = false;
+        _shmWriter?.Dispose();
+        _shmWriter = null;
 
         if (_cam != null)
         {

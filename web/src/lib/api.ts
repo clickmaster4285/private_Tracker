@@ -2501,7 +2501,8 @@ export interface AntivirusCommandListResponse {
 }
 
 export const antivirusApi = {
-  listStatus: (params?: { search?: string; health?: string; page?: number; perPage?: number }) =>
+  /** history=1 lists every old install too (default: newest report per PC only). */
+  listStatus: (params?: { search?: string; health?: string; history?: string; page?: number; perPage?: number }) =>
     request<AntivirusStatusListResponse>('/antivirus/status', {
       params: params as Record<string, string | number | undefined>,
     }),
