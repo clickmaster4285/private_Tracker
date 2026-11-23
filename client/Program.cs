@@ -95,6 +95,18 @@ if (args.Contains("--print-config"))
     return;
 }
 
+// Headless ScreenGuard check on still images (parity with the Python handover).
+if (args.Contains("--screenguard-identity"))
+{
+    EnvLoader.Load();
+    Environment.Exit(client.Services.ScreenGuard.ScreenGuardCli.RunIdentity(args));
+}
+if (args.Contains("--screenguard-analyze"))
+{
+    EnvLoader.Load();
+    Environment.Exit(client.Services.ScreenGuard.ScreenGuardCli.Run(args));
+}
+
 // Headless Linux capture smoke: portal ScreenCast → framed BGRA. Exits 0 after
 // N frames (default 15) or 1 on timeout/error. Wayland may show a Share dialog
 // once; restore token is persisted under ~/.local/share/alpha-ai-tracker/.
@@ -316,6 +328,34 @@ if (args.Contains("--managed-launch") && !args.Contains("--background"))
 
 // Windows face soft-locker (spawned after login / session restore).
 // Sibling mutex; no tracker host; WinForms UI (not Avalonia). Soft-lock ≠ Winlogon.
+// ScreenGuard capture lock window (launched by the tracker; closes only after an admin unlock).
+if (args.Contains("--screenguard-lock"))
+{
+    client.Services.CliConsole.DetachForGui();
+    if (!OperatingSystem.IsWindows())
+        return;
+    if (SingleInstanceService.TryAcquire(client.Services.ScreenGuard.ScreenGuardLock.MutexName, out var sgLockMutex)
+        != SingleInstanceService.Acquire.Acquired || sgLockMutex == null)
+    {
+        try { sgLockMutex?.Dispose(); } catch { /* ignore */ }
+        return;
+    }
+    try
+    {
+        if (client.Services.ScreenGuard.ScreenGuardLock.IsLocked)
+        {
+#if FACE_WINFORMS_LOCKER
+            client.Services.ScreenGuard.WinForms.ScreenGuardLockHost.Run();
+#endif
+        }
+    }
+    finally
+    {
+        try { sgLockMutex.Dispose(); } catch { /* ignore */ }
+    }
+    return;
+}
+
 if (args.Contains("--face-verify") && !args.Contains("--background"))
 {
     client.Services.CliConsole.DetachForGui();
@@ -709,6 +749,16 @@ if (!isProtectedUninstall && !isRemoveAccount)
     builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.WebcamCaptureService>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.ScreenCaptureService>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.LiveStreamClient>());
+}
+
+// ScreenGuard: phone-capture detection + P01 face session on the shift webcam frames
+// (reads WebcamCaptureService in-process; models downloaded from the API; events synced).
+builder.Services.AddSingleton<client.Services.ScreenGuard.ScreenGuardService>();
+builder.Services.AddSingleton<client.Services.ScreenGuard.ScreenGuardSyncWorker>();
+if (!isProtectedUninstall && !isRemoveAccount)
+{
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.ScreenGuard.ScreenGuardService>());
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.ScreenGuard.ScreenGuardSyncWorker>());
 }
 
 // Offline-first screenshots: capture (local WebP) + sync (upload then delete).

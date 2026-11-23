@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -237,6 +239,19 @@ func main() {
 	}
 	screenshotHandler := handlers.NewScreenshotHandler(screenshotService)
 
+	screenGuardService := services.NewScreenGuardService(
+		repository.NewScreenGuardRepo(pool), cfg.ScreenGuard.MediaDir, cfg.ScreenGuard.ModelsDir, cfg.ScreenGuard.MaxSnapshotBytes,
+	)
+	if err := os.MkdirAll(screenGuardService.MediaDir(), 0o755); err != nil {
+		log.Printf("[server] WARNING: could not create screen guard dir %s: %v", screenGuardService.MediaDir(), err)
+	}
+	if models := screenGuardService.Models(); len(models) < 6 {
+		log.Printf("[server] WARNING: screen guard models incomplete in %s (%d found) — PCs cannot start ScreenGuard until they are there", cfg.ScreenGuard.ModelsDir, len(models))
+	} else {
+		log.Printf("[server] screen guard: %d models in %s, snapshots in %s", len(models), cfg.ScreenGuard.ModelsDir, screenGuardService.MediaDir())
+	}
+	screenGuardHandler := handlers.NewScreenGuardHandler(screenGuardService)
+
 	faceRepo := repository.NewFaceRepo(pool)
 	faceService := services.NewFaceService(
 		faceRepo, employeeRepo, cfg.Face.Dir, cfg.Face.MaxUploadBytes, cfg.Face.MaxFilesPerJob,
@@ -340,7 +355,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler)
 
 	// ────────────────
 	// Graceful Shutdown
@@ -348,8 +363,10 @@ func main() {
 	go func() {
 		addr := cfg.ServerAddr()
 		log.Printf("[server] listening on http://%s", addr)
-		if err := e.Start(addr); err != nil {
-			log.Printf("[server] server stopped: %v", err)
+		if err := e.Start(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Port taken (e.g. an older API still running) or bad address: exit loudly instead of
+			// idling forever while the old process keeps serving stale code.
+			log.Fatalf("[server] cannot listen on %s: %v — is another alpha-ai-server already running? stop it and start again", addr, err)
 		}
 	}()
 

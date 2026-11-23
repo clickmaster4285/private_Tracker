@@ -12,6 +12,7 @@ import {
   Minimize2,
   Camera,
   Columns2,
+  ScanEye,
 } from 'lucide-react';
 import type { LiveStreamEmployee } from '@/lib/api';
 import { useLiveStreamSocket } from '@/lib/useLiveStreamSocket';
@@ -20,6 +21,11 @@ import { useVideoFps } from '@/hooks/use-video-fps';
 function isSplitMonitor(name: string): boolean {
   const n = name.toLowerCase();
   return n.includes('screen + webcam') || n.includes('screen+webcam') || n.includes('split');
+}
+
+/** Webcam with the live ScreenGuard detection drawn on it (phone / P01 boxes, alert banner). */
+function isGuardMonitor(name: string): boolean {
+  return name.toLowerCase().includes('screenguard');
 }
 
 function isWebcamOnlyMonitor(name: string): boolean {
@@ -45,14 +51,17 @@ export function LiveStreamWatchTile({
 
   const splitMonitor = socket.monitors.find((m) => isSplitMonitor(m.name));
   const webcamMonitor = socket.monitors.find((m) => isWebcamOnlyMonitor(m.name));
+  const guardMonitor = socket.monitors.find((m) => isGuardMonitor(m.name));
   const screenMonitors = socket.monitors.filter(
-    (m) => !isSplitMonitor(m.name) && !isWebcamOnlyMonitor(m.name)
+    (m) => !isSplitMonitor(m.name) && !isWebcamOnlyMonitor(m.name) && !isGuardMonitor(m.name)
   );
   const isSplitSelected =
     splitMonitor != null && socket.selectedMonitor === splitMonitor.index;
   const isWebcamSelected =
     webcamMonitor != null && socket.selectedMonitor === webcamMonitor.index;
-  const isScreenSelected = !isSplitSelected && !isWebcamSelected;
+  const isGuardSelected =
+    guardMonitor != null && socket.selectedMonitor === guardMonitor.index;
+  const isScreenSelected = !isSplitSelected && !isWebcamSelected && !isGuardSelected;
 
   // ontrack alone is not enough (SFU empty track → black + — FPS). LIVE only
   // when decoded FPS is measured.
@@ -87,7 +96,15 @@ export function LiveStreamWatchTile({
     }
   }, []);
 
-  const liveBadge = isSplitSelected ? (
+  const liveBadge = isGuardSelected ? (
+    <span
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-600/90 text-white text-[10px] font-medium"
+      title="Live ScreenGuard detection on the webcam"
+    >
+      <ScanEye className="w-2.5 h-2.5" />
+      LIVE GUARD
+    </span>
+  ) : isSplitSelected ? (
     <span
       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-600/90 text-white text-[10px] font-medium"
       title="Watching screen with webcam inset"
@@ -152,7 +169,7 @@ export function LiveStreamWatchTile({
           >
             {emp &&
               socket.clientConnected &&
-              (splitMonitor != null || webcamMonitor != null) && (
+              (splitMonitor != null || webcamMonitor != null || guardMonitor != null) && (
                 <div
                   className="flex items-center rounded bg-black/70 border border-white/20 p-0.5"
                   role="group"
@@ -188,6 +205,22 @@ export function LiveStreamWatchTile({
                     >
                       <Camera className="w-3 h-3" />
                       <span>Cam</span>
+                    </button>
+                  )}
+                  {guardMonitor != null && (
+                    <button
+                      type="button"
+                      onClick={() => socket.selectMonitor(guardMonitor.index)}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                        isGuardSelected
+                          ? 'bg-amber-600 text-white font-semibold shadow-sm'
+                          : 'text-white/70 hover:text-white hover:bg-white/10'
+                      }`}
+                      title="Live ScreenGuard detection: phone boxes, P01 face, alert banner on the webcam"
+                      aria-pressed={isGuardSelected}
+                    >
+                      <ScanEye className="w-3 h-3" />
+                      <span>Guard</span>
                     </button>
                   )}
                   <button
@@ -230,6 +263,7 @@ export function LiveStreamWatchTile({
               socket.clientConnected &&
               splitMonitor == null &&
               webcamMonitor == null &&
+              guardMonitor == null &&
               socket.monitors.length > 1 && (
                 <select
                   value={socket.selectedMonitor}

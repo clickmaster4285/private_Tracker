@@ -46,6 +46,9 @@ type Config struct {
 	// Screenshots configures offline-first WebP storage (no retention purge yet).
 	Screenshots ScreenshotsConfig
 
+	// ScreenGuard: ONNX models served to PCs + alert snapshot storage.
+	ScreenGuard ScreenGuardConfig
+
 	// Face configures biometric enrollment media + FaceWorker shared secret.
 	Face FaceConfig
 
@@ -74,12 +77,20 @@ type FaceConfig struct {
 	BuffaloRecPackagePath string
 }
 
+// ScreenGuardConfig: models served at GET /screen-guard/models (the PC runs the flow) and
+// the alert snapshot folder media/screen_guard/{emp}/{yyyy}/{MM}/{dd}/{id}.jpg.
+type ScreenGuardConfig struct {
+	ModelsDir        string
+	MediaDir         string
+	MaxSnapshotBytes int64
+}
+
 // ScreenshotsConfig points at media/screenshots/{emp}/{yyyy}/{MM}/{dd}/….
 type ScreenshotsConfig struct {
-	Dir              string
-	MaxUploadBytes   int64
-	UploadRPS        float64
-	UploadBurst      int
+	Dir            string
+	MaxUploadBytes int64
+	UploadRPS      float64
+	UploadBurst    int
 }
 
 // ScaleConfig controls rate limits, sync admission, Asynq workers, and Redis cache TTLs.
@@ -277,18 +288,24 @@ func Load() (*Config, error) {
 			DownloadRetryAfterSec:  getEnvInt("RELEASE_DOWNLOAD_RETRY_AFTER_SEC", 60),
 		},
 
+		ScreenGuard: ScreenGuardConfig{
+			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "phone_worker/screenguard/models")),
+			MediaDir:         strings.TrimSpace(getEnv("SCREEN_GUARD_MEDIA_DIR", "media/screen_guard")),
+			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
+		},
+
 		Screenshots: ScreenshotsConfig{
 			Dir:            strings.TrimSpace(getEnv("SCREENSHOTS_DIR", "media/screenshots")),
 			MaxUploadBytes: getEnvInt64("SCREENSHOTS_MAX_UPLOAD_BYTES", 2<<20),
 		},
 
 		Face: FaceConfig{
-			Dir:                strings.TrimSpace(getEnv("FACE_MEDIA_DIR", "media/faces")),
-			MaxUploadBytes:     getEnvInt64("FACE_MAX_UPLOAD_BYTES", 3<<20),
-			MaxFilesPerJob:     getEnvInt("FACE_MAX_FILES_PER_JOB", 16),
-			WorkerAPIKey:       strings.TrimSpace(getEnv("FACE_WORKER_API_KEY", "")),
-			WorkerURL:          strings.TrimRight(strings.TrimSpace(getEnv("FACE_WORKER_URL", "http://127.0.0.1:8010")), "/"),
-			EmbeddingKeySecret: strings.TrimSpace(getEnv("FACE_EMBEDDING_KEY", "")),
+			Dir:                   strings.TrimSpace(getEnv("FACE_MEDIA_DIR", "media/faces")),
+			MaxUploadBytes:        getEnvInt64("FACE_MAX_UPLOAD_BYTES", 3<<20),
+			MaxFilesPerJob:        getEnvInt("FACE_MAX_FILES_PER_JOB", 16),
+			WorkerAPIKey:          strings.TrimSpace(getEnv("FACE_WORKER_API_KEY", "")),
+			WorkerURL:             strings.TrimRight(strings.TrimSpace(getEnv("FACE_WORKER_URL", "http://127.0.0.1:8010")), "/"),
+			EmbeddingKeySecret:    strings.TrimSpace(getEnv("FACE_EMBEDDING_KEY", "")),
 			ModelsDir:             strings.TrimSpace(getEnv("FACE_MODELS_DIR", "face_worker/models")),
 			BuffaloDetPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_DET_ONNX", "face_worker/models/det_10g.onnx")),
 			BuffaloRecPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_REC_ONNX", "face_worker/models/w600k_r50.onnx")),

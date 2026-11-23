@@ -84,16 +84,21 @@ public sealed class ScreenCaptureService : BackgroundService
     private int _webcamMonitorIndex = -1;
     /// <summary>Virtual target: left = primary screen, right = webcam (one WebRTC track).</summary>
     private int _splitMonitorIndex = -1;
+    /// <summary>Virtual target: webcam with the live ScreenGuard detection drawn on it.</summary>
+    private int _guardMonitorIndex = -1;
+    private readonly client.Services.ScreenGuard.ScreenGuardService? _screenGuard;
     private int _primaryScreenIndex;
 
     public ScreenCaptureService(
         AppConfig config,
         ILogger<ScreenCaptureService> logger,
-        WebcamCaptureService? webcam = null)
+        WebcamCaptureService? webcam = null,
+        client.Services.ScreenGuard.ScreenGuardService? screenGuard = null)
     {
         _config = config;
         _logger = logger;
         _webcam = webcam;
+        _screenGuard = screenGuard;
         StreamAvailable = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
         if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
             RefreshMonitors();
@@ -288,7 +293,8 @@ public sealed class ScreenCaptureService : BackgroundService
     {
         try
         {
-            var value = _selectedIndex == _splitMonitorIndex && _splitMonitorIndex >= 0 ? "split"
+            var value = _selectedIndex == _guardMonitorIndex && _guardMonitorIndex >= 0 ? "guard"
+                : _selectedIndex == _splitMonitorIndex && _splitMonitorIndex >= 0 ? "split"
                 : _selectedIndex == _webcamMonitorIndex && _webcamMonitorIndex >= 0 ? "webcam"
                 : $"screen:{_selectedIndex}";
             var path = LastSourcePath();
@@ -607,6 +613,7 @@ public sealed class ScreenCaptureService : BackgroundService
 
         _webcamMonitorIndex = -1;
         _splitMonitorIndex = -1;
+        _guardMonitorIndex = -1;
         if (OperatingSystem.IsWindows() && _config.WebcamEnabled && (_webcam == null || _webcam.IsAvailable || _webcam.IsActive || OperatingSystem.IsWindows()))
         {
             var webIdx = _monitors.Count;
@@ -637,6 +644,22 @@ public sealed class ScreenCaptureService : BackgroundService
                 IsPrimary = false,
             });
             _boundsByIndex.Add(new Rectangle(0, 0, splitW, splitH));
+
+            // Live ScreenGuard view: webcam + latest detection overlay (boxes, P01, alert banner).
+            if (_screenGuard is not null && _config.ScreenGuardEnabled)
+            {
+                var guardIdx = _monitors.Count;
+                _guardMonitorIndex = guardIdx;
+                _monitors.Add(new StreamMonitorInfo
+                {
+                    Index = guardIdx,
+                    Name = "ScreenGuard Detection",
+                    Width = camW,
+                    Height = camH,
+                    IsPrimary = false,
+                });
+                _boundsByIndex.Add(new Rectangle(0, 0, camW, camH));
+            }
         }
 
         if (_selectedIndex < 0 || _selectedIndex >= _monitors.Count)
@@ -647,10 +670,12 @@ public sealed class ScreenCaptureService : BackgroundService
             if (src.StartsWith("screen:", StringComparison.Ordinal)
                 && int.TryParse(src.AsSpan(7), out var screenIdx)
                 && screenIdx >= 0 && screenIdx < _monitors.Count
-                && screenIdx != _webcamMonitorIndex && screenIdx != _splitMonitorIndex)
+                && screenIdx != _webcamMonitorIndex && screenIdx != _splitMonitorIndex && screenIdx != _guardMonitorIndex)
                 _selectedIndex = screenIdx;
             else if (_splitMonitorIndex >= 0 && (src == "split" || src == "dual" || src == "both"))
                 _selectedIndex = _splitMonitorIndex;
+            else if (_guardMonitorIndex >= 0 && src == "guard")
+                _selectedIndex = _guardMonitorIndex;
             else if (_webcamMonitorIndex >= 0 && src == "webcam")
                 _selectedIndex = _webcamMonitorIndex;
             else
@@ -750,6 +775,13 @@ public sealed class ScreenCaptureService : BackgroundService
         lock (_monitorGate)
         {
             var sel = forceIndex ?? _selectedIndex;
+            if (_guardMonitorIndex >= 0 && sel == _guardMonitorIndex)
+            {
+                var guardFrame = _screenGuard?.GetLiveFrame();
+                if (guardFrame != null)
+                    return guardFrame;
+                return CreateCameraOfflinePlaceholder(maxWidthNow);
+            }
             if (_webcamMonitorIndex >= 0 && sel == _webcamMonitorIndex)
             {
                 var camFrame = _webcam?.GetLatestFrame(maxWidthNow);
@@ -768,7 +800,7 @@ public sealed class ScreenCaptureService : BackgroundService
                 primaryBounds = Rectangle.Empty;
                 for (var i = 0; i < _monitors.Count && i < _boundsByIndex.Count; i++)
                 {
-                    if (i == _webcamMonitorIndex || i == _splitMonitorIndex)
+                    if (i == _webcamMonitorIndex || i == _splitMonitorIndex || i == _guardMonitorIndex)
                         continue;
                     if (_monitors[i].IsPrimary || primaryBounds.IsEmpty)
                         primaryBounds = _boundsByIndex[i];

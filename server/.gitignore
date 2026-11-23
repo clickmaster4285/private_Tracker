@@ -45,4 +45,6 @@ vendor/
 /face_worker/*.pyc
 
 /phone_worker/models/
+/phone_worker/screenguard/models/
+/phone_worker/**/__pycache__/
 /phone_worker/outputs/

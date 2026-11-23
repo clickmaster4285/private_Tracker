@@ -1654,6 +1654,94 @@ export const screenshotsApi = {
 };
 
 // ──────────────────────────
+// ScreenGuard (phone-capture detection + P01 face session)
+// ──────────────────────────
+
+export type ScreenGuardEventType =
+  | 'SESSION_START'
+  | 'PERSON_ENTER'
+  | 'PERSON_ABSENT'
+  | 'PERSON_RETURN'
+  | 'CAPTURE_ALERT'
+  | 'SESSION_END';
+
+export interface ScreenGuardEvent {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  machineId: string;
+  sessionId: string;
+  eventType: ScreenGuardEventType;
+  personId: string;
+  occurredAt: string;
+  frontS: number | null;
+  presentTotalS: number;
+  absentTotalS: number;
+  captureProb: number | null;
+  payload: Record<string, unknown>;
+  snapshotBytes: number;
+  hasSnapshot: boolean;
+  syncedAt: string;
+}
+
+export interface ScreenGuardSummary {
+  alerts: number;
+  sessions: number;
+  employees: number;
+  presentTotalS: number;
+  absentTotalS: number;
+  lastAlertAt: string | null;
+  maxCaptureProb: number;
+}
+
+export interface ScreenGuardFilter {
+  employeeId?: string;
+  /** Comma list of event types (e.g. CAPTURE_ALERT). */
+  type?: string;
+  /** YYYY-MM-DD or RFC3339. */
+  from?: string;
+  to?: string;
+}
+
+export const screenGuardApi = {
+  list: (params: ScreenGuardFilter & { cursor?: string; limit?: number }) =>
+    request<{ data: ScreenGuardEvent[]; nextCursor: string; hasMore: boolean }>('/screen-guard/events', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  summary: (params: ScreenGuardFilter) =>
+    request<ScreenGuardSummary>('/screen-guard/summary', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  /** Absolute path for <img src> through the Next rewrite (cookies included). */
+  snapshotSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/snapshot`,
+  /** PCs locked by a capture alert (status=active: still locked; all: history). */
+  locks: (params: { status?: 'active' | 'all'; employeeId?: string; limit?: number }) =>
+    request<{ data: ScreenGuardLock[] }>('/screen-guard/locks', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  /** Admin unlock: the PC removes its lock screen within a few seconds. */
+  unlock: (id: number, note?: string) =>
+    request<{ unlocked: boolean; id: number }>(`/screen-guard/locks/${id}/unlock`, {
+      method: 'POST',
+      body: JSON.stringify({ note: note ?? '' }),
+    }),
+};
+
+export interface ScreenGuardLock {
+  id: number;
+  eventId: string;
+  employeeId: string;
+  employeeName: string;
+  machineId: string;
+  lockedAt: string;
+  captureProb: number | null;
+  unlockedAt: string | null;
+  unlockedBy: string;
+  unlockNote: string;
+  hasSnapshot: boolean;
+}
+
+// ──────────────────────────
 // Dashboard summary (home)
 // ──────────────────────────
 

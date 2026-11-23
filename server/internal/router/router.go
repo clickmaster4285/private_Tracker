@@ -41,6 +41,7 @@ func Setup(
 	screenshotHandler *handlers.ScreenshotHandler,
 	faceHandler *handlers.FaceHandler,
 	antivirusHandler *handlers.AntivirusHandler,
+	screenGuardHandler *handlers.ScreenGuardHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -193,6 +194,14 @@ func Setup(
 	// Offline-first screenshots upload (DeviceAuth) — separate RL so bursts do not starve sync.
 	if screenshotHandler != nil {
 		syncGroup.POST("/screenshots/upload", screenshotHandler.Upload, screenshotRL.Middleware(byIP))
+	}
+
+	// ScreenGuard (DeviceAuth): model manifest + download, event / alert-snapshot upload.
+	if screenGuardHandler != nil {
+		syncGroup.GET("/screen-guard/models", screenGuardHandler.ListModels)
+		syncGroup.GET("/screen-guard/models/:name", screenGuardHandler.DownloadModel)
+		syncGroup.POST("/screen-guard/events/upload", screenGuardHandler.Upload, screenshotRL.Middleware(byIP))
+		syncGroup.GET("/screen-guard/lock/:eventId", screenGuardHandler.LockStatus)
 	}
 
 	// ─────────────────────────────
@@ -433,5 +442,14 @@ func Setup(
 	if screenshotHandler != nil {
 		protected.GET("/screenshots", screenshotHandler.List)
 		protected.GET("/screenshots/:id/image", screenshotHandler.Image)
+	}
+
+	// ScreenGuard admin (JWT): alerts + presence timeline, roll-up, snapshot image.
+	if screenGuardHandler != nil {
+		protected.GET("/screen-guard/events", screenGuardHandler.List)
+		protected.GET("/screen-guard/summary", screenGuardHandler.Summary)
+		protected.GET("/screen-guard/events/:id/snapshot", screenGuardHandler.Snapshot)
+		protected.GET("/screen-guard/locks", screenGuardHandler.ListLocks)
+		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)
 	}
 }

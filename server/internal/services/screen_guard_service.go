@@ -1,0 +1,207 @@
+package services
+
+import (
+	"bytes"
+	"encoding/json"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/alpha-ai-tracker/server/internal/repository"
+)
+
+// ScreenGuardModelNames is the allowlist served to PCs (DeviceAuth). The PC runs ONNX only.
+var ScreenGuardModelNames = []string{
+	"face_detection_yunet_2023mar.onnx",
+	"face_recognition_sface_2021dec.onnx",
+	"stage1_yolo_best.onnx",
+	"yolo11n-pose.onnx",
+	"yolo11x.onnx",
+	"stage3_fusion.onnx",
+	"stage3_config.json",
+}
+
+var ScreenGuardEventTypes = map[string]bool{
+	"SESSION_START": true, "PERSON_ENTER": true, "PERSON_ABSENT": true,
+	"PERSON_RETURN": true, "CAPTURE_ALERT": true, "SESSION_END": true,
+}
+
+// ScreenGuardModel is one manifest entry.
+type ScreenGuardModel struct {
+	Name    string    `json:"name"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modTime"`
+}
+
+type ScreenGuardService struct {
+	repo         *repository.ScreenGuardRepo
+	mediaDir     string
+	modelsDir    string
+	maxSnapBytes int64
+}
+
+func NewScreenGuardService(repo *repository.ScreenGuardRepo, mediaDir, modelsDir string, maxSnapBytes int64) *ScreenGuardService {
+	if maxSnapBytes <= 0 {
+		maxSnapBytes = 2 << 20
+	}
+	abs, err := filepath.Abs(mediaDir)
+	if err == nil {
+		mediaDir = abs
+	}
+	return &ScreenGuardService{repo: repo, mediaDir: mediaDir, modelsDir: modelsDir, maxSnapBytes: maxSnapBytes}
+}
+
+func (s *ScreenGuardService) MediaDir() string    { return s.mediaDir }
+func (s *ScreenGuardService) ModelsDir() string   { return s.modelsDir }
+func (s *ScreenGuardService) MaxSnapBytes() int64 { return s.maxSnapBytes }
+
+// resolveModel finds an allowlisted model in the models dir (flat or the handover onnx/ layout).
+func (s *ScreenGuardService) resolveModel(name string) string {
+	ok := false
+	for _, n := range ScreenGuardModelNames {
+		if n == name {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return ""
+	}
+	for _, dir := range s.modelDirs() {
+		for _, p := range []string{filepath.Join(dir, name), filepath.Join(dir, "onnx", name)} {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// modelDirs: the configured dir as given (relative to the working dir), then relative to the
+// server folder next to bin\ — the API finds its models however it was started.
+func (s *ScreenGuardService) modelDirs() []string {
+	dirs := []string{s.modelsDir}
+	if !filepath.IsAbs(s.modelsDir) {
+		if exe, err := os.Executable(); err == nil {
+			base := filepath.Dir(filepath.Dir(exe)) // …/server/bin/x.exe → …/server
+			dirs = append(dirs, filepath.Join(base, s.modelsDir), filepath.Join(filepath.Dir(exe), s.modelsDir))
+		}
+	}
+	return dirs
+}
+
+// Models lists every allowlisted model present on this API host.
+func (s *ScreenGuardService) Models() []ScreenGuardModel {
+	out := []ScreenGuardModel{}
+	for _, n := range ScreenGuardModelNames {
+		if p := s.resolveModel(n); p != "" {
+			if st, err := os.Stat(p); err == nil {
+				out = append(out, ScreenGuardModel{Name: n, Size: st.Size(), ModTime: st.ModTime().UTC()})
+			}
+		}
+	}
+	return out
+}
+
+// ModelPath returns the on-disk path of an allowlisted model ("" when missing / not allowed).
+func (s *ScreenGuardService) ModelPath(name string) string { return s.resolveModel(name) }
+
+// Save stores one uploaded event (+ optional JPEG snapshot). Replays return replay=true.
+func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuardEvent, snapshot []byte) (replay bool, err error) {
+	if existing, err := s.repo.Get(ctx, ev.ID); err != nil {
+		return false, err
+	} else if existing != nil {
+		if existing.EmployeeID != ev.EmployeeID {
+			return false, errors.New("event id belongs to another employee")
+		}
+		return true, nil
+	}
+
+	if len(snapshot) > 0 {
+		if int64(len(snapshot)) > s.maxSnapBytes {
+			return false, fmt.Errorf("snapshot too large (max %d bytes)", s.maxSnapBytes)
+		}
+		if !bytes.HasPrefix(snapshot, []byte{0xFF, 0xD8, 0xFF}) {
+			return false, errors.New("snapshot must be a JPEG")
+		}
+		t := ev.OccurredAt.UTC()
+		rel := filepath.ToSlash(filepath.Join(ev.EmployeeID, t.Format("2006"), t.Format("01"), t.Format("02"), ev.ID+".jpg"))
+		abs := filepath.Join(s.mediaDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return false, err
+		}
+		tmp := abs + ".tmp"
+		if err := os.WriteFile(tmp, snapshot, 0o644); err != nil {
+			return false, err
+		}
+		if err := os.Rename(tmp, abs); err != nil {
+			_ = os.Remove(tmp)
+			return false, err
+		}
+		ev.SnapshotRelPath = rel
+		ev.SnapshotBytes = len(snapshot)
+	}
+
+	inserted, err := s.repo.Insert(ctx, ev)
+	if err != nil {
+		return false, err
+	}
+	// The PC locked its screen for this alert: record the lock so an admin can unlock it.
+	if ev.EventType == "CAPTURE_ALERT" && payloadFlag(ev.Payload, "lock") {
+		if err := s.repo.CreateLock(ctx, ev); err != nil {
+			return false, err
+		}
+	}
+	return !inserted, nil
+}
+
+func (s *ScreenGuardService) Get(ctx context.Context, id string) (*repository.ScreenGuardEvent, error) {
+	return s.repo.Get(ctx, id)
+}
+
+func (s *ScreenGuardService) List(ctx context.Context, f repository.ScreenGuardListFilter) ([]repository.ScreenGuardEvent, error) {
+	return s.repo.List(ctx, f)
+}
+
+func (s *ScreenGuardService) Summary(ctx context.Context, f repository.ScreenGuardListFilter) (*repository.ScreenGuardSummary, error) {
+	return s.repo.Summary(ctx, f)
+}
+
+// SnapshotPath resolves a stored snapshot, refusing anything outside the media dir.
+func (s *ScreenGuardService) SnapshotPath(rel string) (string, error) {
+	if rel == "" {
+		return "", errors.New("no snapshot")
+	}
+	abs := filepath.Join(s.mediaDir, filepath.FromSlash(rel))
+	if !strings.HasPrefix(filepath.Clean(abs), filepath.Clean(s.mediaDir)+string(filepath.Separator)) {
+		return "", errors.New("invalid path")
+	}
+	return abs, nil
+}
+
+// ── Lock-on-capture ──
+
+func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string) (*repository.ScreenGuardLock, error) {
+	return s.repo.GetLockByEvent(ctx, eventID)
+}
+
+func (s *ScreenGuardService) ListLocks(ctx context.Context, activeOnly bool, employeeID string, limit int) ([]repository.ScreenGuardLock, error) {
+	return s.repo.ListLocks(ctx, activeOnly, employeeID, limit)
+}
+
+func (s *ScreenGuardService) Unlock(ctx context.Context, id int64, userID, note string) (bool, error) {
+	return s.repo.Unlock(ctx, id, userID, note)
+}
+
+func payloadFlag(payload json.RawMessage, key string) bool {
+	var m map[string]any
+	if len(payload) == 0 || json.Unmarshal(payload, &m) != nil {
+		return false
+	}
+	v, ok := m[key].(bool)
+	return ok && v
+}

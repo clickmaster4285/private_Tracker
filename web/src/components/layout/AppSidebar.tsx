@@ -378,6 +378,11 @@ const navSections: NavSection[] = [
             path: "/antivirus",
             module: "antivirus",
           },
+          {
+            label: "Screen Capture Guard",
+            path: "/screen-guard",
+            module: "screen-guard",
+          },
         ],
       },
       {

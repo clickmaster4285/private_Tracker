@@ -3,6 +3,75 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-23: **ScreenGuard lock-on-capture — only an admin can unlock (3.0.32, client + server + web).**
+> The first capture alert while unlocked writes LocalAppData `screenguard\lock.json` (alert id, employee,
+> time) and starts `client.exe --screenguard-lock` (per-session mutex): WinForms topmost borderless window on
+> every monitor ("SCREEN CAPTURE DETECTED … Only an administrator can unlock this PC"), refuses close /
+> Alt+F4, re-activates every 400 ms; works offline. `ScreenGuardService` relaunches the window while the file
+> exists (kill / restart / re-login) and polls DeviceAuth `GET /screen-guard/lock/:eventId` every 5 s
+> (`pending` until the alert uploads, `locked`, `unlocked`); on `unlocked` it deletes the file and the window
+> closes. The alert carries `payload.lock=true`; its upload creates the row in migration **081**
+> `screen_guard_locks` (unique `event_id`). Admin: JWT `GET /screen-guard/locks?status=active|all`,
+> `POST /screen-guard/locks/:id/unlock {note}` (unlocked_by = user). Web `/screen-guard` **Locked PCs** panel
+> (snapshot, time, capture %, Unlock with note; 10 s refresh). Switch `ALPHA_SCREENGUARD_LOCK_ON_ALERT`
+> (default true). Lab-tested window: stays up, refuses close, single instance, closes ≤ 2 s after unlock.
+> Limit: application window like the face soft-lock (not the secure desktop; Ctrl+Alt+Del still exists —
+> the lock returns on sign-in). Restart API (**081**); rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **ScreenGuard P01 = the logged-in employee's login face (3.0.32, client).** P01 is no
+> longer "the first big face": at each session start `ScreenGuardService` reads the employee's enrolled
+> login templates from LocalAppData `faceiometric.db` (`FaceBiometricStore.GetTemplatesAsync`, model
+> `buffalo-l-w600k-r50`, 512-D, DPAPI) and the face branch embeds webcam faces with the face lock's own
+> `face\models\w600k_r50.onnx` (YuNet landmarks → ArcFace 5-point LMEDS align → RGB (x−127.5)/127.5 →
+> L2). Only a face with cosine ≥ `ALPHA_SCREENGUARD_LOGIN_FACE_THRESHOLD` (0.45) to a template is P01
+> (person id = employee id); templates stay fixed (no drift to a coworker). No templates / no model →
+> old first-face SFace behaviour. Status `identity_source` = `login_face` | `first_face`. Check
+> `client.exe --screenguard-identity`: same photo face-lock vs ScreenGuard cosine 0.96–0.975; same
+> person cross-photo 0.63–0.79; different people 0.02–0.08. Switch `ALPHA_SCREENGUARD_USE_LOGIN_FACE`
+> (default true). **Alert hold is time-based:** the Python 3-frame streak assumed GPU speed (≈0.5 s); on a
+> CPU PC (1.5–2 s per analysed frame) it meant holding the phone ~6 s, so real captures never alerted.
+> Frames needed = ceil(`ALPHA_SCREENGUARD_ALERT_HOLD_SEC` (1.0) / max(frame spacing, inference time)),
+> capped at STREAK_ON (3). Every uploaded event now carries `payload.stats` (frames, secPerFrame, inferMs,
+> framesWithPhone, safeDeskRest, safeEarCall, passive, active, alerts, maxCaptureProb, lastPhoneAt,
+> identity) for remote diagnosis. **CPU (lab i5-6500, 4 cores: client.exe 74 % of the CPU, stream fps 9→7):**
+> ORT intra/inter-op spinning off; the Stage 1–3 phone pipeline runs only when the picture changes (max
+> 16×12-cell grey diff ≥ `ALPHA_SCREENGUARD_MOTION_THRESHOLD`=10), while a phone is in view / alerting, or every
+> `ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC`=5; face/presence still every frame; ScreenGuard rests so it computes at
+> most `ALPHA_SCREENGUARD_MAX_CPU_DUTY`=0.5 of the time; OpenCV threads `ALPHA_SCREENGUARD_OPENCV_THREADS`=1.
+> Alert timing uses phone-check frames only. Bench (still scene 20 frames + phone 3): 1781→310 ms/frame,
+> CPU 77.8→29.8 s, phone still caught at once. Stats add `captureRuns`/`captureSkipped`/`phoneCheckMs`.
+> Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **ScreenGuard — phone-capture detection + P01 face session on the shift webcam
+> (3.0.31, client + server + web).** The handover pipeline (`server/phone_worker`, Python) is ported
+> to C# and runs on each employee PC (`client/Services/ScreenGuard/`) — no Python on the PC, no
+> frames to the server. It reads the frames `WebcamCaptureService` already captures (no second
+> camera open) at `ALPHA_SCREENGUARD_FPS`: **face branch** YuNet (OpenCvSharp) + SFace (ORT, own
+> alignCrop) locks P01, PRESENT/ABSENT with 1.5 s grace, re-ID cosine ≥ 0.34; **capture branch**
+> Stage 1 YOLO (face+phone) + YOLO pose (+ optional COCO yolo11x) → Stage 2 desk-rest / ear-call
+> rules → Stage 3 fusion (224 crop + 14 body measurements) → p ≥ 0.50 for 3 frames = alert; overlay,
+> rate-limited snapshot, pre/post alert clip, optional session video; session folder
+> (`events.jsonl`, `session_segments.csv`, `alerts_log.csv`, `session_summary.json`) under
+> LocalAppData `AlphaAITracker\screenguard\sessions\` (pruned after 7 days). Session = one webcam
+> run (ends after 60 s without frames / employee change / tracker stop). Parity with the Python ONNX
+> backend on 14 dataset images: identical phones, Stage 2/3 outcomes, p_capture (Δ 0.000000) and
+> PRESENT/ABSENT timeline, with and without COCO. CPU cost: Stage 1 YOLO11m ≈ 0.8–1.5 s/frame
+> (2 ORT threads) — same as Python on CPU. **Sync:** each event is queued in `pending\` and sent via
+> DeviceAuth multipart `POST /screen-guard/events/upload` (event JSON + alert JPEG), deleted only on
+> `accepted`. **Models:** DeviceAuth `GET /screen-guard/models` (manifest) + `/screen-guard/models/:name`
+> from `SCREEN_GUARD_MODELS_DIR` (default `phone_worker/screenguard/models`, git-ignored); the PC
+> re-downloads a file when its size changes. **Server:** migration **080** `screen_guard_events`
+> (client UUID id, idempotent), snapshots in `SCREEN_GUARD_MEDIA_DIR`; JWT `GET /screen-guard/events`
+> (cursor), `/screen-guard/summary`, `/screen-guard/events/:id/snapshot`; RBAC `screen-guard` under
+> Security & DLP. **Web:** `/screen-guard` (tiles, alert snapshot grid + dialog, presence timeline,
+> URL filters, infinite scroll). Headless check: `client.exe --screenguard-analyze <modelsDir>
+> <out.jsonl> <images…>`. Env `ALPHA_SCREENGUARD_*` (client), `SCREEN_GUARD_*` (server). Tests
+> `ScreenGuardFlowTests`. **Live view:** the tracker adds a virtual stream source **"ScreenGuard Detection"**
+> (webcam at stream FPS with the latest detection redrawn: P01 box + front time, phone boxes
+> CAPTURE/PASSIVE/SAFE, pose, PRESENT/ABSENT/ALERT banner, "detection Ns ago"); `/live-stream` tile button
+> **Guard** (`LIVE GUARD` badge); `/screen-guard` → **Watch live detection**. Restart API (**080**); rebuild
+> Windows Setup (re-bake `config.enc`).
+>
 > - 2026-11-21: **Live stream split view — half screen + half webcam (3.0.22, client + web).**
 > One WebRTC track composites primary desktop (left) and webcam (right) via virtual monitor
 > `"Screen + Webcam"`. Default `ALPHA_STREAM_DEFAULT_SOURCE=split`. Watch tile adds **Split** /
