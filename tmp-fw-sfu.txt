@@ -1,0 +1,11 @@
+
+
+DisplayName : Alpha AI Tracker SFU WebRTC UDP
+Enabled     : True
+Profile     : Any
+Direction   : Inbound
+Action      : Allow
+
+
+
+

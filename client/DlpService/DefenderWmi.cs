@@ -31,6 +31,8 @@ internal static class DefenderWmi
         public bool DisableCatchupQuickScan { get; init; }
         public bool DisableCatchupFullScan { get; init; }
         public bool CheckForSignaturesBeforeRunningScan { get; init; }
+        public bool ThrottleForScheduledScanOnly { get; init; }
+        public bool EnableLowCpuPriority { get; init; }
         public int MAPSReporting { get; init; }
         public int SubmitSamplesConsent { get; init; }
         public int CloudBlockLevel { get; init; }
@@ -80,6 +82,8 @@ internal static class DefenderWmi
             DisableCatchupQuickScan = B(mo, "DisableCatchupQuickScan"),
             DisableCatchupFullScan = B(mo, "DisableCatchupFullScan"),
             CheckForSignaturesBeforeRunningScan = B(mo, "CheckForSignaturesBeforeRunningScan"),
+            ThrottleForScheduledScanOnly = B(mo, "ThrottleForScheduledScanOnly"),
+            EnableLowCpuPriority = B(mo, "EnableLowCpuPriority"),
             MAPSReporting = I(mo, "MAPSReporting"),
             SubmitSamplesConsent = I(mo, "SubmitSamplesConsent"),
             CloudBlockLevel = I(mo, "CloudBlockLevel"),

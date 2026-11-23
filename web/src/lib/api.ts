@@ -1585,6 +1585,8 @@ export interface LiveStreamEmployee {
   streamAvailable: boolean;
   /** Live-stream WebRTC push signaling socket. */
   clientConnected: boolean;
+  /** Whether the desktop client has an active or detected webcam available. */
+  hasWebcam?: boolean;
 }
 
 export interface IceServerConfig {

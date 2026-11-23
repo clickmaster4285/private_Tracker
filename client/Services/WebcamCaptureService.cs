@@ -1,0 +1,371 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using client.Configuration;
+using client.Core;
+using client.Core.Abstractions;
+using client.Core.Models;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using OpenCvSharp;
+
+namespace client.Services;
+
+/// <summary>
+/// Keeps the employee's webcam active and capturing while they are logged in according
+/// to their shift (mirrored by ShiftSource / ShiftUnlockGate). The camera hardware and
+/// sensor LED remain ON for the shift duration, providing continuous presence awareness
+/// and feeding real-time webcam frames into live-stream WebRTC viewers.
+///
+/// Yields immediately when soft-lock (<see cref="FaceVerifyYield"/>) runs so face-unlock
+/// has exclusive camera access. Turns off when the employee is outside their shift, logs out,
+/// or during application shutdown.
+/// </summary>
+public sealed class WebcamCaptureService : BackgroundService
+{
+    private readonly ILogStore _store;
+    private readonly AppConfig _config;
+    private readonly ILogger<WebcamCaptureService> _logger;
+
+    private VideoCapture? _cam;
+    private volatile bool _isWebcamActive;
+    private volatile bool _isWebcamAvailable;
+    private readonly object _frameGate = new();
+    private ScreenFrame? _latestFrame;
+    private int _frameWidth = 640;
+    private int _frameHeight = 480;
+    private long _framesCaptured;
+    private string? _lastError;
+
+    public WebcamCaptureService(
+        ILogStore store,
+        AppConfig config,
+        ILogger<WebcamCaptureService> logger)
+    {
+        _store = store;
+        _config = config;
+        _logger = logger;
+    }
+
+    /// <summary>Whether a webcam device is detected and available.</summary>
+    public bool IsAvailable => _isWebcamAvailable;
+
+    /// <summary>Whether the camera is currently open and capturing frames.</summary>
+    public bool IsActive => _isWebcamActive;
+
+    public int FrameWidth => _frameWidth;
+    public int FrameHeight => _frameHeight;
+    public long FramesCaptured => Interlocked.Read(ref _framesCaptured);
+    public string? LastError => _lastError;
+
+    /// <summary>
+    /// Gets the most recent webcam frame formatted as BGRA for WebRTC encoding.
+    /// Returns null if the webcam is not capturing.
+    /// </summary>
+    public ScreenFrame? GetLatestFrame(int maxWidth = 0)
+    {
+        lock (_frameGate)
+        {
+            if (_latestFrame == null) return null;
+            // Native webcam is typically 640x480 or 1280x720. If maxWidth downscale is needed:
+            if (maxWidth > 0 && _latestFrame.Width > maxWidth)
+            {
+                var scale = (double)maxWidth / _latestFrame.Width;
+                var targetH = (int)(_latestFrame.Height * scale);
+                // Return original if scaling not feasible or small
+                return _latestFrame;
+            }
+            return _latestFrame;
+        }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            _logger.LogInformation("WebcamCaptureService parked: Windows-only feature");
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+            return;
+        }
+
+        if (client.Core.ClientProcessMode.ParkTrackingWork)
+        {
+            _logger.LogInformation("WebcamCaptureService parked (GUI agent)");
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+            return;
+        }
+
+        if (!_config.WebcamEnabled)
+        {
+            _logger.LogInformation("WebcamCaptureService parked (ALPHA_WEBCAM_ENABLED=false)");
+            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
+            return;
+        }
+
+        _logger.LogInformation("WebcamCaptureService started (fps={Fps})", _config.WebcamFps);
+
+        while (!ct.IsCancellationRequested)
+        {
+            // 1. Yield check: if soft-lock face verify is active, release camera immediately
+            if (FaceVerifyYield.ShouldYield || UpdatePriority.ShouldYield)
+            {
+                if (_isWebcamActive)
+                    CloseCamera("yield_requested");
+                try { await Task.Delay(500, ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            // 2. Check employee login
+            EmployeeInfo? emp = null;
+            try
+            {
+                emp = await _store.GetEmployeeInfoAsync(ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "WebcamCaptureService: employee info query failed");
+            }
+
+            if (emp == null || string.IsNullOrWhiteSpace(emp.EmployeeId))
+            {
+                if (_isWebcamActive)
+                    CloseCamera("no_employee_logged_in");
+                try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            // 3. Shift gate check: webcam only remains on while inside the employee's shift
+            var inShift = false;
+            if (_config.WebcamAlwaysOn)
+            {
+                inShift = true; // 24/7: on whenever an employee is logged in
+            }
+            else
+            try
+            {
+                var source = await ShiftSource.LoadAsync(emp.EmployeeId, _config, ct);
+                var decision = ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow, source.Schedule, _config.FaceShiftEarlyMinutes);
+                inShift = decision.Allowed;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "WebcamCaptureService: shift evaluation failed (defaulting to open)");
+                inShift = true; // fail-open on transient DB error
+            }
+
+            if (!inShift)
+            {
+                if (_isWebcamActive)
+                    CloseCamera("outside_shift");
+                try { await Task.Delay(5000, ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            // 4. Employee is logged in according to shift -> Webcam must remain ON!
+            if (_cam == null || !_cam.IsOpened())
+            {
+                if (!TryOpenCamera())
+                {
+                    // Camera not available or unplugged; wait before retry
+                    try { await Task.Delay(10000, ct); } catch (OperationCanceledException) { break; }
+                    continue;
+                }
+            }
+
+            // 5. Run active capture loop while conditions hold
+            await RunCaptureLoopAsync(emp.EmployeeId, ct);
+        }
+
+        CloseCamera("service_stopping");
+    }
+
+    private bool TryOpenCamera()
+    {
+        try
+        {
+            _cam?.Dispose();
+            _cam = new VideoCapture(0, VideoCaptureAPIs.DSHOW);
+            if (!_cam.IsOpened())
+            {
+                _cam.Dispose();
+                _cam = new VideoCapture(0);
+            }
+
+            if (_cam == null || !_cam.IsOpened())
+            {
+                _cam?.Dispose();
+                _cam = null;
+                _isWebcamActive = false;
+                _isWebcamAvailable = false;
+                _lastError = "Could not open webcam device 0";
+                return false;
+            }
+
+            // Set capture dimensions
+            _cam.Set(VideoCaptureProperties.FrameWidth, 640);
+            _cam.Set(VideoCaptureProperties.FrameHeight, 480);
+            TryBoostCameraLowLight(_cam);
+
+            _isWebcamAvailable = true;
+            _isWebcamActive = true;
+            _lastError = null;
+            _logger.LogInformation("WebcamCaptureService: webcam opened successfully (DirectShow 640x480)");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _cam?.Dispose();
+            _cam = null;
+            _isWebcamActive = false;
+            _isWebcamAvailable = false;
+            _lastError = ex.Message;
+            _logger.LogWarning(ex, "WebcamCaptureService: error opening webcam");
+            return false;
+        }
+    }
+
+    private async Task RunCaptureLoopAsync(string employeeId, CancellationToken ct)
+    {
+        var fps = Math.Clamp(_config.WebcamFps, 5, 30);
+        var delayMs = Math.Max(20, 1000 / fps);
+        var shiftRecheckInterval = 10_000L;
+        var nextShiftCheckAt = Environment.TickCount64 + shiftRecheckInterval;
+
+        using var frame = new Mat();
+        using var bgra = new Mat();
+        byte[]? bgraBuffer = null;
+
+        while (!ct.IsCancellationRequested && _cam != null && _cam.IsOpened())
+        {
+            // Yield check
+            if (FaceVerifyYield.ShouldYield || UpdatePriority.ShouldYield)
+            {
+                CloseCamera("yield_requested");
+                return;
+            }
+
+            // Periodic shift & session re-check
+            if (Environment.TickCount64 >= nextShiftCheckAt)
+            {
+                nextShiftCheckAt = Environment.TickCount64 + shiftRecheckInterval;
+
+                var curEmp = await _store.GetEmployeeInfoAsync(ct);
+                if (curEmp == null || curEmp.EmployeeId != employeeId)
+                {
+                    CloseCamera("employee_changed_or_signed_out");
+                    return;
+                }
+
+                // 24/7 mode (ALPHA_WEBCAM_ALWAYS_ON): no shift check.
+                var decision = _config.WebcamAlwaysOn
+                    ? null
+                    : ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow,
+                        (await ShiftSource.LoadAsync(employeeId, _config, ct)).Schedule, _config.FaceShiftEarlyMinutes);
+                if (decision != null && !decision.Allowed)
+                {
+                    _logger.LogInformation("WebcamCaptureService: shift ended for {EmpId} — turning off webcam", employeeId);
+                    CloseCamera("shift_ended");
+                    return;
+                }
+            }
+
+            var sw = Stopwatch.StartNew();
+
+            try
+            {
+                if (!_cam.Read(frame) || frame.Empty())
+                {
+                    _logger.LogWarning("WebcamCaptureService: failed to read frame (webcam disconnected?)");
+                    CloseCamera("frame_read_failed");
+                    await Task.Delay(3000, ct);
+                    return;
+                }
+
+                // Convert BGR (camera native) to BGRA (ScreenFrame / VP8 encoder format)
+                Cv2.CvtColor(frame, bgra, ColorConversionCodes.BGR2BGRA);
+                var w = bgra.Width;
+                var h = bgra.Height;
+                _frameWidth = w;
+                _frameHeight = h;
+
+                var byteCount = w * h * 4;
+                if (bgraBuffer == null || bgraBuffer.Length != byteCount)
+                    bgraBuffer = new byte[byteCount];
+
+                Marshal.Copy(bgra.Data, bgraBuffer, 0, byteCount);
+
+                var screenFrame = new ScreenFrame
+                {
+                    Bgra = bgraBuffer,
+                    Width = w,
+                    Height = h,
+                    TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                };
+
+                lock (_frameGate)
+                {
+                    _latestFrame = screenFrame;
+                }
+                Interlocked.Increment(ref _framesCaptured);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "WebcamCaptureService: exception in capture loop");
+                CloseCamera("capture_exception");
+                await Task.Delay(3000, ct);
+                return;
+            }
+
+            sw.Stop();
+            var remainingDelay = delayMs - (int)sw.ElapsedMilliseconds;
+            if (remainingDelay > 0)
+            {
+                try { await Task.Delay(remainingDelay, ct); } catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private void CloseCamera(string reason)
+    {
+        lock (_frameGate)
+        {
+            _latestFrame = null;
+        }
+
+        _isWebcamActive = false;
+
+        if (_cam != null)
+        {
+            try
+            {
+                _cam.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "WebcamCaptureService: exception disposing VideoCapture");
+            }
+            _cam = null;
+            _logger.LogInformation("WebcamCaptureService: webcam closed ({Reason})", reason);
+        }
+    }
+
+    public override void Dispose()
+    {
+        CloseCamera("service_disposed");
+        base.Dispose();
+    }
+
+    private static void TryBoostCameraLowLight(VideoCapture cam)
+    {
+        try
+        {
+            cam.Set(VideoCaptureProperties.AutoExposure, 0.75);
+            cam.Set(VideoCaptureProperties.Brightness, Math.Max(cam.Get(VideoCaptureProperties.Brightness), 0.55));
+            cam.Set(VideoCaptureProperties.Gain, Math.Max(cam.Get(VideoCaptureProperties.Gain), 0.4));
+            cam.Set(VideoCaptureProperties.Contrast, Math.Max(cam.Get(VideoCaptureProperties.Contrast), 0.45));
+        }
+        catch
+        {
+            // Ignore camera driver quirks
+        }
+    }
+}

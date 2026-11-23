@@ -521,8 +521,14 @@ public sealed class AntivirusGuardWorker : BackgroundService
         }
 
         // Full scan (weekly by default) takes priority over the quick scan when both are due.
-        if (_cfg.AvFullScanDays > 0 &&
-            (st.FullScanAt is null || now - st.FullScanAt.Value >= TimeSpan.FromDays(_cfg.AvFullScanDays)) &&
+        // It reads every file, so it only starts while nobody is signed in (between shifts /
+        // at night). If a PC never has such a gap, it runs anyway once 3 days overdue — still
+        // CPU-capped and low priority (see DefenderPlan scan_throttle_all / scan_low_priority).
+        var fullDue = _cfg.AvFullScanDays > 0 &&
+            (st.FullScanAt is null || now - st.FullScanAt.Value >= TimeSpan.FromDays(_cfg.AvFullScanDays));
+        var fullOverdue = fullDue &&
+            (st.FullScanAt is null || now - st.FullScanAt.Value >= TimeSpan.FromDays(_cfg.AvFullScanDays + 3));
+        if (fullDue && (fullOverdue || SessionGuardEnforcer.ActiveUserSessionIds().Count == 0) &&
             now - _lastFullScanAttempt >= TimeSpan.FromHours(12))
         {
             _lastFullScanAttempt = now;

@@ -10,10 +10,23 @@ import {
   X,
   Maximize2,
   Minimize2,
+  Camera,
+  Columns2,
 } from 'lucide-react';
 import type { LiveStreamEmployee } from '@/lib/api';
 import { useLiveStreamSocket } from '@/lib/useLiveStreamSocket';
 import { useVideoFps } from '@/hooks/use-video-fps';
+
+function isSplitMonitor(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.includes('screen + webcam') || n.includes('screen+webcam') || n.includes('split');
+}
+
+function isWebcamOnlyMonitor(name: string): boolean {
+  if (isSplitMonitor(name)) return false;
+  const n = name.toLowerCase();
+  return n.includes('webcam') || n.includes('camera');
+}
 
 export function LiveStreamWatchTile({
   emp,
@@ -29,6 +42,18 @@ export function LiveStreamWatchTile({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const socket = useLiveStreamSocket(employeeId, videoRef);
   const fps = useVideoFps(videoRef, socket.status === 'live');
+
+  const splitMonitor = socket.monitors.find((m) => isSplitMonitor(m.name));
+  const webcamMonitor = socket.monitors.find((m) => isWebcamOnlyMonitor(m.name));
+  const screenMonitors = socket.monitors.filter(
+    (m) => !isSplitMonitor(m.name) && !isWebcamOnlyMonitor(m.name)
+  );
+  const isSplitSelected =
+    splitMonitor != null && socket.selectedMonitor === splitMonitor.index;
+  const isWebcamSelected =
+    webcamMonitor != null && socket.selectedMonitor === webcamMonitor.index;
+  const isScreenSelected = !isSplitSelected && !isWebcamSelected;
+
   // ontrack alone is not enough (SFU empty track → black + — FPS). LIVE only
   // when decoded FPS is measured.
   const isReallyLive =
@@ -62,6 +87,32 @@ export function LiveStreamWatchTile({
     }
   }, []);
 
+  const liveBadge = isSplitSelected ? (
+    <span
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-600/90 text-white text-[10px] font-medium"
+      title="Watching screen with webcam inset"
+    >
+      <Columns2 className="w-2.5 h-2.5" />
+      LIVE SPLIT
+    </span>
+  ) : isWebcamSelected ? (
+    <span
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[10px] font-medium"
+      title="Watching live webcam"
+    >
+      <Camera className="w-2.5 h-2.5" />
+      LIVE CAM
+    </span>
+  ) : (
+    <span
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-500/90 text-white text-[10px] font-medium"
+      title="Watching live screen"
+    >
+      <Circle className="w-1.5 h-1.5 fill-current" />
+      LIVE SCREEN
+    </span>
+  );
+
   return (
     <div
       ref={tileRef}
@@ -77,10 +128,7 @@ export function LiveStreamWatchTile({
         <div className="flex items-center gap-1 pointer-events-auto">
           {isReallyLive && (
             <>
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-500/90 text-white text-[10px] font-medium">
-                <Circle className="w-1.5 h-1.5 fill-current" />
-                LIVE
-              </span>
+              {liveBadge}
               <span
                 className="inline-flex items-center px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-medium tabular-nums"
                 title="Decoded display frame rate"
@@ -102,32 +150,99 @@ export function LiveStreamWatchTile({
                 : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto'
             }`}
           >
-            {emp && socket.clientConnected && socket.monitors.length > 1 && (
-              <select
-                value={socket.selectedMonitor}
-                onChange={(e) => socket.selectMonitor(Number(e.target.value))}
-                className="h-6 max-w-[9rem] rounded border border-white/20 bg-black/70 px-1 text-[10px] text-white"
-              >
-                {socket.monitors.map((m) => (
-                  <option key={m.index} value={m.index}>
-                    {m.name || `Display ${m.index + 1}`}
-                  </option>
-                ))}
-              </select>
-            )}
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className="h-6 w-6 inline-flex items-center justify-center rounded bg-black/60 text-white hover:bg-black/80"
-              title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-            >
-              {isFullscreen ? (
-                <Minimize2 className="w-3.5 h-3.5" />
-              ) : (
-                <Maximize2 className="w-3.5 h-3.5" />
+            {emp &&
+              socket.clientConnected &&
+              (splitMonitor != null || webcamMonitor != null) && (
+                <div
+                  className="flex items-center rounded bg-black/70 border border-white/20 p-0.5"
+                  role="group"
+                  aria-label="Stream source"
+                >
+                  {splitMonitor != null && (
+                    <button
+                      type="button"
+                      onClick={() => socket.selectMonitor(splitMonitor.index)}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                        isSplitSelected
+                          ? 'bg-violet-600 text-white font-semibold shadow-sm'
+                          : 'text-white/70 hover:text-white hover:bg-white/10'
+                      }`}
+                      title="Big screen with a small webcam in the corner"
+                      aria-pressed={isSplitSelected}
+                    >
+                      <Columns2 className="w-3 h-3" />
+                      <span>Split</span>
+                    </button>
+                  )}
+                  {webcamMonitor != null && (
+                    <button
+                      type="button"
+                      onClick={() => socket.selectMonitor(webcamMonitor.index)}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                        isWebcamSelected
+                          ? 'bg-emerald-600 text-white font-semibold shadow-sm'
+                          : 'text-white/70 hover:text-white hover:bg-white/10'
+                      }`}
+                      title="Switch to employee live webcam"
+                      aria-pressed={isWebcamSelected}
+                    >
+                      <Camera className="w-3 h-3" />
+                      <span>Cam</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = screenMonitors[0]?.index ?? 0;
+                      socket.selectMonitor(target);
+                    }}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      isScreenSelected
+                        ? 'bg-blue-600 text-white font-semibold shadow-sm'
+                        : 'text-white/70 hover:text-white hover:bg-white/10'
+                    }`}
+                    title="Switch to employee desktop screen"
+                    aria-pressed={isScreenSelected}
+                  >
+                    <Monitor className="w-3 h-3" />
+                    <span>Screen</span>
+                  </button>
+                </div>
               )}
-            </button>
+            {emp &&
+              socket.clientConnected &&
+              isScreenSelected &&
+              screenMonitors.length > 1 && (
+                <select
+                  value={socket.selectedMonitor}
+                  onChange={(e) => socket.selectMonitor(Number(e.target.value))}
+                  className="h-6 max-w-[7rem] rounded border border-white/20 bg-black/70 px-1 text-[10px] text-white"
+                  title="Select display screen"
+                >
+                  {screenMonitors.map((m) => (
+                    <option key={m.index} value={m.index}>
+                      {m.name || `Display ${m.index + 1}`}
+                    </option>
+                  ))}
+                </select>
+              )}
+            {emp &&
+              socket.clientConnected &&
+              splitMonitor == null &&
+              webcamMonitor == null &&
+              socket.monitors.length > 1 && (
+                <select
+                  value={socket.selectedMonitor}
+                  onChange={(e) => socket.selectMonitor(Number(e.target.value))}
+                  className="h-6 max-w-[9rem] rounded border border-white/20 bg-black/70 px-1 text-[10px] text-white"
+                >
+                  {socket.monitors.map((m) => (
+                    <option key={m.index} value={m.index}>
+                      {m.name || `Display ${m.index + 1}`}
+                    </option>
+                  ))}
+                </select>
+              )}
             {!isFullscreen && (
               <button
                 type="button"
@@ -139,10 +254,21 @@ export function LiveStreamWatchTile({
               </button>
             )}
           </div>
+          {/* Always visible (not hover-only) so the big view is easy to find. */}
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="h-7 px-2 inline-flex items-center gap-1 justify-center rounded bg-black/70 text-white text-[11px] font-medium hover:bg-black/90 border border-white/20"
+            title={isFullscreen ? 'Exit full screen (Esc)' : 'Full screen (or double-click the screen)'}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{isFullscreen ? 'Exit' : 'Full screen'}</span>
+          </button>
         </div>
       </div>
 
-      <div className="flex-1 relative min-h-0 bg-black">
+      <div className="flex-1 relative min-h-0 bg-black" onDoubleClick={toggleFullscreen}>
         {/*
           Always fill the tile (inset-0 + w/h full). object-contain keeps the whole
           desktop visible with letterboxing — without this, intrinsic video size

@@ -1,9 +1,13 @@
 package stream
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +31,8 @@ type SFU struct {
 	api            *webrtc.API
 	maxBitrateKbps int
 	onPublisherPLI func(empID string)
+	// onPublisherNetStats receives the publisher→SFU packet loss (percent) every ~2 s.
+	onPublisherNetStats func(empID string, lossPct float64)
 
 	mu    sync.Mutex
 	rooms map[string]*sfuRoom
@@ -53,7 +59,9 @@ type sfuRoom struct {
 }
 
 // NewSFU builds a Pion API with the given ICE servers (empty → default Google STUN).
-func NewSFU(ice []ICEServerConfig, maxBitrateKbps int) *SFU {
+// iceHostIPs (from INSTANCE_PUBLIC_URL) are advertised as host candidates via NAT1To1 so
+// multi-homed API hosts (Docker/WSL/Hyper-V 172.x) do not strand LAN WebRTC on unreachable IPs.
+func NewSFU(ice []ICEServerConfig, maxBitrateKbps int, iceHostIPs ...string) *SFU {
 	servers := toPionICE(ice)
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
@@ -63,10 +71,14 @@ func NewSFU(ice []ICEServerConfig, maxBitrateKbps int) *SFU {
 	if err := webrtc.RegisterDefaultInterceptors(m, i); err != nil {
 		log.Printf("[webrtc-sfu] RegisterDefaultInterceptors: %v", err)
 	}
-	api := webrtc.NewAPI(
-		webrtc.WithMediaEngine(m),
-		webrtc.WithInterceptorRegistry(i),
-	)
+	opts := []func(*webrtc.API){webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(i)}
+	if hosts := sanitizeICEHostIPs(iceHostIPs); len(hosts) > 0 {
+		se := webrtc.SettingEngine{}
+		se.SetNAT1To1IPs(hosts, webrtc.ICECandidateTypeHost)
+		opts = append(opts, webrtc.WithSettingEngine(se))
+		log.Printf("[webrtc-sfu] ICE NAT1To1 host IPs: %s", strings.Join(hosts, ", "))
+	}
+	api := webrtc.NewAPI(opts...)
 	if maxBitrateKbps <= 0 {
 		maxBitrateKbps = 8000
 	}
@@ -76,6 +88,76 @@ func NewSFU(ice []ICEServerConfig, maxBitrateKbps int) *SFU {
 		maxBitrateKbps: maxBitrateKbps,
 		rooms:          make(map[string]*sfuRoom),
 	}
+}
+
+// ICEHostIPsFromPublicURL extracts a host/IP from INSTANCE_PUBLIC_URL for NAT1To1.
+func ICEHostIPsFromPublicURL(publicURL string) []string {
+	publicURL = strings.TrimSpace(publicURL)
+	if publicURL == "" {
+		return nil
+	}
+	raw := publicURL
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		return []string{ip.String()}
+	}
+	// Hostname: resolve once at boot so ICE advertises a concrete LAN/public A record.
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		log.Printf("[webrtc-sfu] resolve ICE host %q: %v", host, err)
+		return nil
+	}
+	out := make([]string, 0, len(ips))
+	seen := map[string]struct{}{}
+	for _, ip := range ips {
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
+			continue
+		}
+		// Prefer IPv4 for office LAN clients.
+		if v4 := ip.To4(); v4 != nil {
+			s := v4.String()
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func sanitizeICEHostIPs(ips []string) []string {
+	out := make([]string, 0, len(ips))
+	seen := map[string]struct{}{}
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
+			continue
+		}
+		s := ip.String()
+		if v4 := ip.To4(); v4 != nil {
+			s = v4.String()
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// SetPublisherNetStatsHook registers a callback with the measured publisher→SFU packet
+// loss (percent of expected RTP packets that never arrived), every ~2 s while publishing.
+func (s *SFU) SetPublisherNetStatsHook(fn func(empID string, lossPct float64)) {
+	s.onPublisherNetStats = fn
 }
 
 // SetPublisherPLIHook registers a callback invoked when the SFU sends a PLI to the publisher.
@@ -291,7 +373,11 @@ func (s *SFU) AcceptPublisherOffer(empID, sdp string, onICE func(candidate webrt
 		r.mu.Unlock()
 
 		log.Printf("[webrtc-sfu] publisher track ready employee=%s codec=%s", empID, remote.Codec().MimeType)
-		go forwardRTP(remote, local, &r.pubActive, s.maxBitrateKbps)
+		var onStats func(lossPct float64)
+		if hook := s.onPublisherNetStats; hook != nil {
+			onStats = func(lossPct float64) { hook(empID, lossPct) }
+		}
+		go forwardRTP(remote, local, &r.pubActive, s.maxBitrateKbps, onStats)
 		// One IDR nudge for late joiners — NOT every PLI tick (that flooded ctrl
 		// and could drop start/stop on the buffered channel).
 		if s.onPublisherPLI != nil {
@@ -329,8 +415,9 @@ func (s *SFU) AcceptPublisherOffer(empID, sdp string, onICE func(candidate webrt
 	return answer.SDP, nil
 }
 
-func forwardRTP(remote *webrtc.TrackRemote, local *webrtc.TrackLocalStaticRTP, active *atomic.Bool, maxBitrateKbps int) {
+func forwardRTP(remote *webrtc.TrackRemote, local *webrtc.TrackLocalStaticRTP, active *atomic.Bool, maxBitrateKbps int, onStats func(lossPct float64)) {
 	buf := make([]byte, 1500)
+	loss := newLossMeter(2 * time.Second)
 	// Token-bucket egress cap (Pion v4 has no RTPSender.SetMaxBitrate).
 	bytesPerSec := float64(maxBitrateKbps) * 1000.0 / 8.0
 	if bytesPerSec < 1 {
@@ -349,6 +436,12 @@ func forwardRTP(remote *webrtc.TrackRemote, local *webrtc.TrackLocalStaticRTP, a
 			continue
 		}
 		now := time.Now()
+		// Measure loss on what ARRIVED from the publisher (before our own egress cap).
+		if n >= 4 && onStats != nil {
+			if pct, ok := loss.add(binary.BigEndian.Uint16(buf[2:4]), now); ok {
+				onStats(pct)
+			}
+		}
 		tokens += now.Sub(last).Seconds() * bytesPerSec
 		if tokens > bytesPerSec*2 {
 			tokens = bytesPerSec * 2
@@ -574,4 +667,55 @@ func (s *SFU) Close() {
 	for _, id := range ids {
 		s.CloseRoom(id)
 	}
+}
+
+// lossMeter turns RTP sequence numbers into a packet-loss percentage per window.
+// Expected packets = advance of the (wrap-extended) highest sequence number;
+// loss = expected − received. Reordered / duplicate packets never count as loss.
+type lossMeter struct {
+	window      time.Duration
+	started     bool
+	lastSeq     uint16
+	cur         int64
+	highest     int64
+	winHighest  int64
+	winReceived int64
+	winStart    time.Time
+}
+
+func newLossMeter(window time.Duration) *lossMeter { return &lossMeter{window: window} }
+
+// add records one packet; at the end of each window it returns (lossPct, true).
+func (m *lossMeter) add(seq uint16, now time.Time) (float64, bool) {
+	if !m.started {
+		m.started = true
+		m.lastSeq = seq
+		m.cur = int64(seq)
+		m.highest = m.cur
+		m.winHighest = m.cur - 1
+		m.winStart = now
+	} else {
+		m.cur += int64(int16(seq - m.lastSeq))
+		m.lastSeq = seq
+		if m.cur > m.highest {
+			m.highest = m.cur
+		}
+	}
+	m.winReceived++
+	if now.Sub(m.winStart) < m.window {
+		return 0, false
+	}
+	expected := m.highest - m.winHighest
+	received := m.winReceived
+	m.winHighest = m.highest
+	m.winReceived = 0
+	m.winStart = now
+	if expected <= 0 {
+		return 0, false
+	}
+	lost := expected - received
+	if lost < 0 {
+		lost = 0
+	}
+	return 100 * float64(lost) / float64(expected), true
 }

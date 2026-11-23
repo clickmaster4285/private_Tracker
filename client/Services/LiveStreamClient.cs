@@ -254,6 +254,16 @@ public sealed class LiveStreamClient : BackgroundService
                             encoder?.ForceKeyFrame();
                             break;
 
+                        case "net_stats":
+                            // Server-measured packet loss on the way to the SFU (percent).
+                            if (doc.RootElement.TryGetProperty("lossPct", out var lossProp) &&
+                                lossProp.ValueKind == JsonValueKind.Number)
+                            {
+                                Volatile.Write(ref _netLossPct, Math.Clamp(lossProp.GetDouble(), 0, 100));
+                                Volatile.Write(ref _netLossAt, Environment.TickCount64);
+                            }
+                            break;
+
                         case "select_monitor":
                         {
                             var idx = 0;
@@ -262,6 +272,7 @@ public sealed class LiveStreamClient : BackgroundService
                                 idx = idxProp.GetInt32();
                             var applied = _capture.SetSelectedMonitor(idx);
                             _logger.LogInformation("LiveStreamClient: select_monitor → {Index}", applied);
+                            encoder?.ForceKeyFrame();
                             await SendHelloAsync(ws, ct);
                             break;
                         }
@@ -384,6 +395,7 @@ public sealed class LiveStreamClient : BackgroundService
             Fps = (uint)Math.Clamp(_config.StreamFps, 1, 30),
             KeyframeMaxDistance = (uint)keyframeEvery,
             LagInFrames = (uint)_config.StreamVp8LagFrames,
+            Threads = _config.StreamEncodeThreads,
         };
         encoder.ForceKeyFrame();
         if (OperatingSystem.IsWindows())
@@ -486,12 +498,65 @@ public sealed class LiveStreamClient : BackgroundService
         long encodeMsAcc = 0;
         int encodeCount = 0;
 
+        // Two independent controllers (2 s evaluation windows):
+        //  * Network controller: bitrate (and, only when the network stays bad at the
+        //    lowest bitrate, resolution). Signals: RTCP receiver reports from the SFU
+        //    (packet loss) and slow sends that happen while the PC is NOT overloaded.
+        //  * PC-performance controller: encoder speed → frame rate → resolution.
+        //    Signal: frame preparation time (capture/composition and conversion+encode)
+        //    against the frame budget.
+        // A busy PC is no longer mistaken for a slow network, and each controller moves
+        // one step at a time with hysteresis, so FPS does not see-saw.
         var currentKbps = initialKbps;
+        var targetKbps = initialKbps;
         var currentFps = fps;
         var widthTier = new[] { _config.StreamMaxWidth, 1280, 960, 640 };
-        var widthTierIdx = 0;
-        var slowSendStreak = 0;
-        var goodSendStreak = 0;
+        var pcWidthIdx = 0;
+        var netWidthIdx = 0;
+        var appliedWidthIdx = 0;
+        var speedLevel = 0;
+        var winStart = Environment.TickCount64;
+        long encWinSum = 0;
+        var encWinCount = 0;
+        var encWinMax = 0L;
+        // 10 s telemetry window extremes
+        var encTelMax = 0L;
+        var capTelMax = 0;
+        double capTelSum = 0;
+        var capTelN = 0;
+        var framesSentTel = 0;
+        var bottleneck = "none";
+        var cpuProbe = new SystemCpuProbe();
+        var allocAtTel = GC.GetTotalAllocatedBytes();
+        var lastSysCpu = -1;
+        var sendCount = 0;
+        var slowSends = 0;
+        var pcHotWindows = 0;
+        var pcCoolWindows = 0;
+        var netBadWindows = 0;
+        var netGoodWindows = 0;
+        var lastPcChangeAt = 0L;
+        var lastNetChangeAt = 0L;
+        var limitReason = "none";
+        var lastKeyframeAt = 0L;
+        var lastSendAt = 0L;
+        var keyframeIntervalMs = Math.Max(1, _config.StreamKeyframeIntervalSec) * 1000L;
+        // Latest RTCP loss from the SFU (percent, -1 = none yet) and when it arrived.
+        Volatile.Write(ref _netLossPct, -1.0);
+        Volatile.Write(ref _netLossAt, 0L);
+        void OnRtcp(System.Net.IPEndPoint _, SDPMediaTypesEnum media, RTCPCompoundPacket report)
+        {
+            if (media != SDPMediaTypesEnum.video) return;
+            var samples = report.ReceiverReport?.ReceptionReports ?? report.SenderReport?.ReceptionReports;
+            if (samples is null || samples.Count == 0) return;
+            var worst = 0.0;
+            foreach (var r in samples)
+                worst = Math.Max(worst, r.FractionLost / 256.0 * 100.0);
+            Volatile.Write(ref _netLossPct, worst);
+            Volatile.Write(ref _netLossAt, Environment.TickCount64);
+        }
+        pc.OnReceiveReport += OnRtcp;
+        _capture.SetTargetFps(fps);
         var lastTelemetryAt = Environment.TickCount64;
         // 0 ⇒ stall watchdog reports no_frames until the first real frame arrives
         // (Task.Delay(5s) + init-now falsely cleared stall forever on blank machines).
@@ -542,15 +607,32 @@ public sealed class LiveStreamClient : BackgroundService
                 byte[]? encoded = null;
                 try
                 {
-                    if (frameIndex % keyframeEvery == 0)
+                    var nowKf = Environment.TickCount64;
+                    if (lastKeyframeAt == 0 || nowKf - lastKeyframeAt >= keyframeIntervalMs)
+                    {
                         encoder.ForceKeyFrame();
+                        lastKeyframeAt = nowKf;
+                    }
                     frameIndex++;
 
                     var encSw = Stopwatch.StartNew();
-                    encoded = encoder.EncodeBgra(frame.Width, frame.Height, frame.Bgra);
+                    try
+                    {
+                        encoded = encoder.EncodeBgra(frame.Width, frame.Height, frame.Bgra);
+                    }
+                    finally
+                    {
+                        // The encoder has converted the pixels into its own buffer; the
+                        // pooled screen buffer can be reused for the next capture.
+                        frame.Release();
+                    }
                     encSw.Stop();
                     encodeMsAcc += encSw.ElapsedMilliseconds;
                     encodeCount++;
+                    encWinSum += encSw.ElapsedMilliseconds;
+                    encWinCount++;
+                    encWinMax = Math.Max(encWinMax, encSw.ElapsedMilliseconds);
+                    encTelMax = Math.Max(encTelMax, encSw.ElapsedMilliseconds);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -593,6 +675,7 @@ public sealed class LiveStreamClient : BackgroundService
                             }
 
                             bytesWindow += encoded.Length;
+                            framesSentTel++;
                             if (frameIndex <= 3 || frameIndex % keyframeEvery == 1)
                             {
                                 _logger.LogInformation(
@@ -600,73 +683,156 @@ public sealed class LiveStreamClient : BackgroundService
                                     frameIndex, encoded.Length, frame.Width, frame.Height);
                             }
 
+                            // RTP clock follows real time between frames, so playback stays smooth
+                            // whatever rate the PC controller picks.
+                            var nowSend = Environment.TickCount64;
+                            var durMs = lastSendAt == 0 ? 1000 / Math.Max(1, currentFps) : nowSend - lastSendAt;
+                            lastSendAt = nowSend;
+                            frameDurationRtp = (int)Math.Clamp(durMs * 90, 90000 / 30, 90000 / 2);
+
                             var sendSw = Stopwatch.StartNew();
                             pc.SendVideo((uint)frameDurationRtp, encoded);
                             // Dev/QA: inject backpressure so ABR can be proven without NIC tools.
                             if (_config.StreamDebugSendDelayMs > 0)
                                 await Task.Delay(_config.StreamDebugSendDelayMs, ct);
                             sendSw.Stop();
-
-                            // Adaptive degradation on send backpressure (bitrate → resolution → fps).
+                            sendCount++;
                             if (sendSw.ElapsedMilliseconds > 80)
+                                slowSends++;
+
+                            var nowCtl = Environment.TickCount64;
+                            if (nowCtl - winStart >= 2000 && encWinCount > 0)
                             {
-                                slowSendStreak++;
-                                goodSendStreak = 0;
-                                if (slowSendStreak >= 5)
+                                var budgetMs = 1000.0 / Math.Max(1, currentFps);
+                                var encAvg = encWinSum / (double)encWinCount;
+                                var cap = _capture.TakeCaptureStats();
+                                capTelSum += cap.AvgMs * cap.Count;
+                                capTelN += cap.Count;
+                                capTelMax = Math.Max(capTelMax, cap.MaxMs);
+                                lastSysCpu = cpuProbe.SamplePercent();
+
+                                // Which stage is responsible? Capture and encode run on separate
+                                // threads, so each must fit the frame budget on its own.
+                                var encHot = encAvg > budgetMs * 0.75;
+                                var capHot = cap.Count > 0 && cap.AvgMs > budgetMs * 0.85;
+                                var cpuHot = lastSysCpu >= 92;
+                                var pcHot = encHot || capHot || cpuHot;
+                                var pcCool = encAvg < budgetMs * 0.5
+                                             && (cap.Count == 0 || cap.AvgMs < budgetMs * 0.6)
+                                             && (lastSysCpu < 0 || lastSysCpu < 80);
+                                bottleneck = encHot ? "encode" : capHot ? "capture" : cpuHot ? "cpu" : "none";
+
+                                // ---- PC-performance controller (stage-aware) ----
+                                //  encode slow  → faster encoder setting (only lever that helps it)
+                                //  capture slow → fewer frames (sharpness kept)
+                                //  CPU busy     → fewer frames (sharpness kept)
+                                //  at the frame floor → lower resolution (last resort)
+                                // Image quality is never lowered unless encoding is the cause.
+                                pcHotWindows = pcHot ? pcHotWindows + 1 : 0;
+                                pcCoolWindows = pcCool ? pcCoolWindows + 1 : 0;
+                                if (pcHotWindows >= 2 && nowCtl - lastPcChangeAt >= 4000)
                                 {
-                                    slowSendStreak = 0;
-                                    if (currentKbps > 800)
+                                    pcHotWindows = 0;
+                                    lastPcChangeAt = nowCtl;
+                                    if (encHot && speedLevel < ScreenVp8Encoder.MaxSpeedLevel)
                                     {
-                                        currentKbps = Math.Max(500, currentKbps * 3 / 4);
-                                        encoder.TargetKbps = currentKbps;
-                                        _logger.LogInformation("LiveStreamClient degrade bitrate → {Kbps}kbps", currentKbps);
+                                        speedLevel++;
+                                        encoder.SpeedLevel = speedLevel;
+                                        _logger.LogInformation("LiveStreamClient encode {Ms:F0}ms/{Budget:F0}ms → encoder speed {Level}", encAvg, budgetMs, speedLevel);
                                     }
-                                    else if (widthTierIdx < widthTier.Length - 1)
+                                    else if (currentFps > 6)
                                     {
-                                        widthTierIdx++;
-                                        _capture.SetMaxWidthOverride(widthTier[widthTierIdx]);
-                                        _logger.LogInformation("LiveStreamClient degrade resolution maxWidth → {W}", widthTier[widthTierIdx]);
-                                    }
-                                    else if (currentFps > 8)
-                                    {
-                                        currentFps = Math.Max(8, currentFps - 2);
+                                        currentFps--;
                                         encoder.Fps = (uint)currentFps;
-                                        frameDurationRtp = 90000 / currentFps;
-                                        keyframeEvery = Math.Max(1, currentFps * Math.Max(1, _config.StreamKeyframeIntervalSec));
-                                        _logger.LogInformation("LiveStreamClient degrade fps → {Fps}", currentFps);
+                                        _capture.SetTargetFps(currentFps);
+                                        _logger.LogInformation("LiveStreamClient {Stage} (enc {Enc:F0}ms cap {Cap:F0}ms cpu {Cpu}%) → fps {Fps}", bottleneck, encAvg, cap.AvgMs, lastSysCpu, currentFps);
+                                    }
+                                    else if (pcWidthIdx < widthTier.Length - 1)
+                                    {
+                                        pcWidthIdx++;
+                                        _logger.LogInformation("LiveStreamClient {Stage} at frame floor → maxWidth {W}", bottleneck, widthTier[pcWidthIdx]);
                                     }
                                 }
-                            }
-                            else if (sendSw.ElapsedMilliseconds < 20)
-                            {
-                                goodSendStreak++;
-                                slowSendStreak = 0;
-                                // Slow recovery toward ladder target.
-                                if (goodSendStreak >= 60)
+                                else if (pcCoolWindows >= 3 && nowCtl - lastPcChangeAt >= 6000)
                                 {
-                                    goodSendStreak = 0;
-                                    var target = NetProbeService.SelectBitrateKbps(uplinkKbps, _config.StreamMaxBitrateKbps);
-                                    if (currentFps < fps)
+                                    // Controlled recovery, one step, reverse order: resolution, then
+                                    // frame rate, then encoder setting.
+                                    pcCoolWindows = 0;
+                                    if (pcWidthIdx > 0) { pcWidthIdx--; lastPcChangeAt = nowCtl; }
+                                    else if (currentFps < fps)
                                     {
-                                        currentFps = Math.Min(fps, currentFps + 1);
+                                        currentFps++;
                                         encoder.Fps = (uint)currentFps;
-                                        frameDurationRtp = 90000 / currentFps;
-                                        keyframeEvery = Math.Max(1, currentFps * Math.Max(1, _config.StreamKeyframeIntervalSec));
+                                        _capture.SetTargetFps(currentFps);
+                                        lastPcChangeAt = nowCtl;
                                     }
-                                    else if (widthTierIdx > 0)
+                                    else if (speedLevel > 0)
                                     {
-                                        widthTierIdx--;
-                                        if (widthTierIdx == 0)
-                                            _capture.SetMaxWidthOverride(0);
-                                        else
-                                            _capture.SetMaxWidthOverride(widthTier[widthTierIdx]);
+                                        speedLevel--;
+                                        encoder.SpeedLevel = speedLevel;
+                                        lastPcChangeAt = nowCtl;
                                     }
-                                    else if (currentKbps < target)
+                                }
+
+                                // ---- Network controller ----
+                                // Missing / stale reports = "unknown", never "congested".
+                                var lossFresh = nowCtl - Volatile.Read(ref _netLossAt) < 6000;
+                                var loss = lossFresh ? Volatile.Read(ref _netLossPct) : -1;
+                                // A slow send only counts as a network sign when the PC is not
+                                // the bottleneck (a starved CPU also makes sends slow).
+                                var sendBad = !pcHot && sendCount > 0 && slowSends >= Math.Max(3, sendCount * 3 / 10);
+                                var netBad = loss > 5.0 || sendBad;
+                                var netGood = !sendBad && (loss < 0 || loss < 1.0);
+                                netBadWindows = netBad ? netBadWindows + 1 : 0;
+                                netGoodWindows = netGood ? netGoodWindows + 1 : 0;
+                                if (netBad)
+                                {
+                                    lastNetChangeAt = nowCtl;
+                                    if (currentKbps > 600)
                                     {
-                                        currentKbps = Math.Min(target, currentKbps + Math.Max(250, currentKbps / 10));
+                                        currentKbps = (uint)Math.Max(500, currentKbps * 3 / 4);
+                                        encoder.TargetKbps = currentKbps;
+                                        _logger.LogInformation("LiveStreamClient network (loss={Loss:F1}% slowSends={Slow}/{N}) → bitrate {Kbps}kbps", loss, slowSends, sendCount, currentKbps);
+                                    }
+                                    else if (netBadWindows >= 3 && netWidthIdx < widthTier.Length - 1)
+                                    {
+                                        netBadWindows = 0;
+                                        netWidthIdx++;
+                                        _logger.LogInformation("LiveStreamClient network still congested → maxWidth {W}", widthTier[netWidthIdx]);
+                                    }
+                                }
+                                else if (netGoodWindows >= 3 && nowCtl - lastNetChangeAt >= 6000)
+                                {
+                                    netGoodWindows = 0;
+                                    lastNetChangeAt = nowCtl;
+                                    if (netWidthIdx > 0) netWidthIdx--;
+                                    else if (currentKbps < targetKbps)
+                                    {
+                                        currentKbps = Math.Min(targetKbps, currentKbps + (uint)Math.Max(250, currentKbps / 5));
                                         encoder.TargetKbps = currentKbps;
                                     }
                                 }
+
+                                // Resolution = the stricter of the two controllers.
+                                var wantIdx = Math.Max(pcWidthIdx, netWidthIdx);
+                                if (wantIdx != appliedWidthIdx)
+                                {
+                                    appliedWidthIdx = wantIdx;
+                                    _capture.SetMaxWidthOverride(wantIdx == 0 ? 0 : widthTier[wantIdx]);
+                                }
+                                limitReason = speedLevel > 0 || currentFps < fps || pcWidthIdx > 0
+                                    ? (currentKbps < targetKbps || netWidthIdx > 0 ? "pc+network" : "pc")
+                                    : (currentKbps < targetKbps || netWidthIdx > 0 ? "network" : "none");
+
+                                if (loss > 5.0 || sendBad)
+                                    bottleneck = bottleneck == "none" ? "network" : bottleneck + "+network";
+
+                                winStart = nowCtl;
+                                encWinSum = 0;
+                                encWinCount = 0;
+                                encWinMax = 0;
+                                sendCount = 0;
+                                slowSends = 0;
                             }
                         }
                     }
@@ -699,6 +865,28 @@ public sealed class LiveStreamClient : BackgroundService
                         await WriteStatusAsync("stream_encode_ms",
                             encodeCount > 0 ? ((int)(encodeMsAcc / encodeCount)).ToString() : "0");
                         await WriteStatusAsync("stream_dropped_frames", dropped.ToString());
+                        await WriteStatusAsync("stream_capture_ms", capTelN > 0 ? ((int)(capTelSum / capTelN)).ToString() : _capture.LastCaptureMs.ToString());
+                        await WriteStatusAsync("stream_capture_ms_max", capTelMax.ToString());
+                        await WriteStatusAsync("stream_encode_ms_max", encTelMax.ToString());
+                        await WriteStatusAsync("stream_fps_actual", (framesSentTel / 10.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+                        await WriteStatusAsync("stream_bottleneck", bottleneck);
+                        await WriteStatusAsync("stream_cpu_pct", lastSysCpu < 0 ? "" : lastSysCpu.ToString());
+                        var allocNow = GC.GetTotalAllocatedBytes();
+                        await WriteStatusAsync("stream_alloc_mb_s", ((allocNow - allocAtTel) / 1048576.0 / 10.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+                        allocAtTel = allocNow;
+                        using (var self = Process.GetCurrentProcess())
+                            await WriteStatusAsync("stream_mem_mb", (self.PrivateMemorySize64 / 1048576).ToString());
+                        capTelSum = 0;
+                        capTelN = 0;
+                        capTelMax = 0;
+                        encTelMax = 0;
+                        framesSentTel = 0;
+                        await WriteStatusAsync("stream_fps_target", currentFps.ToString());
+                        await WriteStatusAsync("stream_encode_speed", speedLevel.ToString());
+                        await WriteStatusAsync("stream_max_width", widthTier[appliedWidthIdx].ToString());
+                        await WriteStatusAsync("stream_limit_reason", limitReason);
+                        var lossNow = Environment.TickCount64 - Volatile.Read(ref _netLossAt) < 15000 ? Volatile.Read(ref _netLossPct) : -1;
+                        await WriteStatusAsync("stream_rtcp_loss_pct", lossNow < 0 ? "" : lossNow.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
                         await WriteStatusAsync("stream_pc_state", pc.connectionState.ToString());
                         await WriteStatusAsync("stream_ice_state", pc.iceConnectionState.ToString());
                         encodeMsAcc = 0;
@@ -720,8 +908,39 @@ public sealed class LiveStreamClient : BackgroundService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         finally
         {
+            pc.OnReceiveReport -= OnRtcp;
+            _capture.SetTargetFps(fps);
             try { await stallWatch; } catch { /* cancelled */ }
         }
+    }
+
+    // Latest network loss for the network controller: server net_stats or RTCP (-1 = unknown).
+    private double _netLossPct = -1;
+    private long _netLossAt;
+
+    /// <summary>Whole-PC CPU % between two calls (Windows GetSystemTimes); -1 elsewhere.</summary>
+    private sealed class SystemCpuProbe
+    {
+        private long _idle, _kernel, _user;
+        private bool _primed;
+
+        public int SamplePercent()
+        {
+            if (!OperatingSystem.IsWindows() || !GetSystemTimes(out var idle, out var kernel, out var user))
+                return -1;
+            if (!_primed)
+            {
+                (_idle, _kernel, _user, _primed) = (idle, kernel, user, true);
+                return -1;
+            }
+            var dIdle = idle - _idle;
+            var dTotal = (kernel - _kernel) + (user - _user); // kernel time includes idle
+            (_idle, _kernel, _user) = (idle, kernel, user);
+            return dTotal <= 0 ? -1 : (int)Math.Clamp(100.0 * (dTotal - dIdle) / dTotal, 0, 100);
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
     }
 
     private static string TruncateStatus(string value) =>

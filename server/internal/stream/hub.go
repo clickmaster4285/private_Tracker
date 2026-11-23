@@ -87,8 +87,9 @@ type MonitorInfo struct {
 
 // ControlEvent is sent to the push-socket handler (start/stop/select_monitor/force_keyframe).
 type ControlEvent struct {
-	Type         string // "start" | "stop" | "select_monitor" | "force_keyframe"
+	Type         string // "start" | "stop" | "select_monitor" | "force_keyframe" | "net_stats"
 	MonitorIndex int
+	LossPct      float64 // net_stats: measured publisher→SFU packet loss
 }
 
 // EmployeeSnapshot is hub-side state for the employees REST list / watch status.
@@ -148,7 +149,7 @@ func NewHub(cfg Config) *Hub {
 
 	h := &Hub{
 		cfg:      cfg,
-		sfu:      NewSFU(cfg.ICEServers, cfg.MaxBitrateKbps),
+		sfu:      NewSFU(cfg.ICEServers, cfg.MaxBitrateKbps, ICEHostIPsFromPublicURL(cfg.InstancePublicURL)...),
 		boxes:    make(map[string]*mailbox),
 		tickets:  make(map[string]watchTicket),
 		stopIdle: make(chan struct{}),
@@ -159,6 +160,10 @@ func NewHub(cfg Config) *Hub {
 	// sessions never decode without an explicit ForceKeyFrame).
 	h.sfu.SetPublisherPLIHook(func(empID string) {
 		h.NudgePublisherKeyframe(empID)
+	})
+	// Real network loss → the PC's network controller (bitrate), over the push socket.
+	h.sfu.SetPublisherNetStatsHook(func(empID string, lossPct float64) {
+		h.SendNetStats(empID, lossPct)
 	})
 	h.wg.Add(1)
 	go h.idleLoop()
@@ -304,7 +309,7 @@ func (h *Hub) sendCtrlEventLocked(m *mailbox, ev ControlEvent) {
 	}
 	// Channel full. Never displace start/stop with force_keyframe — DropOldest
 	// used to swallow start while PLI-driven keyframes flooded the buffer.
-	if ev.Type == "force_keyframe" {
+	if ev.Type == "force_keyframe" || ev.Type == "net_stats" {
 		return
 	}
 	select {
@@ -315,6 +320,18 @@ func (h *Hub) sendCtrlEventLocked(m *mailbox, ev ControlEvent) {
 	case m.ctrl <- ev:
 	default:
 	}
+}
+
+// SendNetStats forwards the measured publisher→SFU packet loss to the desktop client.
+// Best effort: never displaces start/stop/select_monitor on a full control channel.
+func (h *Hub) SendNetStats(empID string, lossPct float64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	m, ok := h.boxes[empID]
+	if !ok || !m.clientConnected {
+		return
+	}
+	h.sendCtrlEventLocked(m, ControlEvent{Type: "net_stats", LossPct: lossPct})
 }
 
 // SelectMonitor asks the push client to switch capture target.

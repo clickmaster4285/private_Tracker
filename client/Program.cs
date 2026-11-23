@@ -694,15 +694,17 @@ builder.Services.AddSingleton<client.Services.LocationSamplerService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.LocationSamplerService>());
 
 // ────────────────────────────────────────────────────────────────────────────
-// Live stream (Phase 1): ScreenCaptureService + LiveStreamClient push socket.
+// Live stream (Phase 1): WebcamCaptureService + ScreenCaptureService + LiveStreamClient push socket.
 // Parked when ALPHA_STREAM_ENABLED=false. Frames only after server "start".
 // ────────────────────────────────────────────────────────────────────────────
+builder.Services.AddSingleton<client.Services.WebcamCaptureService>();
 builder.Services.AddSingleton<client.Services.ScreenCaptureService>();
 builder.Services.AddSingleton<client.Services.NetProbeService>();
 builder.Services.AddSingleton<client.Services.LiveStreamClient>();
 // Skip live stream / capture loops during CLI removal — they only fight teardown.
 if (!isProtectedUninstall && !isRemoveAccount)
 {
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.WebcamCaptureService>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.ScreenCaptureService>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.LiveStreamClient>());
 }

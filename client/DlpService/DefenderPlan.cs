@@ -136,6 +136,11 @@ internal static class DefenderPlan
         H(!p.CheckForSignaturesBeforeRunningScan, "signature_before_scan", "CheckForSignaturesBeforeRunningScan", true);
         var cpu = Math.Clamp(h.ScanCpuLimit, 0, 100);
         H(cpu > 0 && p.ScanAvgCPULoadFactor != cpu, "scan_cpu_limit", "ScanAvgCPULoadFactor", (byte)cpu);
+        // The CPU limit above only covers Windows' own scheduled scans unless this is false;
+        // our weekly / daily on-demand scans otherwise ran unthrottled (3 of 4 cores, lab .65).
+        H(cpu > 0 && p.ThrottleForScheduledScanOnly, "scan_throttle_all", "ThrottleForScheduledScanOnly", false);
+        // Low CPU priority: the employee's apps and the live stream win over a scan.
+        H(!p.EnableLowCpuPriority, "scan_low_priority", "EnableLowCpuPriority", true);
         var purge = Math.Max(0, h.QuarantinePurgeDays);
         H(purge > 0 && p.QuarantinePurgeItemsAfterDelay != purge, "quarantine_purge", "QuarantinePurgeItemsAfterDelay", (uint)purge);
 

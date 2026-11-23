@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
-import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace, Clock } from 'lucide-react';
+import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
@@ -725,6 +725,12 @@ function UsersListInner() {
                           <Link href={`/device-specs?employeeId=${emp.id}`}>
                             <Monitor className="w-4 h-4 text-muted-foreground" />
                             Device Specs
+                          </Link>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
+                          <Link href={`/live-stream?ids=${encodeURIComponent(emp.employeeId)}`}>
+                            <Video className="w-4 h-4 text-muted-foreground" />
+                            Live Stream / View
                           </Link>
                         </DropdownMenuItem>
                         <DropdownMenuItem onSelect={() => handleEdit(emp)} className="cursor-pointer gap-2.5 px-2.5 py-2">

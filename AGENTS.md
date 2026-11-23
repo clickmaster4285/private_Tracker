@@ -3,6 +3,25 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-21: **Live stream split view — half screen + half webcam (3.0.22, client + web).**
+> One WebRTC track composites primary desktop (left) and webcam (right) via virtual monitor
+> `"Screen + Webcam"`. Default `ALPHA_STREAM_DEFAULT_SOURCE=split`. Watch tile adds **Split** /
+> Cam / Screen toggle (`LIVE SPLIT` badge). Tests cover split monitor selection. Client
+> **VERSION 3.0.22**. Installer-Parity: rebuild Windows Setup (re-bake `config.enc` for default).
+>
+> - 2026-11-21: **Continuous shift webcam capture + Web live view (3.0.19, client + server + web).**
+> Employee webcam remains ON (capturing at ~15 fps, camera hardware sensor and LED active) as long
+> as the employee is logged in according to their shift (evaluated by `ShiftUnlockGate` + `ShiftSource`).
+> Yields immediately when soft-lock runs (`FaceVerifyYield`) so face-unlock has exclusive camera access.
+> Turns OFF when shift ends, employee logs out, or outside shift hours.
+> **Client:** `WebcamCaptureService` (Windows DirectShow `VideoCapture`) publishes latest BGRA frame.
+> `ScreenCaptureService` includes `"Webcam"` as selectable stream target and defaults to webcam when
+> available (`ALPHA_STREAM_DEFAULT_SOURCE=webcam`); `select_monitor` forces a keyframe for seamless switch.
+> **Server:** `LiveStreamEmployee` adds `hasWebcam` flag based on client monitors; tests updated.
+> **Web:** `/live-stream` watch tile gains instant `[📷 Webcam]` / `[🖥️ Screen]` toggle with `LIVE CAM`
+> badge; sidebar displays camera badge for employees with active webcams; Employees list ⋮ menu adds
+> "Live Stream / View". Tests: `WebcamCaptureServiceTests`, `stream_online_test.go`. Client **VERSION 3.0.19**.
+>
 > - 2026-11-21: **Give extra time per employee (3.0.17, server + web + DlpService + client).**
 > Admin can let ONE employee use the PC N minutes before the shift start and/or after the shift
 > end, for a day or a date range (≤ 31 days, ≤ 720 min each side), without touching the shared

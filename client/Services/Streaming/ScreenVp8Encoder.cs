@@ -13,10 +13,34 @@ namespace client.Services.Streaming;
 /// </summary>
 public sealed class ScreenVp8Encoder : IDisposable
 {
-    // Soft deadline in µs. 1 = realtime (softest). Give screen encode time for sharp text.
-    private const uint EncodeDeadlineUs = 100_000;
+    // Soft deadline in µs for speed level 0 ("good" quality, sharp text). 1 = VPX_DL_REALTIME.
+    private const uint GoodDeadlineUs = 100_000;
+    private const uint RealtimeDeadline = 1;
     private const int VpxEncoderAbiVersion = 23;
     private const int VpxEflagForceKf = 1;
+    // Timebase is milliseconds; each frame carries its real duration, so the bitrate stays
+    // correct at any frame rate and FPS changes never rebuild the encoder.
+    private const int TimebaseDen = 1000;
+
+    // libvpx VP8E_* control ids (vp8cx.h).
+    private const int Vp8eSetCpuUsed = 13;
+    private const int Vp8eSetStaticThreshold = 17;
+    private const int Vp8eSetTokenPartitions = 18;
+    private const int Vp8eSetScreenContentMode = 31;
+
+    // The NuGet binding's VpxCodecControl drops the value argument, so call the C export.
+    [DllImport("vpxmd", EntryPoint = "vpx_codec_control_", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int VpxCodecControlInt(IntPtr ctx, int ctrlId, int value);
+
+    /// <summary>(deadline, cpu-used) per speed level: 0 = sharpest, 3 = lightest on the CPU.</summary>
+    private static readonly (uint Deadline, int CpuUsed)[] SpeedLevels =
+    {
+        (GoodDeadlineUs, 3),
+        (RealtimeDeadline, 6),
+        (RealtimeDeadline, 10),
+        (RealtimeDeadline, 14),
+    };
+    public const int MaxSpeedLevel = 3;
 
     private readonly object _gate = new();
     private readonly LinuxGstVp8Encoder? _linux;
@@ -29,6 +53,11 @@ public sealed class ScreenVp8Encoder : IDisposable
     private uint _fps = 10;
     private uint _lagFrames = 1;
     private long _pts;
+    private long _lastEncodeTick;
+    private int _speedLevel;
+    private int _threads = 1;
+    private VpxCodecEncCfg? _cfg;
+    private byte[]? _i420;
     private bool _forceKeyFrame = true;
     private bool _disposed;
 
@@ -54,6 +83,14 @@ public sealed class ScreenVp8Encoder : IDisposable
                     _linux.TargetKbps = value;
                     return;
                 }
+                // Live reconfigure: no encoder rebuild and no forced keyframe (each rebuild
+                // used to cause a size spike, i.e. another FPS dip).
+                if (_ctx is not null && _cfg is not null)
+                {
+                    _cfg.RcTargetBitrate = Math.Max(500, value);
+                    if (vpx_encoder.VpxCodecEncConfigSet(_ctx, _cfg) == VpxCodecErrT.VPX_CODEC_OK)
+                        return;
+                }
                 DisposeNativeUnlocked();
                 _forceKeyFrame = true;
             }
@@ -72,12 +109,43 @@ public sealed class ScreenVp8Encoder : IDisposable
                 if (_fps == next) return;
                 _fps = next;
                 if (_linux is not null)
-                {
                     _linux.Fps = next;
-                    return;
-                }
-                DisposeNativeUnlocked();
-                _forceKeyFrame = true;
+                // Windows: frames carry their real duration (ms timebase) — nothing to rebuild.
+            }
+        }
+    }
+
+    /// <summary>Encoder threads (set before the first frame). 0 = auto: cores - 1, max 4.</summary>
+    public int Threads
+    {
+        get => _threads;
+        set
+        {
+            lock (_gate)
+            {
+                _threads = value <= 0
+                    ? Math.Clamp(Environment.ProcessorCount - 1, 1, 4)
+                    : Math.Clamp(value, 1, 8);
+            }
+        }
+    }
+
+    /// <summary>
+    /// CPU workload lever for the PC-performance controller: 0 = sharpest (default) …
+    /// <see cref="MaxSpeedLevel"/> = lightest. Applied live, no rebuild.
+    /// </summary>
+    public int SpeedLevel
+    {
+        get => _speedLevel;
+        set
+        {
+            lock (_gate)
+            {
+                var next = Math.Clamp(value, 0, MaxSpeedLevel);
+                if (_speedLevel == next) return;
+                _speedLevel = next;
+                if (_ctx is not null)
+                    TryControl(Vp8eSetCpuUsed, SpeedLevels[_speedLevel].CpuUsed);
             }
         }
     }
@@ -134,8 +202,71 @@ public sealed class ScreenVp8Encoder : IDisposable
             if (_ctx is null || _width != (uint)width || _height != (uint)height)
                 InitEncoderUnlocked((uint)width, (uint)height);
 
-            var i420 = PixelConverter.ToI420(width, height, width * 4, bgra, VideoPixelFormatsEnum.Bgra);
+            var i420 = BgraToI420(width, height, bgra);
             return EncodeI420Unlocked(i420);
+        }
+    }
+
+    /// <summary>
+    /// BT.601 limited-range BGRA → I420, rows split across cores. Replaces the library's
+    /// single-threaded per-pixel converter, which cost a large share of each full-HD frame.
+    /// </summary>
+    private byte[] BgraToI420(int width, int height, byte[] bgra)
+    {
+        var ySize = width * height;
+        var cw = (width + 1) / 2;
+        var ch = (height + 1) / 2;
+        var size = ySize + 2 * cw * ch;
+        if (_i420 is null || _i420.Length != size)
+            _i420 = new byte[size];
+        var dst = _i420;
+        var uOff = ySize;
+        var vOff = ySize + cw * ch;
+
+        Parallel.For(0, ch, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, _threads) }, cy =>
+        {
+            var y0 = cy * 2;
+            for (var dy = 0; dy < 2; dy++)
+            {
+                var y = y0 + dy;
+                if (y >= height) break;
+                var src = y * width * 4;
+                var drow = y * width;
+                for (var x = 0; x < width; x++)
+                {
+                    int b = bgra[src], g = bgra[src + 1], r = bgra[src + 2];
+                    dst[drow + x] = (byte)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                    src += 4;
+                }
+            }
+            var y1 = Math.Min(y0 + 1, height - 1);
+            for (var cx = 0; cx < cw; cx++)
+            {
+                var x0 = cx * 2;
+                var x1 = Math.Min(x0 + 1, width - 1);
+                int p00 = (y0 * width + x0) * 4, p01 = (y0 * width + x1) * 4;
+                int p10 = (y1 * width + x0) * 4, p11 = (y1 * width + x1) * 4;
+                var b = (bgra[p00] + bgra[p01] + bgra[p10] + bgra[p11] + 2) >> 2;
+                var g = (bgra[p00 + 1] + bgra[p01 + 1] + bgra[p10 + 1] + bgra[p11 + 1] + 2) >> 2;
+                var r = (bgra[p00 + 2] + bgra[p01 + 2] + bgra[p10 + 2] + bgra[p11 + 2] + 2) >> 2;
+                var ci = cy * cw + cx;
+                dst[uOff + ci] = (byte)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                dst[vOff + ci] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        });
+        return dst;
+    }
+
+    private void TryControl(int id, int value)
+    {
+        try
+        {
+            if (_ctx is not null)
+                VpxCodecControlInt(_ctx.__Instance, id, value);
+        }
+        catch
+        {
+            /* older vpxmd without the export: keep defaults */
         }
     }
 
@@ -180,7 +311,9 @@ public sealed class ScreenVp8Encoder : IDisposable
         cfg.GH = height;
         // timebase 1/fps + duration 1 ⇒ libvpx budgets TargetKbps across real wall-clock fps.
         cfg.GTimebase.Num = 1;
-        cfg.GTimebase.Den = (int)Math.Max(1, _fps);
+        cfg.GTimebase.Den = TimebaseDen;
+        // Several cores instead of one (the stream pinned exactly one core before).
+        cfg.GThreads = (uint)Math.Max(1, _threads);
         cfg.RcTargetBitrate = Math.Max(500, _targetKbps);
         // VBR spends bits on hard frames (UI text) instead of padding CBR on static P-frames.
         cfg.RcEndUsage = VpxRcMode.VPX_VBR;
@@ -195,7 +328,7 @@ public sealed class ScreenVp8Encoder : IDisposable
         cfg.RcMaxQuantizer = 36;
         cfg.KfMode = VpxKfMode.VPX_KF_AUTO;
         cfg.KfMinDist = 0;
-        cfg.KfMaxDist = _kfMaxDist > 0 ? _kfMaxDist : Math.Max(1, _fps);
+        cfg.KfMaxDist = _kfMaxDist > 0 ? _kfMaxDist : Math.Max(1, _fps * 3);
 
         var initRes = vpx_encoder.VpxCodecEncInitVer(
             _ctx, vp8cx.VpxCodecVp8Cx(), cfg, 0, VpxEncoderAbiVersion);
@@ -203,6 +336,15 @@ public sealed class ScreenVp8Encoder : IDisposable
             throw new InvalidOperationException(
                 $"VP8 EncInit failed: {vpx_codec.VpxCodecErrToString(initRes)}");
 
+        _cfg = cfg;
+        TryControl(Vp8eSetCpuUsed, SpeedLevels[_speedLevel].CpuUsed);
+        // Skip macroblocks that did not change (most of a desktop between frames).
+        TryControl(Vp8eSetStaticThreshold, 100);
+        // Lets the threads work on separate token partitions (2 → 4 partitions).
+        TryControl(Vp8eSetTokenPartitions, 2);
+        // Screen content: text / UI tuned rate control.
+        TryControl(Vp8eSetScreenContentMode, 1);
+        _lastEncodeTick = 0;
         _forceKeyFrame = true;
     }
 
@@ -219,10 +361,17 @@ public sealed class ScreenVp8Encoder : IDisposable
             {
                 VpxImage.VpxImgWrap(_img, VpxImgFmt.VPX_IMG_FMT_I420, _width, _height, 1, pFrame);
                 var flags = _forceKeyFrame ? VpxEflagForceKf : 0;
-                var pts = _pts++;
-                // duration = 1 timebase tick (timebase is 1/fps) ⇒ one frame of budget.
+                // Real elapsed duration (ms timebase) — rate control spends TargetKbps over
+                // wall-clock time whatever the current frame rate is.
+                var now = Environment.TickCount64;
+                var duration = _lastEncodeTick == 0
+                    ? (uint)(1000 / Math.Max(1u, _fps))
+                    : (uint)Math.Clamp(now - _lastEncodeTick, 1, 1000);
+                _lastEncodeTick = now;
+                var pts = _pts;
+                _pts += duration;
                 var encodeRes = vpx_encoder.VpxCodecEncode(
-                    _ctx, _img, pts, 1, flags, EncodeDeadlineUs);
+                    _ctx, _img, pts, duration, flags, SpeedLevels[_speedLevel].Deadline);
                 if (encodeRes != VpxCodecErrT.VPX_CODEC_OK)
                     throw new InvalidOperationException(
                         $"VP8 encode failed: {vpx_codec.VpxCodecErrToString(encodeRes)}");
@@ -264,6 +413,7 @@ public sealed class ScreenVp8Encoder : IDisposable
         _width = 0;
         _height = 0;
         _pts = 0;
+        _cfg = null;
     }
 
     public void Dispose()

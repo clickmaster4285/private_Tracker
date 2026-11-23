@@ -154,7 +154,9 @@ public class AppConfig
     /// Seconds between forced VP8 keyframes. Default 1. Do NOT set to 0 —
     /// all-I-frame encode starves the bitrate budget and looks blocky.
     /// </summary>
-    public int StreamKeyframeIntervalSec { get; init; } = 1;
+    public int StreamKeyframeIntervalSec { get; init; } = 3;
+    /// <summary>VP8 encoder threads; 0 = auto (cores - 1, max 4).</summary>
+    public int StreamEncodeThreads { get; init; } = 0;
     /// <summary>
     /// Minimum measured uplink (kbps) required before publishing. Below this
     /// the client skips publish and logs — avoids silent slideshow on thin links.
@@ -170,6 +172,20 @@ public class AppConfig
     /// exercised without NIC throttling. 0 = off. Never leave non-zero in fleet config.enc.
     /// </summary>
     public int StreamDebugSendDelayMs { get; init; } = 0;
+    /// <summary>Default stream capture target: "split" (half screen + half cam), "webcam", or "screen".</summary>
+    public string StreamDefaultSource { get; init; } = "split";
+
+    // ─── Shift Webcam Monitor ───
+    /// <summary>
+    /// When enabled, the employee's webcam stays on during their shift and feeds live view.
+    /// Default ON on Windows; off when ALPHA_WEBCAM_ENABLED=false.
+    /// </summary>
+    public bool WebcamEnabled { get; init; } = true;
+    public int WebcamFps { get; init; } = 15;
+    /// <summary>false (default) = webcam on for the whole shift, off outside it; true = on 24/7 while logged in.</summary>
+    public bool WebcamAlwaysOn { get; init; } = false;
+    /// <summary>Split view: webcam inset width as % of the frame (screen fills the rest).</summary>
+    public int StreamSplitCamPercent { get; init; } = 25;
 
     // ─── Offline-first screenshots (capture local → sync upload) ───
     public bool ScreenshotEnabled { get; init; } = true;
@@ -271,10 +287,16 @@ public class AppConfig
             StreamFps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_FPS"), out var streamFps) ? streamFps : 12, 1, 30),
             StreamMaxWidth = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MAX_WIDTH"), out var streamW) ? streamW : 1920, 320, 1920),
             StreamMaxBitrateKbps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MAX_BITRATE_KBPS"), out var streamBr) ? streamBr : 12000, 500, 15000),
-            StreamKeyframeIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_KEYFRAME_INTERVAL_SEC"), out var streamKf) ? streamKf : 1, 1, 10),
+            StreamKeyframeIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_KEYFRAME_INTERVAL_SEC"), out var streamKf) ? streamKf : 3, 1, 10),
+            StreamEncodeThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_ENCODE_THREADS"), out var encThreads) ? encThreads : 0, 0, 8),
             StreamMinUplinkKbps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MIN_UPLINK_KBPS"), out var streamMinUp) ? streamMinUp : 300, 100, 15000),
             StreamVp8LagFrames = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_VP8_LAG_FRAMES"), out var streamLag) ? streamLag : 0, 0, 5),
             StreamDebugSendDelayMs = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_DEBUG_SEND_DELAY_MS"), out var streamDbgDelay) ? streamDbgDelay : 0, 0, 500),
+            StreamDefaultSource = (GetEnv("ALPHA_STREAM_DEFAULT_SOURCE") ?? "split").Trim().ToLowerInvariant(),
+            WebcamEnabled = GetEnv("ALPHA_WEBCAM_ENABLED") is not ("0" or "false" or "False"),
+            WebcamFps = Math.Clamp(int.TryParse(GetEnv("ALPHA_WEBCAM_FPS"), out var camFps) ? camFps : 15, 5, 30),
+            WebcamAlwaysOn = GetEnv("ALPHA_WEBCAM_ALWAYS_ON") is "1" or "true" or "True",
+            StreamSplitCamPercent = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_SPLIT_CAM_PERCENT"), out var camPct) ? camPct : 25, 10, 50),
             ScreenshotEnabled = GetEnv("ALPHA_SCREENSHOT_ENABLED") is not ("0" or "false" or "False"),
             ScreenshotIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENSHOT_INTERVAL_SEC"), out var ssInt) ? ssInt : 30, 10, 600),
             ScreenshotMaxWidth = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENSHOT_MAX_WIDTH"), out var ssW) ? ssW : 1280, 320, 1920),

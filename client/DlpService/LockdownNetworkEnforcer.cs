@@ -38,6 +38,17 @@ internal static class LockdownNetworkEnforcer
     private const string AllowDnsTcpBase = RulePrefix + "ALLOW-DNS-TCP";
     private const string AllowDotBase = RulePrefix + "ALLOW-DOT";
     internal const string AllowMgmtTcpBase = RulePrefix + "ALLOW-MGMT-TCP";
+    /// <summary>
+    /// WebRTC media to the LAN SFU (Pion host ICE). Same management IPs as TCP, UDP ports
+    /// excluding 443 so the ActiveStore QUIC punch-through check stays green.
+    /// </summary>
+    internal const string AllowMgmtUdpBase = RulePrefix + "ALLOW-MGMT-UDP";
+    /// <summary>TURN relay (coturn) when <c>WEBRTC_TURN_*</c> is published into platformAllow.</summary>
+    internal const string AllowTurnUdpBase = RulePrefix + "ALLOW-TURN-UDP";
+    internal const string AllowTurnTcpBase = RulePrefix + "ALLOW-TURN-TCP";
+    internal const int TurnDefaultPort = 3478;
+    /// <summary>UDP remote ports for SFU ICE — every port except 443 (QUIC gate).</summary>
+    internal const string MgmtUdpRemotePorts = "1-442,444-65535";
     internal const string AllowWebTcpBase = RulePrefix + "ALLOW-WEB-TCP";
     /// <summary>Allow-list entries with an explicit port (<c>host:3000</c>) → that one TCP port.</summary>
     internal const string AllowWebPortBase = RulePrefix + "ALLOW-WEBPORT-TCP";
@@ -227,7 +238,7 @@ internal static class LockdownNetworkEnforcer
             portIps.ToDictionary(
                 kv => kv.Key,
                 kv => (IReadOnlyList<IPAddress>)kv.Value.Where(kept.Contains).ToList()));
-        var fp = "v299-web80-ports\n" +
+        var fp = "v300-webrtc-mgmt-udp\n" +
                  string.Join("\n", desired.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
                      .Select(kv => kv.Key + "=" + kv.Value));
 
@@ -408,7 +419,8 @@ internal static class LockdownNetworkEnforcer
         IReadOnlyList<IPAddress> webIps,
         IReadOnlyList<IPAddress> systemIps,
         IReadOnlyList<IPAddress> dnsIps,
-        IReadOnlyDictionary<int, IReadOnlyList<IPAddress>>? webPortIps = null)
+        IReadOnlyDictionary<int, IReadOnlyList<IPAddress>>? webPortIps = null,
+        IReadOnlyList<IPAddress>? turnIps = null)
     {
         if (mgmtPort is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(mgmtPort));
@@ -437,6 +449,8 @@ internal static class LockdownNetworkEnforcer
         AddChunks(AllowDnsTcpBase, dnsIps);
         AddChunks(AllowDotBase, dnsIps);
         AddChunks(AllowMgmtTcpBase + "-" + mgmtPort, mgmtIps);
+        // LAN SFU: signaling is TCP/443 (mgmt); RTP/ICE is UDP to ephemeral ports on the same IP.
+        AddChunks(AllowMgmtUdpBase, mgmtIps);
         AddChunks(AllowWebTcpBase, webIps);
         AddChunks(AllowSysTcpBase, systemIps);
         if (webPortIps is not null)
@@ -447,6 +461,14 @@ internal static class LockdownNetworkEnforcer
                     throw new ArgumentOutOfRangeException(nameof(webPortIps));
                 AddChunks(AllowWebPortBase + "-" + port, ips);
             }
+        }
+        // TURN host(s) from platformAllow that are not the management IP — TCP+UDP 3478 only.
+        if (turnIps is { Count: > 0 })
+        {
+            var mgmtSet = new HashSet<IPAddress>(mgmtIps);
+            var turnOnly = turnIps.Where(ip => !mgmtSet.Contains(ip)).ToList();
+            AddChunks(AllowTurnUdpBase + "-" + TurnDefaultPort, turnOnly);
+            AddChunks(AllowTurnTcpBase + "-" + TurnDefaultPort, turnOnly);
         }
         return rules;
     }
@@ -506,6 +528,26 @@ internal static class LockdownNetworkEnforcer
             var portToken = dash >= 0 ? rest[..dash] : rest;
             if (!int.TryParse(portToken, out var port) || port is < 1 or > 65535)
                 throw new InvalidOperationException("mgmt_tcp_port:" + name);
+            return ("tcp", portToken, "");
+        }
+        if (name.StartsWith(AllowMgmtUdpBase, StringComparison.OrdinalIgnoreCase))
+            return ("udp", MgmtUdpRemotePorts, "");
+        if (name.StartsWith(AllowTurnUdpBase + "-", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = name[(AllowTurnUdpBase.Length + 1)..];
+            var dash = rest.IndexOf('-');
+            var portToken = dash >= 0 ? rest[..dash] : rest;
+            if (!int.TryParse(portToken, out var port) || port is < 1 or > 65535)
+                throw new InvalidOperationException("turn_udp_port:" + name);
+            return ("udp", portToken, "");
+        }
+        if (name.StartsWith(AllowTurnTcpBase + "-", StringComparison.OrdinalIgnoreCase))
+        {
+            var rest = name[(AllowTurnTcpBase.Length + 1)..];
+            var dash = rest.IndexOf('-');
+            var portToken = dash >= 0 ? rest[..dash] : rest;
+            if (!int.TryParse(portToken, out var port) || port is < 1 or > 65535)
+                throw new InvalidOperationException("turn_tcp_port:" + name);
             return ("tcp", portToken, "");
         }
         // Never fall open to every port. Unknown names are a programming error.

@@ -91,6 +91,10 @@ foreach ($need in $requiredNames) {
 # Set ALPHA_BUNDLE_VC_REDIST=0 to skip download when IT already mirrored the exes.
 $redistDir = Join-Path $OutDir "redist"
 $skipDownload = $env:ALPHA_BUNDLE_VC_REDIST -eq "0"
+$projectDir = Split-Path -Parent $PSScriptRoot
+# Local cache (obj\ is not committed) so builds keep working when aka.ms is unreachable.
+$redistCache = Join-Path $projectDir "obj\vc-redist-cache"
+New-Item -ItemType Directory -Path $redistCache -Force | Out-Null
 New-Item -ItemType Directory -Path $redistDir -Force | Out-Null
 
 $redists = @(
@@ -103,6 +107,22 @@ foreach ($r in $redists) {
         Write-Host "  ✓ $($r.Name) (already present)"
         continue
     }
+    # Offline / no-internet builds: reuse a copy from the local cache or an earlier build
+    # output (the bin folder) before trying the internet.
+    $local = @()
+    $cached = Join-Path $redistCache $r.Name
+    if (Test-Path -LiteralPath $cached) { $local += Get-Item -LiteralPath $cached }
+    $binDir = Join-Path $projectDir "bin"
+    if (Test-Path -LiteralPath $binDir) {
+        $local += Get-ChildItem -LiteralPath $binDir -Recurse -Filter $r.Name -File -ErrorAction SilentlyContinue
+    }
+    $found = $local | Where-Object { $_.Length -gt 1MB -and $_.FullName -ne $dest } | Select-Object -First 1
+    if ($found) {
+        Copy-Item -LiteralPath $found.FullName -Destination $dest -Force
+        if (-not (Test-Path -LiteralPath $cached)) { Copy-Item -LiteralPath $found.FullName -Destination $cached -Force }
+        Write-Host "  ✓ $($r.Name) (local copy: $($found.FullName))"
+        continue
+    }
     if ($skipDownload) {
         throw "ensure-vpx-native: missing $dest and ALPHA_BUNDLE_VC_REDIST=0 (no download)."
     }
@@ -113,6 +133,7 @@ foreach ($r in $redists) {
             throw "download produced empty/small file"
         }
         Write-Host "  ✓ $($r.Name) ($([math]::Round((Get-Item $dest).Length/1MB, 1)) MB)"
+        Copy-Item -LiteralPath $dest -Destination (Join-Path $redistCache $r.Name) -Force -ErrorAction SilentlyContinue
     }
     catch {
         throw "ensure-vpx-native: failed to download $($r.Name): $_"
