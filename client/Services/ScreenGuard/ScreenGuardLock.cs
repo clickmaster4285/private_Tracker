@@ -14,6 +14,14 @@ public sealed class ScreenGuardLockState
     public double? CaptureProb { get; set; }
 }
 
+/// <summary>Admin's unlock message shown to the employee when the lock screen goes away.</summary>
+public sealed class ScreenGuardUnlockMessage
+{
+    public string UnlockedBy { get; set; } = "";
+    public string Note { get; set; } = "";
+    public DateTimeOffset UnlockedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
 /// <summary>
 /// Lock-on-capture: when ScreenGuard raises a capture alert the PC's screen is covered by a
 /// topmost warning (<c>client.exe --screenguard-lock</c>) until an administrator unlocks it from the
@@ -66,6 +74,47 @@ public static class ScreenGuardLock
         lock (Gate)
         {
             try { if (File.Exists(StatePath)) File.Delete(StatePath); } catch { /* retried next tick */ }
+        }
+    }
+
+    public static string MessagePath => Path.Combine(ScreenGuardPaths.Root, "unlock_message.json");
+
+    public static void WriteUnlockMessage(ScreenGuardUnlockMessage msg)
+    {
+        lock (Gate)
+        {
+            try
+            {
+                ScreenGuardPaths.EnsureDirs();
+                var tmp = MessagePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(msg, Json));
+                File.Move(tmp, MessagePath, overwrite: true);
+            }
+            catch { /* the unlock itself must not fail */ }
+        }
+    }
+
+    public static ScreenGuardUnlockMessage? ReadUnlockMessage()
+    {
+        lock (Gate)
+        {
+            try
+            {
+                return File.Exists(MessagePath)
+                    ? JsonSerializer.Deserialize<ScreenGuardUnlockMessage>(File.ReadAllText(MessagePath), Json)
+                    : null;
+            }
+            catch { return null; }
+        }
+    }
+
+    public static bool HasUnlockMessage => File.Exists(MessagePath);
+
+    public static void ClearUnlockMessage()
+    {
+        lock (Gate)
+        {
+            try { if (File.Exists(MessagePath)) File.Delete(MessagePath); } catch { /* ignore */ }
         }
     }
 

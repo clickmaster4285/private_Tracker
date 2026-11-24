@@ -20,13 +20,13 @@ public sealed record ScreenGuardOptions
     /// from the real analysis speed (Python: 3 frames ≈ 0.5 s on GPU; a CPU PC analyses every 1–2 s,
     /// where 3 fixed frames meant holding the phone ~6 s). Never more than StreakOn frames.
     /// </summary>
-    public double AlertHoldSec { get; init; } = 1.0;
+    public double AlertHoldSec { get; init; } = 0;   // 0 = exact handover rule: StreakOn frames in a row
     /// <summary>
     /// Run the heavy phone pipeline (Stage 1–3) only when the picture changed since the last run
     /// (largest 16×12-cell grey difference ≥ this, 0–255), while a phone is in view, or at least every
     /// IdleCaptureSec. 0 = run on every frame (Python behaviour).
     /// </summary>
-    public double MotionThreshold { get; init; } = 10.0;
+    public double MotionThreshold { get; init; } = 0; // 0 = phone pipeline on every frame (handover)
     public double IdleCaptureSec { get; init; } = 5.0;
     public int StreakOff { get; init; } = 3;
     public double SnapshotCooldownSec { get; init; } = 3.0;
@@ -212,6 +212,8 @@ public sealed class SgEngine : IDisposable
 
     private int EffectiveStreak(int maxFrames)
     {
+        // Handover rule (engine.py): streak_on / streak_off consecutive frames, no time conversion.
+        if (_opt.AlertHoldSec <= 0) return Math.Max(1, maxFrames);
         // Frames can never come faster than one analysis takes, so that is a floor for the spacing.
         var interval = Math.Max(_captureIntervalEma, _captureMsEma / 1000.0);
         if (interval <= 0) return Math.Max(1, maxFrames);

@@ -186,6 +186,22 @@ func (s *ScreenGuardService) SnapshotPath(rel string) (string, error) {
 // ── Lock-on-capture ──
 
 func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string) (*repository.ScreenGuardLock, error) {
+	l, err := s.repo.GetLockByEvent(ctx, eventID)
+	if err != nil || l != nil {
+		return l, err
+	}
+	// Self-heal: the alert was stored (e.g. by an older API build) but its lock row was not. The PC is
+	// locked and waiting, so create the lock now from the stored alert.
+	ev, err := s.repo.Get(ctx, eventID)
+	if err != nil || ev == nil {
+		return nil, err
+	}
+	if ev.EventType != "CAPTURE_ALERT" || !payloadFlag(ev.Payload, "lock") {
+		return nil, nil
+	}
+	if err := s.repo.CreateLock(ctx, ev); err != nil {
+		return nil, err
+	}
 	return s.repo.GetLockByEvent(ctx, eventID)
 }
 

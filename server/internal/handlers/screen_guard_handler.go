@@ -277,7 +277,8 @@ func (h *ScreenGuardHandler) LockStatus(c echo.Context) error {
 	if l.UnlockedAt != nil {
 		state = "unlocked"
 	}
-	return c.JSON(http.StatusOK, map[string]any{"state": state, "lockId": l.ID, "unlockedAt": l.UnlockedAt, "unlockedBy": l.UnlockedBy})
+	return c.JSON(http.StatusOK, map[string]any{"state": state, "lockId": l.ID, "unlockedAt": l.UnlockedAt,
+		"unlockedBy": l.UnlockedBy, "unlockNote": l.UnlockNote})
 }
 
 // ListLocks handles JWT GET /screen-guard/locks?status=active|all&employeeId=&limit=
@@ -300,7 +301,11 @@ func (h *ScreenGuardHandler) Unlock(c echo.Context) error {
 	var body struct {
 		Note string `json:"note"`
 	}
-	_ = c.Bind(&body)
+	// A body that is not {"note": "..."} must fail loudly: it used to be ignored, so a double-encoded
+	// body from the web silently stored an empty note and the employee never saw the message.
+	if err := c.Bind(&body); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "body must be {\"note\": \"...\"}")
+	}
 	uid, _ := c.Get("user_id").(string)
 	ok, err := h.svc.Unlock(c.Request().Context(), id, uid, truncate(strings.TrimSpace(body.Note), 500))
 	if err != nil {

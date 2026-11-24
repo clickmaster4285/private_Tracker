@@ -1462,7 +1462,7 @@ export const geofenceApi = {
   }) =>
     request<GeofenceZone>('/geofence-zones', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body,
     }),
   update: (
     id: number,
@@ -1476,7 +1476,7 @@ export const geofenceApi = {
   ) =>
     request<GeofenceZone>(`/geofence-zones/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(body),
+      body,
     }),
   delete: (id: number) =>
     request<{ message: string }>(`/geofence-zones/${id}`, { method: 'DELETE' }),
@@ -1723,7 +1723,7 @@ export const screenGuardApi = {
   unlock: (id: number, note?: string) =>
     request<{ unlocked: boolean; id: number }>(`/screen-guard/locks/${id}/unlock`, {
       method: 'POST',
-      body: JSON.stringify({ note: note ?? '' }),
+      body: { note: note ?? '' },
     }),
 };
 

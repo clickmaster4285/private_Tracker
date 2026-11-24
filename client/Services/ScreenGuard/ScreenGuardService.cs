@@ -145,14 +145,20 @@ public sealed class ScreenGuardService : BackgroundService
 
         if (!_modelsReady || DateTime.UtcNow >= _nextModelCheckUtc)
         {
-            var ok = await new ScreenGuardModelDownloader(_config, _http, _logger)
-                .EnsureAsync(emp.DeviceToken!, ct).ConfigureAwait(false);
+            var downloader = new ScreenGuardModelDownloader(_config, _http, _logger);
+            var ok = await downloader.EnsureAsync(emp.DeviceToken!, ct).ConfigureAwait(false);
+            if (downloader.Downloaded > 0 && _engine is not null)
+            {
+                // A model changed on the server (e.g. a new Stage 1): reopen the session with it.
+                _logger.LogInformation("ScreenGuard: {N} model(s) updated - reloading", downloader.Downloaded);
+                CloseSession("models_updated");
+            }
             if (ok != _modelsReady)
                 _logger.LogInformation("ScreenGuard models {State}", ok ? "ready" : "not available yet");
             if (!ok && _modelsReady)
                 ok = ScreenGuardModelDownloader.AllPresent(_config.ScreenGuardCocoFallback);
             _modelsReady = ok;
-            _nextModelCheckUtc = DateTime.UtcNow + (ok ? TimeSpan.FromHours(12) : TimeSpan.FromMinutes(5));
+            _nextModelCheckUtc = DateTime.UtcNow + (ok ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(5));
             if (!ok)
             {
                 _liveStatus = "SCREENGUARD: models not available yet (downloading from the server)";
@@ -287,7 +293,16 @@ public sealed class ScreenGuardService : BackgroundService
             var st = doc.RootElement.TryGetProperty("state", out var v) ? v.GetString() : null;
             if (st == "unlocked")
             {
-                ScreenGuardLock.Clear(); // the lock window sees the file gone and closes itself
+                string Str(string name) => doc.RootElement.TryGetProperty(name, out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? p.GetString() ?? "" : "";
+                ScreenGuardLock.WriteUnlockMessage(new ScreenGuardUnlockMessage
+                {
+                    UnlockedBy = Str("unlockedBy"),
+                    Note = Str("unlockNote"),
+                    UnlockedAt = DateTimeOffset.UtcNow,
+                });
+                ScreenGuardLock.Clear(); // the lock window turns into the admin's unlock message, then closes
+                ScreenGuardLock.LaunchWindow(); // shows the message if the lock window was not running
                 _logger.LogInformation("ScreenGuard: PC unlocked by an administrator (ref {Id})", state.EventId);
             }
         }

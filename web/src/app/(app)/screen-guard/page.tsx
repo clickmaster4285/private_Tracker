@@ -120,15 +120,25 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
             <DialogTitle>Unlock {confirm?.employeeName || confirm?.employeeId}&apos;s PC?</DialogTitle>
           </DialogHeader>
           <p className="text-sm text-muted-foreground">
-            The lock screen disappears on the PC within a few seconds. The unlock is recorded with your name.
+            The red lock screen on the PC turns into a green &ldquo;This PC has been unlocked&rdquo; screen within a few
+            seconds. The unlock is recorded with your name.
           </p>
+          <label htmlFor="sg-unlock-message" className="text-sm font-medium">
+            Message to the employee <span className="font-normal text-muted-foreground">(optional)</span>
+          </label>
           <textarea
+            id="sg-unlock-message"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            rows={2}
-            placeholder="Note (optional), e.g. spoke with employee"
+            rows={4}
+            maxLength={500}
+            placeholder="e.g. Photographing the screen is not allowed. If you need a copy of a document, ask IT. Next time this is reported to HR."
             className="w-full rounded-md border border-border bg-background p-2 text-sm"
           />
+          <p className="-mt-1 flex justify-between text-xs text-muted-foreground">
+            <span>Shown in large text on the employee&apos;s screen until they press OK.</span>
+            <span>{note.length}/500</span>
+          </p>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setConfirm(null)} className="h-9 rounded-md border border-border px-3 text-sm">
               Cancel

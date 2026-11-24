@@ -3,6 +3,58 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-24: **Unlock screen shows the role, not the admin's name (3.0.42, client).** "Unlocked by the
+> administrator at HH:mm" (bold) replaces "Unlocked by <name>"; the server still records who unlocked. The note label is sized to its wrapped text
+> (TextRenderer.MeasureText) instead of a fixed 300 px, so there is no big gap above / below it. Lab-tested.
+>
+> - 2026-11-24: **Lock screen polish + re-lock from the unlock message (3.0.41, client).** Siren / forced
+> volume removed (`ScreenGuardAlarm` deleted; 3.0.40 shipped it). Warning now "breathes": a 40 ms timer fades the
+> background dark ↔ bright red and the title white ↔ amber with a cosine ease (1.6 s cycle, double-buffered) instead
+> of a hard 400 ms toggle. "Ref:" line removed (time stays bold, no employee id). Unlock message: heading
+> "MESSAGE FROM YOUR ADMINISTRATOR", note in 30 pt bold (24 pt if > 160 chars), no dark box behind it. While the
+> message is shown a 300 ms watch re-locks in place when the tracker writes a new `lock.json` (phone captured
+> again — alerts repeat every snapshot cooldown while the phone stays up), instead of waiting for OK. Lab-tested:
+> lock → pulse (R 96→196→96) → message → re-lock → unlock → exit.
+>
+> - 2026-11-24: **Admin unlock note actually reaches the employee + louder lock screen (3.0.39, web + client + server).**
+> Root cause of "note never shown": `screenGuardApi.unlock` passed `body: JSON.stringify({note})` and `request()`
+> stringifies again, so the API got a JSON string, `c.Bind` failed silently and every `unlock_note` was saved empty
+> (locks 1–5). Web now passes the object (same double-encode fixed in geofence create/update); server `Unlock`
+> returns 400 on a bad body instead of storing ''. Web dialog: "Message to the employee" box (500 chars, counter).
+> Lock screen (`ScreenGuardLockHost`): background flashes dark/bright red and the title white/amber every 400 ms
+> (~1.25 Hz, under 3 Hz); employee id removed; "Locked at HH:mm:ss · date" in bold; new `ScreenGuardAlarm` plays a
+> looping generated siren and forces the default speaker to 100 % / unmuted (Core Audio IAudioEndpointVolume,
+> re-asserted every ~1.2 s), restoring the employee's volume + mute when the lock ends. Lab-tested on the dev PC.
+> Rebuild Windows Setup; restart API for the 400 hardening (optional — the web fix alone saves notes).
+>
+> - 2026-11-24: **ScreenGuard Stage 1 v2 model + COCO fallback off (3.0.36, client + server model).**
+> Lab PC (i5-6500, 3.0.34) measured 2.5 s per phone check and one check every ~5 s (`MAX_CPU_DUTY` 0.5),
+> so a capture locked only after ~15 s; yolo11x (COCO) was ~1.7 s of each check. Server
+> `phone_worker/screenguard/models/onnx/stage1_yolo_best.onnx` is now the export of
+> `stage1_yolo_v2_640_best.pt` (YOLO26x 640, classes face/phone, ONNX `[1,6,8400]` - same decoder; old file kept
+> as `stage1_yolo_v1_best.onnx.bak`). Client: `ALPHA_SCREENGUARD_COCO_FALLBACK` default **false** (`.env` too);
+> yolo11x is loaded only when the fallback is on and a stale copy is deleted; models are re-checked every **1 h**
+> (was 12 h) and a changed file closes the session so the next frame reloads it. 14-image check (COCO off): same
+> faces/phones on all, same outcomes on 13; one phone-at-ear image went SAFE → CAPTURE 0.90 (the taller v2 box
+> misses the ear-call rule). v2 alone is ~2× slower than v1 alone. Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **Admin unlock note shown to the employee (3.0.35, client + server).** DeviceAuth
+> `GET /screen-guard/lock/:eventId` now returns `unlockNote` (+ `unlockedBy` name). On `unlocked` the tracker writes
+> `screenguard\unlock_message.json`, deletes `lock.json` and (re)launches `--screenguard-lock`; the red lock screen
+> turns into a green "This PC has been unlocked — Unlocked by … — Message from your administrator: …" screen with
+> **OK** (auto-close 30 s without a note, 10 min with one); also opens message-only when the lock window was not
+> running. Server self-heal: `GetLockByEvent` creates a missing lock row from a stored `CAPTURE_ALERT` with
+> `payload.lock=true` (alert stored by an older API build). Lab-tested both paths.
+>
+> - 2026-11-23: **ScreenGuard phone detection = exact handover logic (3.0.34, client).** Defaults restored to
+> `config.yaml` / `engine.py`: `ALPHA_SCREENGUARD_COCO_FALLBACK=true` (COCO yolo11x class 67 phones merged at IoU
+> < 0.35 **and** pose head-boxes merged into the face geometry used by Stage 2/3), phone pipeline on every frame
+> (`ALPHA_SCREENGUARD_MOTION_THRESHOLD=0`), alert = `STREAK_ON` (3) consecutive frames ≥ 0.50
+> (`ALPHA_SCREENGUARD_ALERT_HOLD_SEC=0`; >0 re-enables the time-based hold). Parity vs Python ONNX (COCO on, 14 images):
+> 0 field mismatches, outcomes 14/14, Δp 0.000000; alert timing identical ([F,F,T,T]). Kept (no logic change): ORT
+> no-spin, `MAX_CPU_DUTY` rest. Cost: yolo11x (228 MB) downloads to each PC and every frame is slower, so 3 frames
+> take longer on CPU. Lock-on-capture fires on that alert. Rebuild Windows Setup (re-bake `config.enc`).
+>
 > - 2026-11-23: **ScreenGuard lock-on-capture — only an admin can unlock (3.0.32, client + server + web).**
 > The first capture alert while unlocked writes LocalAppData `screenguard\lock.json` (alert id, employee,
 > time) and starts `client.exe --screenguard-lock` (per-session mutex): WinForms topmost borderless window on

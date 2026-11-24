@@ -44,7 +44,8 @@ public sealed class SgCaptureDetector : IDisposable
     {
         _stage1 = new InferenceSession(models.Stage1, ortOptions);
         _pose = new InferenceSession(models.Pose, ortOptions);
-        _coco = models.Coco is { } c && File.Exists(c) ? new InferenceSession(c, ortOptions) : null;
+        // COCO yolo11x only when the fallback is on (it is the largest model: ~230 MB RAM + ~1.7 s/frame on CPU).
+        _coco = opt.UseCocoFallback && models.Coco is { } c && File.Exists(c) ? new InferenceSession(c, ortOptions) : null;
         _fusion = new InferenceSession(models.Stage3, ortOptions);
 
         using var doc = JsonDocument.Parse(File.ReadAllText(models.Stage3Config));

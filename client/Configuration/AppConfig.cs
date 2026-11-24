@@ -192,14 +192,14 @@ public class AppConfig
     /// <summary>Frames analysed per second (CPU budget; the webcam itself runs at ALPHA_WEBCAM_FPS).</summary>
     public double ScreenGuardFps { get; init; } = 2.0;
     /// <summary>Also run the big COCO yolo11x phone detector (217 MB, slow on CPU).</summary>
-    public bool ScreenGuardCocoFallback { get; init; }
+    public bool ScreenGuardCocoFallback { get; init; } = true;
     public double ScreenGuardThreshold { get; init; } = 0.50;
     public int ScreenGuardStreakOn { get; init; } = 3;
     public int ScreenGuardStreakOff { get; init; } = 3;
     /// <summary>Seconds the phone must stay in capture position before alerting (converted to frames by real speed).</summary>
-    public double ScreenGuardAlertHoldSec { get; init; } = 1.0;
+    public double ScreenGuardAlertHoldSec { get; init; } = 0;
     /// <summary>Phone pipeline runs only when the picture changes (16×12 grey cell diff ≥ this) — 0 = every frame.</summary>
-    public double ScreenGuardMotionThreshold { get; init; } = 10.0;
+    public double ScreenGuardMotionThreshold { get; init; } = 0;
     /// <summary>Run the phone pipeline at least this often even when nothing moves.</summary>
     public double ScreenGuardIdleCaptureSec { get; init; } = 5.0;
     /// <summary>Max share of time ScreenGuard computes (rest = idle) — keeps CPU for live stream + apps.</summary>
@@ -336,15 +336,16 @@ public class AppConfig
             StreamSplitCamPercent = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_SPLIT_CAM_PERCENT"), out var camPct) ? camPct : 25, 10, 50),
             ScreenGuardEnabled = GetEnv("ALPHA_SCREENGUARD_ENABLED") is not ("0" or "false" or "False"),
             ScreenGuardFps = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_FPS"), 2.0), 0.2, 10.0),
+            // Handover parity: config.yaml use_coco_fallback: true (COCO phones + pose faces in the geometry).
             ScreenGuardCocoFallback = GetEnv("ALPHA_SCREENGUARD_COCO_FALLBACK") is "1" or "true" or "True",
             ScreenGuardThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_THRESHOLD"), 0.50), 0.05, 0.95),
             ScreenGuardStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_ON"), out var sgOn) ? sgOn : 3, 1, 20),
-            ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 10.0), 0, 255),
+            ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 0), 0, 255),
             ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),
             ScreenGuardMaxCpuDuty = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_CPU_DUTY"), 0.5), 0.1, 1.0),
             ScreenGuardLockOnAlert = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ALERT") is not ("0" or "false" or "False"),
             ScreenGuardOpenCvThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_OPENCV_THREADS"), out var sgCv) ? sgCv : 1, 1, 8),
-            ScreenGuardAlertHoldSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ALERT_HOLD_SEC"), 1.0), 0.1, 30),
+            ScreenGuardAlertHoldSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ALERT_HOLD_SEC"), 0), 0, 30),
             ScreenGuardStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_OFF"), out var sgOff) ? sgOff : 3, 1, 20),
             ScreenGuardSnapshotCooldownSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_SNAPSHOT_COOLDOWN_SEC"), 3.0), 0.5, 600),
             ScreenGuardPrimaryMinHFrac = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PRIMARY_MIN_H_FRAC"), 0.14), 0.02, 0.9),

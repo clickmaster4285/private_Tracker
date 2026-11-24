@@ -157,6 +157,9 @@ public sealed class ScreenGuardModelDownloader
         _logger = logger;
     }
 
+    /// <summary>Model files replaced by this EnsureAsync call (the running session must reload them).</summary>
+    public int Downloaded { get; private set; }
+
     public static bool AllPresent(bool withCoco) =>
         Required.Concat(withCoco ? new[] { CocoFile } : Array.Empty<string>())
             .All(n => File.Exists(Path.Combine(ScreenGuardPaths.ModelsDir, n)));
@@ -168,6 +171,12 @@ public sealed class ScreenGuardModelDownloader
         var baseUrl = (_config.ServerUrl ?? "").Trim().TrimEnd('/');
         var wanted = Required.ToList();
         if (_config.ScreenGuardCocoFallback) wanted.Add(CocoFile);
+        else
+        {
+            // Fallback off: drop a 217 MB yolo11x left by an older build.
+            try { var stale = Path.Combine(ScreenGuardPaths.ModelsDir, CocoFile); if (File.Exists(stale)) File.Delete(stale); }
+            catch { /* in use by a running session: removed on a later check */ }
+        }
 
         Dictionary<string, long>? manifest = null;
         if (!string.IsNullOrEmpty(baseUrl))
@@ -226,6 +235,7 @@ public sealed class ScreenGuardModelDownloader
                 await src.CopyToAsync(dst, 81920, ct).ConfigureAwait(false);
             }
             File.Move(tmp, dest, overwrite: true);
+            Downloaded++;
         }
         finally
         {

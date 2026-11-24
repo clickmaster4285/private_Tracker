@@ -342,7 +342,7 @@ if (args.Contains("--screenguard-lock"))
     }
     try
     {
-        if (client.Services.ScreenGuard.ScreenGuardLock.IsLocked)
+        if (client.Services.ScreenGuard.ScreenGuardLock.IsLocked || client.Services.ScreenGuard.ScreenGuardLock.HasUnlockMessage)
         {
 #if FACE_WINFORMS_LOCKER
             client.Services.ScreenGuard.WinForms.ScreenGuardLockHost.Run();
