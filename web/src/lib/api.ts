@@ -1682,6 +1682,9 @@ export interface ScreenGuardEvent {
   payload: Record<string, unknown>;
   snapshotBytes: number;
   hasSnapshot: boolean;
+  /** Desktop screenshot taken at the moment of the alert (before the lock screen). */
+  screenBytes: number;
+  hasScreen: boolean;
   syncedAt: string;
 }
 
@@ -1715,6 +1718,8 @@ export const screenGuardApi = {
     }),
   /** Absolute path for <img src> through the Next rewrite (cookies included). */
   snapshotSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/snapshot`,
+  /** Desktop screenshot captured with the alert. */
+  screenSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/screen`,
   /** Blocked screens (status=active: still locked; all: full history, newest first, cursor paged). */
   locks: (params: {
     status?: 'active' | 'all';
@@ -1753,6 +1758,7 @@ export interface ScreenGuardLock {
   unlockedBy: string;
   unlockNote: string;
   hasSnapshot: boolean;
+  hasScreen: boolean;
   /** Why the PC locked: capture | multiple_persons | unknown_person. */
   reason: string;
 }
@@ -2626,3 +2632,251 @@ export const antivirusApi = {
     }),
 };
 export { ApiError };
+
+// ──────────────────────────
+// CCTV API — sites → NVRs → cameras (the server probes each stream over RTSP)
+// ──────────────────────────
+
+export type CctvVendor = 'hikvision' | 'dahua' | 'uniview' | 'generic';
+export type CctvStatus = 'unknown' | 'online' | 'offline' | 'auth_failed' | 'not_found' | 'error';
+
+export interface CctvSite {
+  id: number;
+  name: string;
+  address: string;
+  timezone: string;
+  notes: string;
+  nvrCount: number;
+  cameraCount: number;
+  onlineCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvNvr {
+  id: number;
+  siteId: number;
+  siteName: string;
+  name: string;
+  vendor: CctvVendor;
+  host: string;
+  rtspPort: number;
+  httpPort: number;
+  username: string;
+  hasPassword: boolean;
+  channelCount: number;
+  pathTemplate: string;
+  transport: 'tcp' | 'udp';
+  enabled: boolean;
+  status: CctvStatus;
+  lastCheckedAt: string | null;
+  lastError: string;
+  notes: string;
+  cameraCount: number;
+  onlineCount: number;
+  sampleRtspUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvCamera {
+  id: number;
+  nvrId: number;
+  nvrName: string;
+  siteId: number;
+  siteName: string;
+  name: string;
+  channel: number;
+  stream: 'main' | 'sub';
+  rtspUrl: string;
+  urlOverride: string;
+  username: string;
+  hasPassword: boolean;
+  enabled: boolean;
+  status: CctvStatus;
+  codec: string;
+  audioCodec: string;
+  lastLatencyMs: number | null;
+  lastCheckedAt: string | null;
+  lastError: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvTestResult {
+  status: CctvStatus;
+  statusCode?: number;
+  codec?: string;
+  audioCodec?: string;
+  latencyMs: number;
+  error?: string;
+  rtspUrl: string;
+  checkedAt: string;
+}
+
+export interface CctvScanResult {
+  nvrId: number;
+  stream: 'main' | 'sub';
+  online: number;
+  created: number;
+  channels: {
+    channel: number;
+    status: CctvStatus;
+    codec?: string;
+    audioCodec?: string;
+    latencyMs: number;
+    error?: string;
+    cameraId?: number;
+    created: boolean;
+  }[];
+}
+
+export interface CctvSummary {
+  sites: number;
+  nvrs: number;
+  cameras: number;
+  online: number;
+  offline: number;
+  authFailed: number;
+  unknown: number;
+}
+
+export interface CctvSitePayload {
+  name: string;
+  address?: string;
+  timezone?: string;
+  notes?: string;
+}
+
+/** password: omit to keep the stored one, '' to clear it. */
+export interface CctvNvrPayload {
+  siteId: number;
+  name: string;
+  vendor: CctvVendor;
+  host: string;
+  rtspPort?: number;
+  httpPort?: number;
+  username?: string;
+  password?: string;
+  channelCount?: number;
+  pathTemplate?: string;
+  transport?: 'tcp' | 'udp';
+  enabled?: boolean;
+  notes?: string;
+}
+
+/** password: omit to keep the stored one, '' to clear it. */
+export interface CctvCameraPayload {
+  nvrId: number;
+  name: string;
+  channel: number;
+  stream: 'main' | 'sub';
+  rtspUrl?: string;
+  username?: string;
+  password?: string;
+  enabled?: boolean;
+  notes?: string;
+}
+
+export const cctvApi = {
+  summary: () => request<CctvSummary>('/cctv/summary'),
+
+  listSites: () => request<{ sites: CctvSite[]; total: number }>('/cctv/sites'),
+  createSite: (body: CctvSitePayload) => request<CctvSite>('/cctv/sites', { method: 'POST', body }),
+  updateSite: (id: number, body: CctvSitePayload) => request<CctvSite>(`/cctv/sites/${id}`, { method: 'PUT', body }),
+  deleteSite: (id: number) => request<{ message: string }>(`/cctv/sites/${id}`, { method: 'DELETE' }),
+
+  listNvrs: (siteId?: number) =>
+    request<{ nvrs: CctvNvr[]; total: number }>('/cctv/nvrs', { params: { siteId } }),
+  createNvr: (body: CctvNvrPayload) => request<CctvNvr>('/cctv/nvrs', { method: 'POST', body }),
+  updateNvr: (id: number, body: CctvNvrPayload) => request<CctvNvr>(`/cctv/nvrs/${id}`, { method: 'PUT', body }),
+  deleteNvr: (id: number) => request<{ message: string }>(`/cctv/nvrs/${id}`, { method: 'DELETE' }),
+  testNvr: (id: number) => request<CctvTestResult>(`/cctv/nvrs/${id}/test`, { method: 'POST', body: {} }),
+  scanNvr: (id: number, body: { stream: 'main' | 'sub'; createMissing: boolean }) =>
+    request<CctvScanResult>(`/cctv/nvrs/${id}/scan`, { method: 'POST', body }),
+
+  listCameras: (params: { siteId?: number; nvrId?: number; status?: string; search?: string; page?: number; perPage?: number }) =>
+    request<{ data: CctvCamera[]; total: number; page: number; perPage: number; totalPages: number }>('/cctv/cameras', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  createCamera: (body: CctvCameraPayload) => request<CctvCamera>('/cctv/cameras', { method: 'POST', body }),
+  updateCamera: (id: number, body: CctvCameraPayload) =>
+    request<CctvCamera>(`/cctv/cameras/${id}`, { method: 'PUT', body }),
+  deleteCamera: (id: number) => request<{ message: string }>(`/cctv/cameras/${id}`, { method: 'DELETE' }),
+  testCamera: (id: number) => request<CctvTestResult>(`/cctv/cameras/${id}/test`, { method: 'POST', body: {} }),
+};
+
+// ──────────────────────────
+// Control room (max-viewer seats) + live CCTV camera video
+// ──────────────────────────
+
+export interface ControlRoomViewer {
+  userId: string;
+  name: string;
+  isAdmin: boolean;
+  joinedAt: string;
+}
+
+export interface ControlRoomState {
+  viewers: ControlRoomViewer[];
+  maxViewers: number;
+}
+
+/** 409 body when the room is full. */
+export class ControlRoomFullError extends Error {
+  constructor(public state: ControlRoomState, message: string) {
+    super(message);
+  }
+}
+
+/** 410 body: the seat was taken by an admin, opened in another tab, or expired. */
+export class ControlRoomKickedError extends Error {
+  constructor(public reason: 'admin_priority' | 'opened_elsewhere' | 'expired' | string) {
+    super(reason);
+  }
+}
+
+async function controlRoomPost<T>(path: string): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 409) throw new ControlRoomFullError(body as ControlRoomState, body.message || 'Control room is full');
+  if (res.status === 410) throw new ControlRoomKickedError(body.reason || 'expired');
+  if (res.status === 401) {
+    // Let the shared helper refresh the session and retry once.
+    return request<T>(path, { method: 'POST', body: {} });
+  }
+  if (!res.ok) throw new ApiError(body.message || `Request failed with status ${res.status}`, res.status, body.detail);
+  return body as T;
+}
+
+export const controlRoomApi = {
+  status: () => request<ControlRoomState>('/control-room/status'),
+  join: () =>
+    controlRoomPost<ControlRoomState & { sessionId: string; iceServers?: IceServerConfig[] }>('/control-room/sessions'),
+  heartbeat: (sessionId: string) =>
+    controlRoomPost<ControlRoomState>(`/control-room/sessions/${encodeURIComponent(sessionId)}/heartbeat`),
+  /** Fire-and-forget; survives page unload. */
+  leave: (sessionId: string) => {
+    const url = `${API_BASE}/control-room/sessions/${encodeURIComponent(sessionId)}/leave`;
+    if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(url)) return;
+    void fetch(url, { method: 'POST', credentials: 'include', keepalive: true }).catch(() => {});
+  },
+};
+
+export const cctvLiveApi = {
+  config: () => request<{ iceServers: IceServerConfig[] }>('/cctv/live/config'),
+  /** Non-trickle WebRTC: send the complete offer, get the complete answer. */
+  watch: (cameraId: number, sdp: string) =>
+    request<{ sessionId: string; sdp: string }>(`/cctv/cameras/${cameraId}/live`, { method: 'POST', body: { sdp } }),
+  close: (sessionId: string) => {
+    const url = `${API_BASE}/cctv/live/${encodeURIComponent(sessionId)}/close`;
+    if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(url)) return;
+    void fetch(url, { method: 'POST', credentials: 'include', keepalive: true }).catch(() => {});
+  },
+};

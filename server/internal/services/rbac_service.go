@@ -75,6 +75,7 @@ var rbacCatalog = []moduleSeed{
 			{Key: "logs", Name: "Logs", Route: "/logs/comprehensive"},
 			{Key: "charts", Name: "Charts", Route: "/charts/productivity"},
 			{Key: "live-stream", Name: "Live Stream", Route: "/live-stream"},
+			{Key: "control-room", Name: "Control Room", Route: "/control-room"},
 		},
 	},
 	{
@@ -130,6 +131,12 @@ var rbacCatalog = []moduleSeed{
 			{Key: "settings/billing", Name: "Billing & Subscription", Route: "/settings/billing"},
 			{Key: "settings/compliance", Name: "GDPR & Compliance", Route: "/settings/compliance"},
 			{Key: "settings/security", Name: "Security Settings", Route: "/settings/security"},
+		},
+	},
+	{
+		Key: "cctv-module", Name: "CCTV", SortOrder: 12,
+		Submodules: []submodulesSeed{
+			{Key: "cctv", Name: "Sites, NVRs & Cameras", Route: "/cctv"},
 		},
 	},
 }

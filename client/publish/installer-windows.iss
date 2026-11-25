@@ -638,12 +638,78 @@ begin
   SaveStringToFile(LogPath, LogText, False);
 end;
 
+// Trust the organisation TLS root CA (nginx HTTPS, e.g. mkcert) machine-wide so the
+// tracker AND the LocalSystem DLP service accept https://<server>. The bake copies the
+// PUBLIC certificate to {app}\tls\rootCA.pem (publish/ensure-tls-ca.sh); no file = no-op.
+// Silent on success. On failure the error is logged to {app}\tls\ca_install.log and
+// shown in a message box — also under /VERYSILENT /SUPPRESSMSGBOXES (MsgBox is not
+// suppressible) — except when setup runs as SYSTEM (silent auto-update in session 0,
+// where nobody can see or click the box and it would block the update forever).
+// A failure does NOT abort setup: the PC keeps the old trust state and IT can re-run
+//   certutil -addstore -f Root "<app>\tls\rootCA.pem"
+procedure InstallOrgTlsCa;
+var
+  CaPath, LogPath, CertUtil, Output, Msg: string;
+  ResultCode: Integer;
+  Ok: Boolean;
+  Raw: AnsiString;
+begin
+  CaPath := ExpandConstant('{app}\tls\rootCA.pem');
+  if not FileExists(CaPath) then
+  begin
+    Log('InstallOrgTlsCa: no bundled CA (' + CaPath + ') — skipped');
+    Exit;
+  end;
+
+  WizardForm.StatusLabel.Caption := 'Installing organisation security certificate…';
+  LogPath := ExpandConstant('{app}\tls\ca_install.log');
+  CertUtil := ExpandConstant('{sys}\certutil.exe');
+  DeleteFile(LogPath);
+
+  // cmd /S /C "<whole line>" — /S strips only the outer quotes; output goes to the log.
+  Ok := Exec(ExpandConstant('{cmd}'),
+    '/S /C ""' + CertUtil + '" -f -addstore Root "' + CaPath + '" > "' + LogPath + '" 2>&1"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  Output := '';
+  if LoadStringFromFile(LogPath, Raw) then
+    Output := Trim(String(Raw));
+
+  if Ok and (ResultCode = 0) then
+  begin
+    Log('InstallOrgTlsCa: trusted ' + CaPath + ' in LocalMachine\Root');
+    Exit;
+  end;
+
+  if not Ok then
+    Msg := 'Could not start certutil.exe (' + SysErrorMessage(ResultCode) + ').'
+  else
+    Msg := 'certutil exit code ' + IntToStr(ResultCode) + '.';
+  SaveStringToFile(LogPath, #13#10 + 'RESULT: FAILED — ' + Msg + #13#10, True);
+  Log('InstallOrgTlsCa: FAILED — ' + Msg + ' ' + Output);
+
+  if CompareText(GetUserNameString, 'SYSTEM') = 0 then
+    Exit;
+
+  MsgBox(
+    '{#MyAppName} could not install the organisation security certificate.'#13#10#13#10 +
+    Msg + #13#10 + Output + #13#10#13#10 +
+    'Without it this PC cannot connect to the server over HTTPS ' +
+    '("The SSL connection could not be established").'#13#10#13#10 +
+    'Fix: run as Administrator:'#13#10 +
+    '  certutil -addstore -f Root "' + CaPath + '"'#13#10#13#10 +
+    'Log: ' + LogPath,
+    mbError, MB_OK);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
     // CRT system install BEFORE service start — face ORT / vpx need it on clean Win10.
     InstallVcRedists;
+    // TLS trust BEFORE service start — the DLP service pulls policy over https at once.
+    InstallOrgTlsCa;
     if not InstallDlpServiceVerified then
       RaiseException(
         'DLP service failed verified LocalSystem startup. Setup aborted; ' +

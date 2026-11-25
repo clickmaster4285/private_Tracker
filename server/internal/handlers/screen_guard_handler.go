@@ -66,7 +66,8 @@ type screenGuardUpload struct {
 }
 
 // Upload handles DeviceAuth multipart POST /screen-guard/events/upload
-// (field "event" = JSON, optional file "snapshot" = JPEG). Idempotent on the event id.
+// (field "event" = JSON, optional file "snapshot" = webcam JPEG, optional file "screen" = desktop
+// screenshot JPEG taken with the alert). Idempotent on the event id.
 func (h *ScreenGuardHandler) Upload(c echo.Context) error {
 	empID, _ := c.Get("employee_id").(string)
 	if strings.TrimSpace(empID) == "" {
@@ -108,6 +109,15 @@ func (h *ScreenGuardHandler) Upload(c echo.Context) error {
 		}
 	}
 
+	// Desktop screenshot: best effort — an unreadable / oversized one is dropped, never fails the alert.
+	var screen []byte
+	if fh, err := c.FormFile("screen"); err == nil && fh.Size <= h.svc.MaxSnapBytes() {
+		if src, err := fh.Open(); err == nil {
+			screen, _ = io.ReadAll(io.LimitReader(src, h.svc.MaxSnapBytes()+1))
+			src.Close()
+		}
+	}
+
 	ev := &repository.ScreenGuardEvent{
 		ID:            in.ID,
 		EmployeeID:    empID,
@@ -122,7 +132,7 @@ func (h *ScreenGuardHandler) Upload(c echo.Context) error {
 		CaptureProb:   in.CaptureProb,
 		Payload:       in.Payload,
 	}
-	replay, err := h.svc.Save(c.Request().Context(), ev, snapshot)
+	replay, err := h.svc.Save(c.Request().Context(), ev, snapshot, screen)
 	if err != nil {
 		msg := err.Error()
 		switch {
@@ -224,8 +234,13 @@ func (h *ScreenGuardHandler) Summary(c echo.Context) error {
 	return c.JSON(http.StatusOK, s)
 }
 
-// Snapshot handles JWT GET /screen-guard/events/:id/snapshot (annotated alert JPEG).
-func (h *ScreenGuardHandler) Snapshot(c echo.Context) error {
+// Snapshot handles JWT GET /screen-guard/events/:id/snapshot (annotated webcam alert JPEG).
+func (h *ScreenGuardHandler) Snapshot(c echo.Context) error { return h.serveMedia(c, false) }
+
+// Screen handles JWT GET /screen-guard/events/:id/screen (desktop screenshot taken with the alert).
+func (h *ScreenGuardHandler) Screen(c echo.Context) error { return h.serveMedia(c, true) }
+
+func (h *ScreenGuardHandler) serveMedia(c echo.Context, screen bool) error {
 	id := strings.TrimSpace(c.Param("id"))
 	if _, err := uuid.Parse(id); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid id")
@@ -234,10 +249,17 @@ func (h *ScreenGuardHandler) Snapshot(c echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
-	if ev == nil || ev.SnapshotRelPath == "" {
+	if ev == nil {
 		return echo.NewHTTPError(http.StatusNotFound, "no snapshot")
 	}
-	abs, err := h.svc.SnapshotPath(ev.SnapshotRelPath)
+	rel := ev.SnapshotRelPath
+	if screen {
+		rel = ev.ScreenRelPath
+	}
+	if rel == "" {
+		return echo.NewHTTPError(http.StatusNotFound, "no snapshot")
+	}
+	abs, err := h.svc.SnapshotPath(rel)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid path")
 	}

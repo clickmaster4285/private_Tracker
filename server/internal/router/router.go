@@ -42,6 +42,8 @@ func Setup(
 	faceHandler *handlers.FaceHandler,
 	antivirusHandler *handlers.AntivirusHandler,
 	screenGuardHandler *handlers.ScreenGuardHandler,
+	cctvHandler *handlers.CCTVHandler,
+	controlRoomHandler *handlers.ControlRoomHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -316,6 +318,38 @@ func Setup(
 	geofence.PUT("/:id", geofenceHandler.UpdateZone)
 	geofence.DELETE("/:id", geofenceHandler.DeleteZone)
 
+	// CCTV: sites → NVRs → cameras (the server probes each stream over RTSP)
+	if cctvHandler != nil {
+		cctv := protected.Group("/cctv")
+		cctv.GET("/summary", cctvHandler.Summary)
+		cctv.GET("/sites", cctvHandler.ListSites)
+		cctv.POST("/sites", cctvHandler.CreateSite)
+		cctv.PUT("/sites/:id", cctvHandler.UpdateSite)
+		cctv.DELETE("/sites/:id", cctvHandler.DeleteSite)
+		cctv.GET("/nvrs", cctvHandler.ListNVRs)
+		cctv.POST("/nvrs", cctvHandler.CreateNVR)
+		cctv.PUT("/nvrs/:id", cctvHandler.UpdateNVR)
+		cctv.DELETE("/nvrs/:id", cctvHandler.DeleteNVR)
+		cctv.POST("/nvrs/:id/test", cctvHandler.TestNVR)
+		cctv.POST("/nvrs/:id/scan", cctvHandler.ScanNVR)
+		cctv.GET("/cameras", cctvHandler.ListCameras)
+		cctv.POST("/cameras", cctvHandler.CreateCamera)
+		cctv.PUT("/cameras/:id", cctvHandler.UpdateCamera)
+		cctv.DELETE("/cameras/:id", cctvHandler.DeleteCamera)
+		cctv.POST("/cameras/:id/test", cctvHandler.TestCamera)
+	}
+
+	// Control room: max-viewer seats + live CCTV video (server pulls RTSP, serves WebRTC)
+	if controlRoomHandler != nil {
+		protected.GET("/control-room/status", controlRoomHandler.Status)
+		protected.POST("/control-room/sessions", controlRoomHandler.Join)
+		protected.POST("/control-room/sessions/:id/heartbeat", controlRoomHandler.Heartbeat)
+		protected.POST("/control-room/sessions/:id/leave", controlRoomHandler.Leave)
+		protected.GET("/cctv/live/config", controlRoomHandler.LiveConfig)
+		protected.POST("/cctv/cameras/:id/live", controlRoomHandler.CameraLive)
+		protected.POST("/cctv/live/:sessionId/close", controlRoomHandler.CameraLiveClose)
+	}
+
 	// Departments
 	depts := protected.Group("/departments")
 	depts.GET("", departmentHandler.ListDepartments)
@@ -449,6 +483,7 @@ func Setup(
 		protected.GET("/screen-guard/events", screenGuardHandler.List)
 		protected.GET("/screen-guard/summary", screenGuardHandler.Summary)
 		protected.GET("/screen-guard/events/:id/snapshot", screenGuardHandler.Snapshot)
+		protected.GET("/screen-guard/events/:id/screen", screenGuardHandler.Screen)
 		protected.GET("/screen-guard/locks", screenGuardHandler.ListLocks)
 		protected.POST("/screen-guard/locks/unlock-all", screenGuardHandler.UnlockAll)
 		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)

@@ -30,6 +30,10 @@ type ScreenGuardEvent struct {
 	SnapshotRelPath string          `json:"-"`
 	SnapshotBytes   int             `json:"snapshotBytes"`
 	HasSnapshot     bool            `json:"hasSnapshot"`
+	// Desktop screenshot taken with the alert (migration 083).
+	ScreenRelPath string `json:"-"`
+	ScreenBytes   int    `json:"screenBytes"`
+	HasScreen     bool   `json:"hasScreen"`
 	SyncedAt        time.Time       `json:"syncedAt"`
 }
 
@@ -65,18 +69,19 @@ func NewScreenGuardRepo(pool *pgxpool.Pool) *ScreenGuardRepo {
 
 const screenGuardCols = `e.id::text, e.employee_id, COALESCE(emp.name, ''), e.machine_id, e.session_id::text, e.event_type,
 	e.person_id, e.occurred_at, e.front_s, e.present_total_s, e.absent_total_s, e.capture_prob, e.payload,
-	e.snapshot_rel_path, e.snapshot_bytes, e.synced_at`
+	e.snapshot_rel_path, e.snapshot_bytes, e.screen_rel_path, e.screen_bytes, e.synced_at`
 
 func scanScreenGuardEvent(row pgx.Row) (*ScreenGuardEvent, error) {
 	var r ScreenGuardEvent
 	var payload []byte
 	if err := row.Scan(&r.ID, &r.EmployeeID, &r.EmployeeName, &r.MachineID, &r.SessionID, &r.EventType,
 		&r.PersonID, &r.OccurredAt, &r.FrontS, &r.PresentTotalS, &r.AbsentTotalS, &r.CaptureProb, &payload,
-		&r.SnapshotRelPath, &r.SnapshotBytes, &r.SyncedAt); err != nil {
+		&r.SnapshotRelPath, &r.SnapshotBytes, &r.ScreenRelPath, &r.ScreenBytes, &r.SyncedAt); err != nil {
 		return nil, err
 	}
 	r.Payload = json.RawMessage(payload)
 	r.HasSnapshot = r.SnapshotRelPath != ""
+	r.HasScreen = r.ScreenRelPath != ""
 	return &r, nil
 }
 
@@ -101,12 +106,12 @@ func (r *ScreenGuardRepo) Insert(ctx context.Context, ev *ScreenGuardEvent) (boo
 	tag, err := r.pool.Exec(ctx, `
 		INSERT INTO screen_guard_events (id, employee_id, machine_id, session_id, event_type, person_id,
 			occurred_at, front_s, present_total_s, absent_total_s, capture_prob, payload,
-			snapshot_rel_path, snapshot_bytes)
-		VALUES ($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+			snapshot_rel_path, snapshot_bytes, screen_rel_path, screen_bytes)
+		VALUES ($1::uuid, $2, $3, $4::uuid, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16)
 		ON CONFLICT (id) DO NOTHING`,
 		ev.ID, ev.EmployeeID, ev.MachineID, ev.SessionID, ev.EventType, ev.PersonID, ev.OccurredAt,
 		ev.FrontS, ev.PresentTotalS, ev.AbsentTotalS, ev.CaptureProb, string(payload),
-		ev.SnapshotRelPath, ev.SnapshotBytes)
+		ev.SnapshotRelPath, ev.SnapshotBytes, ev.ScreenRelPath, ev.ScreenBytes)
 	if err != nil {
 		return false, err
 	}
@@ -206,13 +211,15 @@ type ScreenGuardLock struct {
 	UnlockedBy   string     `json:"unlockedBy"`
 	UnlockNote   string     `json:"unlockNote"`
 	HasSnapshot  bool       `json:"hasSnapshot"`
+	HasScreen    bool       `json:"hasScreen"`
 	// Reason: capture | multiple_persons | unknown_person (migration 082).
 	Reason string `json:"reason"`
 }
 
 const screenGuardLockCols = `l.id, l.event_id::text, l.employee_id, COALESCE(emp.name, ''), l.machine_id, l.locked_at,
 	l.capture_prob, l.unlocked_at, COALESCE(NULLIF(u.name, ''), l.unlocked_by), l.unlock_note,
-	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> ''), l.reason`
+	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> ''), l.reason,
+	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.screen_rel_path <> '')`
 
 const screenGuardLockFrom = ` FROM screen_guard_locks l
 	LEFT JOIN employees emp ON emp.employee_id = l.employee_id
@@ -221,7 +228,7 @@ const screenGuardLockFrom = ` FROM screen_guard_locks l
 func scanScreenGuardLock(row pgx.Row) (*ScreenGuardLock, error) {
 	var l ScreenGuardLock
 	if err := row.Scan(&l.ID, &l.EventID, &l.EmployeeID, &l.EmployeeName, &l.MachineID, &l.LockedAt,
-		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason); err != nil {
+		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason, &l.HasScreen); err != nil {
 		return nil, err
 	}
 	return &l, nil

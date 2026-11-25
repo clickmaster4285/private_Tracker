@@ -26,6 +26,9 @@ public sealed class ScreenGuardService : BackgroundService
     private readonly WebcamCaptureService _webcam;
     private readonly HttpClient _http;
     private readonly ILogger<ScreenGuardService> _logger;
+    // ScreenCaptureService depends on this service (live "ScreenGuard Detection" source), so it is
+    // resolved lazily on the first alert instead of being constructor-injected (DI cycle).
+    private readonly IServiceProvider _services;
 
     private SgEngine? _engine;
     private string? _sessionEmployee;
@@ -37,8 +40,9 @@ public sealed class ScreenGuardService : BackgroundService
     private DateTime _nextLockPollUtc = DateTime.MinValue;
 
     public ScreenGuardService(AppConfig config, ILogStore store, WebcamCaptureService webcam,
-        HttpClient http, ILogger<ScreenGuardService> logger)
+        HttpClient http, ILogger<ScreenGuardService> logger, IServiceProvider services)
     {
+        _services = services;
         _config = config;
         _store = store;
         _webcam = webcam;
@@ -208,6 +212,25 @@ public sealed class ScreenGuardService : BackgroundService
         var duty = Math.Clamp(_config.ScreenGuardMaxCpuDuty, 0.1, 1.0);
         var minRest = (int)(spent * (1.0 / duty - 1.0));
         return Math.Max(Math.Max(50, minRest), intervalMs - spent);
+    }
+
+    /// <summary>Primary-monitor screenshot as JPEG (≤ 1600 px wide, q75), or null when capture fails.</summary>
+    private byte[]? CaptureDesktopJpeg()
+    {
+        try
+        {
+            var capture = _services.GetService(typeof(ScreenCaptureService)) as ScreenCaptureService;
+            var frame = capture?.CaptureStill(1600);
+            if (frame is null || frame.Width <= 0 || frame.Height <= 0) return null;
+            using var bgr = ToBgr(frame);
+            Cv2.ImEncode(".jpg", bgr, out var jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 75));
+            return jpeg;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "ScreenGuard: desktop screenshot for the alert failed");
+            return null;
+        }
     }
 
     private static Mat ToBgr(ScreenFrame frame)
@@ -457,8 +480,15 @@ public sealed class ScreenGuardService : BackgroundService
             dir, sessionId,
             ev =>
             {
-                if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT") TryLockOnAlert(ev, employeeId);
-                ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId);
+                byte[]? screen = null;
+                if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
+                {
+                    // Grab the desktop BEFORE the lock window covers it: this is what was on screen
+                    // when the phone was pointed at it / the other person was looking.
+                    screen = CaptureDesktopJpeg();
+                    TryLockOnAlert(ev, employeeId);
+                }
+                ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId, screen);
             });
         _sessionEmployee = employeeId;
         _logger.LogInformation("ScreenGuard session started for {Emp} → {Dir} (identity: {Src})",

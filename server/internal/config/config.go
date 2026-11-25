@@ -49,6 +49,9 @@ type Config struct {
 	// ScreenGuard: ONNX models served to PCs + alert snapshot storage.
 	ScreenGuard ScreenGuardConfig
 
+	// CCTV: server-side RTSP checks for sites → NVRs → cameras.
+	CCTV CCTVConfig
+
 	// Face configures biometric enrollment media + FaceWorker shared secret.
 	Face FaceConfig
 
@@ -83,6 +86,25 @@ type ScreenGuardConfig struct {
 	ModelsDir        string
 	MediaDir         string
 	MaxSnapshotBytes int64
+}
+
+// CCTVConfig tunes the server's own RTSP probes (connection test, channel scan, health sweep).
+type CCTVConfig struct {
+	CredentialKey     string // CCTV_CREDENTIAL_KEY, else JWT_SECRET (AES-GCM for stored passwords)
+	ProbeTimeoutSec   int
+	ProbeConcurrency  int
+	HealthIntervalSec int // 0 = no background sweep
+
+	// Live camera relay (RTSP → WebRTC) for the control room.
+	LiveMaxCameras       int // cameras pulled at once
+	LiveMaxViewers       int // viewers per camera
+	ControlRoomMaxViewer int // people inside the control room at once
+
+	// H.265 → H.264 conversion for the browser (FFmpeg). Path "" = ffmpeg on PATH, "off" = none.
+	FFmpegPath        string
+	TranscodeMaxWidth int
+	TranscodeKbps     int
+	TranscodeEncoder  string
 }
 
 // ScreenshotsConfig points at media/screenshots/{emp}/{yyyy}/{MM}/{dd}/….
@@ -294,6 +316,20 @@ func Load() (*Config, error) {
 			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
 		},
 
+		CCTV: CCTVConfig{
+			CredentialKey:        strings.TrimSpace(getEnv("CCTV_CREDENTIAL_KEY", "")),
+			ProbeTimeoutSec:      getEnvInt("CCTV_PROBE_TIMEOUT_SEC", 5),
+			ProbeConcurrency:     getEnvInt("CCTV_PROBE_CONCURRENCY", 8),
+			HealthIntervalSec:    getEnvInt("CCTV_HEALTH_INTERVAL_SEC", 300),
+			LiveMaxCameras:       getEnvInt("CCTV_LIVE_MAX_CAMERAS", 64),
+			LiveMaxViewers:       getEnvInt("CCTV_LIVE_MAX_VIEWERS_PER_CAMERA", 8),
+			ControlRoomMaxViewer: getEnvInt("CONTROL_ROOM_MAX_VIEWERS", 2),
+			FFmpegPath:           strings.TrimSpace(getEnv("CCTV_FFMPEG_PATH", "")),
+			TranscodeMaxWidth:    getEnvInt("CCTV_TRANSCODE_MAX_WIDTH", 1280),
+			TranscodeKbps:        getEnvInt("CCTV_TRANSCODE_KBPS", 2000),
+			TranscodeEncoder:     strings.TrimSpace(getEnv("CCTV_TRANSCODE_ENCODER", "libx264")),
+		},
+
 		Screenshots: ScreenshotsConfig{
 			Dir:            strings.TrimSpace(getEnv("SCREENSHOTS_DIR", "media/screenshots")),
 			MaxUploadBytes: getEnvInt64("SCREENSHOTS_MAX_UPLOAD_BYTES", 2<<20),
@@ -344,6 +380,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.JWT.Secret == "" {
 		return nil, fmt.Errorf("JWT_SECRET is required")
+	}
+	if cfg.CCTV.CredentialKey == "" {
+		cfg.CCTV.CredentialKey = cfg.JWT.Secret
 	}
 	if cfg.Face.EmbeddingKeySecret == "" {
 		cfg.Face.EmbeddingKeySecret = cfg.JWT.Secret

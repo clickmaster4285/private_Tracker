@@ -3,6 +3,77 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-25: **H.265 cameras play in the browser + camera preview on /cctv (server + web).** Lab NVR
+> cameras 6–9 are H.265 on main and sub, so `POST /cctv/cameras/:id/live` returned 502 ("unsupported video codec
+> H265"). The relay now falls back to FFmpeg (`internal/cctvstream/transcode.go`): RTSP/TCP in → H.264 baseline
+> Annex-B (≤ `CCTV_TRANSCODE_MAX_WIDTH` 1280, `CCTV_TRANSCODE_KBPS` 2000, keyframe ~2 s, SPS/PPS repeated, AUDs) →
+> packetized to the same shared WebRTC track; one FFmpeg per watched camera, killed with the relay. Order:
+> H.264 main passthrough → H.264 sub passthrough → FFmpeg on main. `CCTV_FFMPEG_PATH` (empty = PATH, "off" =
+> disabled), `CCTV_TRANSCODE_ENCODER` (libx264 | h264_nvenc | h264_qsv | h264_amf). Live-checked on cameras
+> 6/7/8/9: H.264 delivered, connected, ~12 fps, first picture ~7.7 s (the camera's keyframe interval). Web
+> `/cctv` camera rows gain an eye **Preview** button (dialog with the live tile). FFmpeg must be installed on
+> the API host. Restart API.
+>
+> - 2026-11-25: **Control Room + live CCTV video + login landing fix (server + web).** New full-screen
+> `/control-room` (route group `(control-room)`, no sidebar) showing every online PC (screen + webcam via the
+> existing live-stream tiles) and every enabled CCTV camera, all selected by default; the URL only records what
+> was switched off (`off`, `offcam`), plus `per` (4/9/16/25 tiles per page) and `p`. Entered from a toggle in the
+> centre of the top bar (shows seats taken, e.g. 1/2); the same toggle exits. RBAC submodule `control-room`
+> (Monitoring) — seeded, granted per role on `/roles`; enforced server-side (`AccessChecker`). **Seats:**
+> `CONTROL_ROOM_MAX_VIEWERS` (2), in memory (single API process); JWT `POST /control-room/sessions` (201 /
+> 403 / 409 full), `…/:id/heartbeat` every 5 s (410 `{reason}`: `admin_priority` | `opened_elsewhere` |
+> `expired`), `…/:id/leave` (sendBeacon on tab close), `GET /control-room/status`. An admin entering a full
+> room takes the seat of the non-admin who has watched longest; a user arriving at a full room is refused;
+> seats expire 30 s without a heartbeat; a second tab of the same user replaces the first. **Live cameras:**
+> new `internal/cctvstream` — one RTSP pull per camera (TCP interleaved, `rtspprobe.OpenStream`:
+> DESCRIBE/SETUP/PLAY, keepalive) shared by every viewer, fanned out over WebRTC with the SFU's ICE/NAT
+> config (`SFU.NewPeerConnection`); SPS/PPS from the SDP are injected before keyframes; H.264 only (an H.265
+> main stream falls back to the sub stream); relay stops 15 s after its last viewer. Non-trickle JWT
+> `POST /cctv/cameras/:id/live {sdp}` → `{sessionId, sdp}`, `POST /cctv/live/:sessionId/close`,
+> `GET /cctv/live/config`; needs `control-room` or `cctv`. Caps `CCTV_LIVE_MAX_CAMERAS` (64),
+> `CCTV_LIVE_MAX_VIEWERS_PER_CAMERA` (8). **Login fix:** login always went to `/dashboard`, so roles without
+> Dashboard landed on `/unauthorized`. New `getLandingPath` (AppSidebar.tsx): non-admin with `control-room` →
+> control room; else allowed `?redirect=`; else dashboard; else first allowed sidebar page; else profile. Used by
+> login, `/` and the access-denied button. The system admin still lands on the dashboard. Restart API.
+>
+> - 2026-11-25: **New CCTV module — sites → NVRs → cameras over RTSP from the server (server + web).**
+> Migration **084** `cctv_sites` / `cctv_nvrs` / `cctv_cameras` (soft delete cascades site → NVRs → cameras;
+> unique site name, unique `(nvr, channel, stream)`). NVR vendor templates: Hikvision `/Streaming/Channels/101`,
+> Dahua `/cam/realmonitor?channel=1&subtype=0`, Uniview `/unicast/c1/s0/live`, Generic path template
+> (`{channel}` `{channel2}` `{subtype}` `{streamno}` `{stream}`); a camera may use its own full RTSP URL
+> (user:pass in it is moved into the credentials) and its own login. Passwords AES-GCM sealed
+> (`CCTV_CREDENTIAL_KEY`, else JWT_SECRET), never returned — URLs come back as `user:****@`. New
+> dependency-free `internal/rtspprobe` (OPTIONS + DESCRIBE, Basic/Digest, SDP → codec). JWT `/cctv/*`:
+> summary, sites/nvrs/cameras CRUD, `POST /nvrs/:id/test`, `POST /nvrs/:id/scan` (probes channels 1..N, adds a
+> camera per streaming channel; stops after channel 1 rejects the password so the NVR account is not locked),
+> `POST /cameras/:id/test`. Background sweep every `CCTV_HEALTH_INTERVAL_SEC` (300; 0 = off): NVRs in parallel
+> (`CCTV_PROBE_CONCURRENCY`), each NVR's cameras one at a time, skips the rest once NVR credentials fail.
+> RBAC module `cctv-module` / submodule `cctv`; web `/cctv` (sidebar Monitoring → CCTV). No live video yet
+> (config + health only). Restart API (**084**).
+>
+> - 2026-11-25: **ScreenGuard alerts carry a desktop screenshot next to the camera image (client + server + web).**
+> On CAPTURE_ALERT / PERSON_ALERT the tracker grabs the primary monitor (`ScreenCaptureService.CaptureStill(1600)`,
+> JPEG q75) **before** the lock window is launched, queues it as `pending\<id>.screen.jpg` and uploads it as the
+> multipart part `screen` (best effort — an invalid / oversized screen is dropped, never fails the alert).
+> `ScreenCaptureService` is resolved lazily (it depends on `ScreenGuardService` → DI cycle). Server: migration
+> **083** `screen_guard_events.screen_rel_path/screen_bytes` (`{id}_screen.jpg` in `SCREEN_GUARD_MEDIA_DIR`), events
+> and locks expose `hasScreen`, new JWT `GET /screen-guard/events/:id/screen`. Web `/screen-guard`: alert cards,
+> Locked-PC cards and both dialogs show **Camera | Screen** side by side. Restart API (**083**) before PCs get the
+> build; rebuild Windows Setup.
+>
+> - 2026-11-25: **Windows installer trusts the nginx HTTPS root CA silently (3.0.46, installer).** Client PCs
+> failed login with "The SSL connection could not be established": nginx serves a mkcert certificate and only the
+> dev PC trusted the mkcert CA (the 2.0.3 `InstallOrgTlsCa` step was removed on 2026-11-14). New
+> `publish/ensure-tls-ca.sh` (run by `build-installer.sh`) bakes the **public** `rootCA.pem` into
+> `publish/windows/tls/` — `ALPHA_TLS_CA_FILE` (env / `client/.env`), else `client/certs/rootCA.pem`, else the
+> mkcert CAROOT; refuses any file with a PRIVATE KEY; fails the bake when `ALPHA_SERVER_URL` is `https://` and no CA
+> is found (`ALPHA_TLS_CA_FILE=none` for a publicly trusted cert). Inno `InstallOrgTlsCa` (ssPostInstall, before the
+> DLP service starts) runs `certutil -f -addstore Root {app}\tls\rootCA.pem` (LocalMachine, so tracker + SYSTEM
+> service both trust it): silent on success; on failure writes `{app}\tls\ca_install.log` and shows a MsgBox even
+> under `/VERYSILENT /SUPPRESSMSGBOXES` — except when setup runs as SYSTEM (silent auto-update, session 0), where it
+> only logs. Failure does not abort setup. Installer-Parity: rebuild Windows Setup. PCs that already cannot reach the
+> HTTPS server cannot auto-update to this build — reinstall them once (or run certutil by hand).
+>
 > - 2026-11-24: **ScreenGuard speed-up, no logic change (3.0.45, client).** Person locks waited for the phone models
 > every frame (~4 s/check on the lab PC → ~12–25 s to lock). `ScreenGuardOptions.AsyncCapture` (tracker only): the
 > phone pipeline (`DetectAndClassify`) runs on a background task on a copy of the frame; the face / identity / person

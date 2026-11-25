@@ -11,7 +11,7 @@ import {
   Clock, Settings, ChevronLeft, ChevronDown, ChevronRight, X,
   ClipboardList, UserCheck, MapPin, Trophy, FileBarChart, AlertTriangle,
   Eye, CalendarDays, Navigation, Route,
-  Monitor, ListChecks, Globe2,
+  Monitor, ListChecks, Globe2, Cctv,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { usePermissions } from "@/lib/permissions";
@@ -237,6 +237,13 @@ const navSections: NavSection[] = [
         icon: Radio,
         path: "/live-stream",
         module: "live-stream",
+      },
+
+      {
+        label: "CCTV",
+        icon: Cctv,
+        path: "/cctv",
+        module: "cctv",
       },
     ],
   },
@@ -498,7 +505,55 @@ function collectModulePaths(): { path: string; module?: string }[] {
   });
 }
 
-const MODULE_PATHS = collectModulePaths();
+// Guarded routes that have no sidebar entry (opened from the top bar toggle).
+const EXTRA_GUARDED_PATHS: { path: string; module: string }[] = [
+  { path: "/control-room", module: "control-room" },
+];
+
+const MODULE_PATHS = [...collectModulePaths(), ...EXTRA_GUARDED_PATHS];
+
+export const CONTROL_ROOM_PATH = "/control-room";
+export const CONTROL_ROOM_MODULE = "control-room";
+
+/**
+ * Where a user lands after login (and from "/" or the access-denied page).
+ *  1. A non-admin with the Control Room permission → the control room.
+ *  2. The page they were sent away from (?redirect=), when their role allows it.
+ *  3. Dashboard, when allowed.
+ *  4. The first sidebar page their role allows.
+ *  5. My Profile (open to every role).
+ * The system admin lands on the dashboard and enters the control room from the top bar.
+ */
+export function getLandingPath(
+  user: { role: string; permissions?: string[] | null } | null | undefined,
+  redirect?: string | null,
+  opts: { skipControlRoom?: boolean } = {},
+): string {
+  if (!user) return "/login";
+  const isAdmin = user.role === "company_admin";
+  const perms = Array.isArray(user.permissions) ? new Set(user.permissions) : null;
+  const can = (module: string) => isAdmin || !perms || perms.has(module);
+  const allowedPath = (path: string) => {
+    const m = findModuleForPath(path);
+    return !m || can(m);
+  };
+
+  if (!opts.skipControlRoom && !isAdmin && perms?.has(CONTROL_ROOM_MODULE)) return CONTROL_ROOM_PATH;
+  if (
+    redirect &&
+    redirect.startsWith("/") &&
+    !redirect.startsWith("//") &&
+    !["/", "/login", "/dashboard", "/unauthorized"].includes(redirect) &&
+    allowedPath(redirect)
+  ) {
+    return redirect;
+  }
+  if (can("dashboard")) return "/dashboard";
+  for (const entry of MODULE_PATHS) {
+    if (entry.module && entry.path !== CONTROL_ROOM_PATH && can(entry.module)) return entry.path;
+  }
+  return "/settings/profile";
+}
 
 /** Resolve the permission module key guarding a pathname (undefined = unguarded). */
 export function findModuleForPath(pathname: string): string | undefined {
