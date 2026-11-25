@@ -32,21 +32,14 @@ type CCTVSiteListResponse struct {
 // ── NVRs ─────────────────────────────────────────────────────────────────
 
 // CCTVNVRRequest is used for create and update. On update a nil Password keeps the
-// stored one; "" clears it.
+// stored one; "" clears it. The server always uses RTSP port 554 over TCP.
 type CCTVNVRRequest struct {
-	SiteID       int64   `json:"siteId"`
-	Name         string  `json:"name"`
-	Vendor       string  `json:"vendor"`
-	Host         string  `json:"host"`
-	RTSPPort     int     `json:"rtspPort"`
-	HTTPPort     int     `json:"httpPort"`
-	Username     string  `json:"username"`
-	Password     *string `json:"password"`
-	ChannelCount int     `json:"channelCount"`
-	PathTemplate string  `json:"pathTemplate"`
-	Transport    string  `json:"transport"`
-	Enabled      *bool   `json:"enabled"`
-	Notes        string  `json:"notes"`
+	SiteID   int64   `json:"siteId"`
+	Name     string  `json:"name"`
+	Host     string  `json:"host"`
+	Username string  `json:"username"`
+	Password *string `json:"password"`
+	Notes    string  `json:"notes"`
 }
 
 type CCTVNVRResponse struct {
@@ -54,16 +47,10 @@ type CCTVNVRResponse struct {
 	SiteID        int64      `json:"siteId"`
 	SiteName      string     `json:"siteName"`
 	Name          string     `json:"name"`
-	Vendor        string     `json:"vendor"`
+	Vendor        string     `json:"vendor"` // detected URL style: hikvision | dahua | uniview
 	Host          string     `json:"host"`
-	RTSPPort      int        `json:"rtspPort"`
-	HTTPPort      int        `json:"httpPort"`
 	Username      string     `json:"username"`
 	HasPassword   bool       `json:"hasPassword"`
-	ChannelCount  int        `json:"channelCount"`
-	PathTemplate  string     `json:"pathTemplate"`
-	Transport     string     `json:"transport"`
-	Enabled       bool       `json:"enabled"`
 	Status        string     `json:"status"`
 	LastCheckedAt *time.Time `json:"lastCheckedAt"`
 	LastError     string     `json:"lastError"`
@@ -81,44 +68,30 @@ type CCTVNVRListResponse struct {
 	Total int               `json:"total"`
 }
 
-// CCTVScanRequest probes channels 1..channelCount of an NVR over RTSP.
-type CCTVScanRequest struct {
-	Stream        string `json:"stream"`        // main | sub (default main)
-	CreateMissing bool   `json:"createMissing"` // add a camera for every channel that answers
-}
-
-type CCTVScanChannel struct {
-	Channel    int    `json:"channel"`
-	Status     string `json:"status"`
-	Codec      string `json:"codec,omitempty"`
-	AudioCodec string `json:"audioCodec,omitempty"`
-	LatencyMs  int    `json:"latencyMs"`
-	Error      string `json:"error,omitempty"`
-	CameraID   *int64 `json:"cameraId,omitempty"`
-	Created    bool   `json:"created"`
-}
-
-type CCTVScanResponse struct {
-	NVRID    int64             `json:"nvrId"`
-	Stream   string            `json:"stream"`
-	Online   int               `json:"online"`
-	Created  int               `json:"created"`
-	Channels []CCTVScanChannel `json:"channels"`
-}
-
 // ── Cameras ──────────────────────────────────────────────────────────────
 
-// CCTVCameraRequest is used for create and update. Password: nil keeps, "" clears.
+// CCTVCameraRequest creates or updates one camera (one NVR channel).
 type CCTVCameraRequest struct {
-	NVRID    int64   `json:"nvrId"`
-	Name     string  `json:"name"`
-	Channel  int     `json:"channel"`
-	Stream   string  `json:"stream"`
-	RTSPURL  string  `json:"rtspUrl"` // optional full override; creds in it are moved to username/password
-	Username string  `json:"username"`
-	Password *string `json:"password"`
-	Enabled  *bool   `json:"enabled"`
-	Notes    string  `json:"notes"`
+	NVRID   int64  `json:"nvrId"`
+	Name    string `json:"name"`
+	Channel int    `json:"channel"`
+	Stream  string `json:"stream"`
+	Notes   string `json:"notes"`
+}
+
+// CCTVBulkCameraRequest adds one camera per channel in [ChannelFrom, ChannelTo], named
+// "<NVR name> · Ch N". Channels that already have a camera on that stream are skipped.
+type CCTVBulkCameraRequest struct {
+	NVRID       int64  `json:"nvrId"`
+	ChannelFrom int    `json:"channelFrom"`
+	ChannelTo   int    `json:"channelTo"`
+	Stream      string `json:"stream"`
+}
+
+type CCTVBulkCameraResponse struct {
+	Created  int   `json:"created"`
+	Skipped  int   `json:"skipped"`  // channels that already had a camera
+	Channels []int `json:"channels"` // channels created
 }
 
 type CCTVCameraResponse struct {
@@ -131,10 +104,6 @@ type CCTVCameraResponse struct {
 	Channel       int        `json:"channel"`
 	Stream        string     `json:"stream"`
 	RTSPURL       string     `json:"rtspUrl"` // effective URL, password masked
-	URLOverride   string     `json:"urlOverride"`
-	Username      string     `json:"username"`
-	HasPassword   bool       `json:"hasPassword"`
-	Enabled       bool       `json:"enabled"`
 	Status        string     `json:"status"`
 	Codec         string     `json:"codec"`
 	AudioCodec    string     `json:"audioCodec"`

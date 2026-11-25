@@ -183,22 +183,6 @@ func (h *CCTVHandler) TestNVR(c echo.Context) error {
 	return c.JSON(http.StatusOK, resp)
 }
 
-func (h *CCTVHandler) ScanNVR(c echo.Context) error {
-	id, ok := idParam(c)
-	if !ok {
-		return badID(c)
-	}
-	var req dto.CCTVScanRequest
-	if err := c.Bind(&req); err != nil {
-		return badBody(c)
-	}
-	resp, err := h.service.ScanNVR(c.Request().Context(), id, req)
-	if err != nil {
-		return cctvFail(c, "NVR", err)
-	}
-	return c.JSON(http.StatusOK, resp)
-}
-
 // ── Cameras ──
 
 func (h *CCTVHandler) ListCameras(c echo.Context) error {
@@ -221,6 +205,19 @@ func (h *CCTVHandler) CreateCamera(c echo.Context) error {
 		return badBody(c)
 	}
 	resp, err := h.service.CreateCamera(c.Request().Context(), req)
+	if err != nil {
+		return cctvFail(c, "camera", err)
+	}
+	return c.JSON(http.StatusCreated, resp)
+}
+
+// CreateCamerasBulk: POST /cctv/cameras/bulk {nvrId, channelFrom, channelTo, stream}.
+func (h *CCTVHandler) CreateCamerasBulk(c echo.Context) error {
+	var req dto.CCTVBulkCameraRequest
+	if err := c.Bind(&req); err != nil {
+		return badBody(c)
+	}
+	resp, err := h.service.CreateCamerasBulk(c.Request().Context(), req)
 	if err != nil {
 		return cctvFail(c, "camera", err)
 	}

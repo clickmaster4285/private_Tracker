@@ -3,6 +3,17 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-25: **CCTV forms simplified + bulk camera add (server + web).** NVR form = site, name, host,
+> username, password, notes. The server always uses RTSP port **554 over TCP**; vendor is no longer typed — on
+> save/Test the server detects the URL style by probing channel 1 (Hikvision → Dahua → Uniview; stops at once on an
+> unreachable host or rejected login so the NVR account is not locked) and stores it in `cctv_nvrs.vendor`.
+> Camera form: **Bulk** (NVR, stream, channel from–to → cameras named "<NVR> · Ch N", existing channels skipped;
+> new JWT `POST /cctv/cameras/bulk` → `{created, skipped, channels}`) or **Single** (name + channel). Every camera
+> uses its NVR's login and is always checked. Removed: NVR vendor/ports/channel count/transport/enabled/generic
+> path template, camera custom URL/own login/enabled, and Scan channels (`POST /cctv/nvrs/:id/scan`). Migration
+> **085** drops those columns (lab DB had one Hikvision NVR on defaults — nothing lost). Live-checked on the lab
+> NVR: detection, bulk 1–6 (5–6 created, 1–4 skipped), single add, 409 duplicate, live video ~12 fps. Restart API (**085**).
+>
 > - 2026-11-25: **H.265 cameras play in the browser + camera preview on /cctv (server + web).** Lab NVR
 > cameras 6–9 are H.265 on main and sub, so `POST /cctv/cameras/:id/live` returned 502 ("unsupported video codec
 > H265"). The relay now falls back to FFmpeg (`internal/cctvstream/transcode.go`): RTSP/TCP in → H.264 baseline

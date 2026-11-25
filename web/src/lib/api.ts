@@ -2637,7 +2637,8 @@ export { ApiError };
 // CCTV API — sites → NVRs → cameras (the server probes each stream over RTSP)
 // ──────────────────────────
 
-export type CctvVendor = 'hikvision' | 'dahua' | 'uniview' | 'generic';
+/** URL style the server detected for the NVR. */
+export type CctvVendor = 'hikvision' | 'dahua' | 'uniview';
 export type CctvStatus = 'unknown' | 'online' | 'offline' | 'auth_failed' | 'not_found' | 'error';
 
 export interface CctvSite {
@@ -2660,14 +2661,8 @@ export interface CctvNvr {
   name: string;
   vendor: CctvVendor;
   host: string;
-  rtspPort: number;
-  httpPort: number;
   username: string;
   hasPassword: boolean;
-  channelCount: number;
-  pathTemplate: string;
-  transport: 'tcp' | 'udp';
-  enabled: boolean;
   status: CctvStatus;
   lastCheckedAt: string | null;
   lastError: string;
@@ -2689,10 +2684,6 @@ export interface CctvCamera {
   channel: number;
   stream: 'main' | 'sub';
   rtspUrl: string;
-  urlOverride: string;
-  username: string;
-  hasPassword: boolean;
-  enabled: boolean;
   status: CctvStatus;
   codec: string;
   audioCodec: string;
@@ -2715,21 +2706,11 @@ export interface CctvTestResult {
   checkedAt: string;
 }
 
-export interface CctvScanResult {
-  nvrId: number;
-  stream: 'main' | 'sub';
-  online: number;
+export interface CctvBulkResult {
   created: number;
-  channels: {
-    channel: number;
-    status: CctvStatus;
-    codec?: string;
-    audioCodec?: string;
-    latencyMs: number;
-    error?: string;
-    cameraId?: number;
-    created: boolean;
-  }[];
+  /** Channels that already had a camera on that stream. */
+  skipped: number;
+  channels: number[];
 }
 
 export interface CctvSummary {
@@ -2749,34 +2730,29 @@ export interface CctvSitePayload {
   notes?: string;
 }
 
-/** password: omit to keep the stored one, '' to clear it. */
+/** password: omit to keep the stored one, '' to clear it. The server always uses RTSP port 554 over TCP. */
 export interface CctvNvrPayload {
   siteId: number;
   name: string;
-  vendor: CctvVendor;
   host: string;
-  rtspPort?: number;
-  httpPort?: number;
   username?: string;
   password?: string;
-  channelCount?: number;
-  pathTemplate?: string;
-  transport?: 'tcp' | 'udp';
-  enabled?: boolean;
   notes?: string;
 }
 
-/** password: omit to keep the stored one, '' to clear it. */
 export interface CctvCameraPayload {
   nvrId: number;
   name: string;
   channel: number;
   stream: 'main' | 'sub';
-  rtspUrl?: string;
-  username?: string;
-  password?: string;
-  enabled?: boolean;
   notes?: string;
+}
+
+export interface CctvBulkCameraPayload {
+  nvrId: number;
+  channelFrom: number;
+  channelTo: number;
+  stream: 'main' | 'sub';
 }
 
 export const cctvApi = {
@@ -2793,14 +2769,15 @@ export const cctvApi = {
   updateNvr: (id: number, body: CctvNvrPayload) => request<CctvNvr>(`/cctv/nvrs/${id}`, { method: 'PUT', body }),
   deleteNvr: (id: number) => request<{ message: string }>(`/cctv/nvrs/${id}`, { method: 'DELETE' }),
   testNvr: (id: number) => request<CctvTestResult>(`/cctv/nvrs/${id}/test`, { method: 'POST', body: {} }),
-  scanNvr: (id: number, body: { stream: 'main' | 'sub'; createMissing: boolean }) =>
-    request<CctvScanResult>(`/cctv/nvrs/${id}/scan`, { method: 'POST', body }),
 
   listCameras: (params: { siteId?: number; nvrId?: number; status?: string; search?: string; page?: number; perPage?: number }) =>
     request<{ data: CctvCamera[]; total: number; page: number; perPage: number; totalPages: number }>('/cctv/cameras', {
       params: params as Record<string, string | number | boolean | undefined>,
     }),
   createCamera: (body: CctvCameraPayload) => request<CctvCamera>('/cctv/cameras', { method: 'POST', body }),
+  /** One camera per channel in [channelFrom, channelTo]; existing channels are skipped. */
+  createCamerasBulk: (body: CctvBulkCameraPayload) =>
+    request<CctvBulkResult>('/cctv/cameras/bulk', { method: 'POST', body }),
   updateCamera: (id: number, body: CctvCameraPayload) =>
     request<CctvCamera>(`/cctv/cameras/${id}`, { method: 'PUT', body }),
   deleteCamera: (id: number) => request<{ message: string }>(`/cctv/cameras/${id}`, { method: 'DELETE' }),

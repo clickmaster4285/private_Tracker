@@ -28,7 +28,8 @@ type CCTVSite struct {
 	OnlineCount int
 }
 
-// CCTVNVR is a recorder reachable over RTSP; cameras are its channels.
+// CCTVNVR is a recorder reached over RTSP on port 554 (TCP); cameras are its channels.
+// Vendor is detected by the server (URL style), not typed by the admin.
 type CCTVNVR struct {
 	ID             int64
 	SiteID         int64
@@ -36,15 +37,9 @@ type CCTVNVR struct {
 	Name           string
 	Vendor         string
 	Host           string
-	RTSPPort       int
-	HTTPPort       int
 	Username       string
 	PasswordCipher []byte
 	PasswordNonce  []byte
-	ChannelCount   int
-	PathTemplate   string
-	Transport      string
-	Enabled        bool
 	Status         string
 	LastCheckedAt  *time.Time
 	LastError      string
@@ -56,27 +51,22 @@ type CCTVNVR struct {
 	OnlineCount int
 }
 
-// CCTVCamera is one channel/stream of an NVR (or a direct camera via URL override).
+// CCTVCamera is one channel/stream of an NVR, reached with the NVR's login.
 type CCTVCamera struct {
-	ID             int64
-	NVRID          int64
-	Name           string
-	Channel        int
-	Stream         string
-	URLOverride    string
-	Username       string
-	PasswordCipher []byte
-	PasswordNonce  []byte
-	Enabled        bool
-	Status         string
-	Codec          string
-	AudioCodec     string
-	LastLatencyMs  *int
-	LastCheckedAt  *time.Time
-	LastError      string
-	Notes          string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID            int64
+	NVRID         int64
+	Name          string
+	Channel       int
+	Stream        string
+	Status        string
+	Codec         string
+	AudioCodec    string
+	LastLatencyMs *int
+	LastCheckedAt *time.Time
+	LastError     string
+	Notes         string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 
 	// Joined parent (connection settings + labels).
 	NVR      CCTVNVR

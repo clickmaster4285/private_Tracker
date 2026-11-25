@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Building2, Cctv, Copy, Edit2, Eye, HardDrive, Loader2, Plus, Radar, Search, Trash2, Wifi,
+  Building2, Cctv, Copy, Edit2, Eye, HardDrive, Layers, Loader2, Plus, Search, Trash2, Video, Wifi,
 } from 'lucide-react';
 import { CctvLiveTile } from '@/components/control-room/CctvLiveTile';
 import { toast } from 'sonner';
@@ -18,7 +18,7 @@ import { formatRelative } from '@/lib/format';
 import {
   cctvApi,
   cctvLiveApi,
-  type CctvCamera, type CctvCameraPayload, type CctvNvr, type CctvNvrPayload, type CctvScanResult,
+  type CctvCamera, type CctvCameraPayload, type CctvNvr, type CctvNvrPayload,
   type CctvSite, type CctvSitePayload, type CctvStatus, type CctvVendor,
 } from '@/lib/api';
 
@@ -27,12 +27,7 @@ const btnPrimary =
   'gradient-primary text-primary-foreground px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2 hover:opacity-90 transition-opacity disabled:opacity-50';
 const iconBtn = 'p-1.5 rounded hover:bg-muted transition-colors disabled:opacity-40';
 
-const VENDORS: { value: CctvVendor; label: string; hint: string }[] = [
-  { value: 'hikvision', label: 'Hikvision', hint: '/Streaming/Channels/101 (ch 1 main), 102 (sub)' },
-  { value: 'dahua', label: 'Dahua', hint: '/cam/realmonitor?channel=1&subtype=0' },
-  { value: 'uniview', label: 'Uniview', hint: '/unicast/c1/s0/live' },
-  { value: 'generic', label: 'Generic / other', hint: 'Path template with {channel} {channel2} {subtype} {streamno} {stream}' },
-];
+const VENDOR_LABEL: Record<CctvVendor, string> = { hikvision: 'Hikvision', dahua: 'Dahua', uniview: 'Uniview' };
 
 const STATUS_STYLE: Record<CctvStatus, { label: string; cls: string }> = {
   online: { label: 'Online', cls: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' },
@@ -149,8 +144,7 @@ function CctvInner() {
   // ── Dialog state ──
   const [siteDialog, setSiteDialog] = useState<{ edit?: CctvSite } | null>(null);
   const [nvrDialog, setNvrDialog] = useState<{ edit?: CctvNvr } | null>(null);
-  const [camDialog, setCamDialog] = useState<{ edit?: CctvCamera } | null>(null);
-  const [scanFor, setScanFor] = useState<CctvNvr | null>(null);
+  const [camDialog, setCamDialog] = useState<{ edit?: CctvCamera; bulkFor?: number } | null>(null);
   const [preview, setPreview] = useState<CctvCamera | null>(null);
   const [confirm, setConfirm] = useState<{ title: string; body: string; run: () => Promise<unknown> } | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
@@ -177,7 +171,7 @@ function CctvInner() {
             <Cctv className="w-5 h-5" /> CCTV — Sites, NVRs &amp; Cameras
           </h1>
           <p className="text-sm text-muted-foreground">
-            The server connects to each stream over RTSP to test it and checks every enabled camera in the background.
+            The server connects to each stream over RTSP (port 554, TCP) to test it and checks every camera in the background.
           </p>
         </div>
       </div>
@@ -278,17 +272,16 @@ function CctvInner() {
                   onClick={() => setFilters({ nvr: nvr.id === nvrId ? '' : String(nvr.id) })}
                   className={`cursor-pointer rounded-lg border p-3 transition-colors ${
                     nvr.id === nvrId ? 'border-primary bg-primary/5' : 'border-border hover:bg-muted/50'
-                  } ${nvr.enabled ? '' : 'opacity-60'}`}
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-foreground flex items-center gap-1.5">
                         <HardDrive className="w-4 h-4 text-muted-foreground" /> {nvr.name}
                         <StatusBadge status={nvr.status} title={nvr.lastError} />
-                        {!nvr.enabled && <span className="text-[11px] text-muted-foreground">disabled</span>}
                       </p>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        {VENDORS.find((v) => v.value === nvr.vendor)?.label} · {nvr.host}:{nvr.rtspPort} · {nvr.channelCount} ch ·{' '}
+                        {nvr.host} · {nvr.status === 'unknown' ? 'URL style not detected yet' : `${VENDOR_LABEL[nvr.vendor] ?? nvr.vendor} URL style`} ·{' '}
                         {nvr.onlineCount}/{nvr.cameraCount} online
                       </p>
                       <p className="text-[11px] text-muted-foreground font-mono truncate mt-0.5" title={nvr.sampleRtspUrl}>
@@ -306,9 +299,6 @@ function CctvInner() {
                         onClick={() => runTest(`nvr-${nvr.id}`, nvr.name, () => cctvApi.testNvr(nvr.id))}
                       >
                         {testing === `nvr-${nvr.id}` ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wifi className="w-3.5 h-3.5 text-muted-foreground" />}
-                      </button>
-                      <button title="Scan channels" className={iconBtn} onClick={() => setScanFor(nvr)}>
-                        <Radar className="w-3.5 h-3.5 text-muted-foreground" />
                       </button>
                       <button title="Edit" className={iconBtn} onClick={() => setNvrDialog({ edit: nvr })}>
                         <Edit2 className="w-3.5 h-3.5 text-muted-foreground" />
@@ -385,15 +375,14 @@ function CctvInner() {
                 </thead>
                 <tbody>
                   {cameras.map((cam) => (
-                    <tr key={cam.id} className={`border-b border-border/60 hover:bg-muted/40 ${cam.enabled ? '' : 'opacity-60'}`}>
+                    <tr key={cam.id} className="border-b border-border/60 hover:bg-muted/40">
                       <td className="py-2 pr-3">
                         <p className="font-medium text-foreground">{cam.name}</p>
-                        {!cam.enabled && <p className="text-[11px] text-muted-foreground">disabled</p>}
                       </td>
                       <td className="py-2 pr-3 text-xs text-muted-foreground">
                         {cam.nvrName}
                         <br />
-                        {cam.urlOverride ? 'custom URL' : `ch ${cam.channel} · ${cam.stream}`}
+                        {`ch ${cam.channel} · ${cam.stream}`}
                       </td>
                       <td className="py-2 pr-3">
                         <StatusBadge status={cam.status} title={cam.lastError} />
@@ -425,9 +414,8 @@ function CctvInner() {
                       </td>
                       <td className="py-2 text-right whitespace-nowrap">
                         <button
-                          title={cam.enabled ? 'Preview live video' : 'Enable the camera to preview it'}
+                          title="Preview live video"
                           className={iconBtn}
-                          disabled={!cam.enabled}
                           onClick={() => setPreview(cam)}
                         >
                           <Eye className="w-3.5 h-3.5 text-muted-foreground" />
@@ -460,7 +448,7 @@ function CctvInner() {
               {camerasQ.isLoading && siteId > 0 && <Loader2 className="w-5 h-5 animate-spin text-primary mx-auto my-4" />}
               {!camerasQ.isLoading && siteId > 0 && cameras.length === 0 && (
                 <p className="text-xs text-muted-foreground text-center py-6">
-                  No cameras. Use <Radar className="inline w-3 h-3" /> Scan channels on an NVR to add them automatically, or Add camera.
+                  No cameras yet. Use Add camera → Bulk to add a range of NVR channels at once.
                 </p>
               )}
               <div ref={sentinel} />
@@ -491,7 +479,7 @@ function CctvInner() {
           onClose={() => setNvrDialog(null)}
           onSaved={(nvr) => {
             invalidateAll();
-            if (!nvrDialog.edit) setScanFor(nvr);
+            if (!nvrDialog.edit) setCamDialog({ bulkFor: nvr.id });
           }}
         />
       )}
@@ -499,13 +487,13 @@ function CctvInner() {
         <CameraDialog
           edit={camDialog.edit}
           nvrs={nvrs}
-          defaultNvrId={nvrId || nvrs[0]?.id || 0}
+          defaultNvrId={camDialog.bulkFor || nvrId || nvrs[0]?.id || 0}
+          defaultMode={camDialog.edit ? 'single' : 'bulk'}
           onClose={() => setCamDialog(null)}
           onSaved={invalidateAll}
         />
       )}
       {preview && <PreviewDialog camera={preview} onClose={() => setPreview(null)} />}
-      {scanFor && <ScanDialog nvr={scanFor} onClose={() => setScanFor(null)} onDone={invalidateAll} />}
 
       <AlertDialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
         <AlertDialogContent className="bg-card">
@@ -551,7 +539,7 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 function SiteDialog({ edit, onClose, onSaved }: { edit?: CctvSite; onClose: () => void; onSaved: (s: CctvSite) => void }) {
   const [form, setForm] = useState<CctvSitePayload>({
-    name: edit?.name ?? '', address: edit?.address ?? '', timezone: edit?.timezone ?? '', notes: edit?.notes ?? '',
+    name: edit?.name ?? '', address: edit?.address ?? '', timezone: edit ? edit.timezone : 'Asia/Karachi', notes: edit?.notes ?? '',
   });
   const save = useMutation({
     mutationFn: () => (edit ? cctvApi.updateSite(edit.id, form) : cctvApi.createSite(form)),
@@ -586,20 +574,12 @@ function NvrDialog({
   const [form, setForm] = useState<CctvNvrPayload>({
     siteId: edit?.siteId ?? defaultSiteId,
     name: edit?.name ?? '',
-    vendor: edit?.vendor ?? 'hikvision',
     host: edit?.host ?? '',
-    rtspPort: edit?.rtspPort ?? 554,
-    httpPort: edit?.httpPort ?? 80,
     username: edit?.username ?? 'admin',
-    channelCount: edit?.channelCount ?? 16,
-    pathTemplate: edit?.pathTemplate ?? '',
-    transport: edit?.transport ?? 'tcp',
-    enabled: edit?.enabled ?? true,
     notes: edit?.notes ?? '',
   });
   const [password, setPassword] = useState('');
   const [clearPassword, setClearPassword] = useState(false);
-  const vendor = VENDORS.find((v) => v.value === form.vendor);
 
   const save = useMutation({
     mutationFn: () => {
@@ -609,17 +589,22 @@ function NvrDialog({
       return edit ? cctvApi.updateNvr(edit.id, body) : cctvApi.createNvr(body);
     },
     onSuccess: (n) => {
-      toast.success(edit ? 'NVR updated' : 'NVR added — scan its channels to add cameras');
+      if (n.status === 'online') {
+        toast.success(edit ? 'NVR updated - connected' : 'NVR added - connected', { description: edit ? undefined : 'Now add its cameras.' });
+      } else {
+        toast.warning(edit ? 'NVR updated' : 'NVR added', {
+          description: `Connection check: ${STATUS_STYLE[n.status]?.label ?? n.status}${n.lastError ? ` (${n.lastError})` : ''}`,
+        });
+      }
       onSaved(n);
       onClose();
     },
     onError: (e) => toast.error('Could not save NVR', { description: errMsg(e) }),
   });
 
-  const num = (v: string) => (v === '' ? undefined : Number(v));
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="bg-card max-w-xl max-h-[90vh] overflow-y-auto">
+    <Dialog open onOpenChange={(o) => !o && !save.isPending && onClose()}>
+      <DialogContent className="bg-card max-w-lg max-h-[90vh] overflow-y-auto">
         <DialogHeader><DialogTitle className="font-display">{edit ? 'Edit NVR' : 'Add NVR'}</DialogTitle></DialogHeader>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Site *">
@@ -627,225 +612,188 @@ function NvrDialog({
               {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>
           </Field>
-          <Field label="Name *"><input className={inputCls} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="NVR Ground floor" /></Field>
-          <Field label="Vendor" hint={vendor?.hint}>
-            <select className={inputCls} value={form.vendor} onChange={(e) => setForm({ ...form, vendor: e.target.value as CctvVendor })}>
-              {VENDORS.map((v) => <option key={v.value} value={v.value}>{v.label}</option>)}
-            </select>
+          <Field label="Name *">
+            <input className={inputCls} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="NVR Ground floor" />
           </Field>
-          <Field label="Host / IP *"><input className={inputCls} value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="192.168.1.64" /></Field>
-          {form.vendor === 'generic' && (
-            <div className="col-span-2">
-              <Field label="Path template *" hint="Example: /live/ch{channel2}_{subtype} → /live/ch01_0">
-                <input className={inputCls + ' font-mono'} value={form.pathTemplate} onChange={(e) => setForm({ ...form, pathTemplate: e.target.value })} placeholder="/live/ch{channel}" />
-              </Field>
-            </div>
-          )}
-          <Field label="RTSP port"><input type="number" className={inputCls} value={form.rtspPort ?? ''} onChange={(e) => setForm({ ...form, rtspPort: num(e.target.value) })} /></Field>
-          <Field label="HTTP port"><input type="number" className={inputCls} value={form.httpPort ?? ''} onChange={(e) => setForm({ ...form, httpPort: num(e.target.value) })} /></Field>
-          <Field label="Username"><input className={inputCls} value={form.username} autoComplete="off" onChange={(e) => setForm({ ...form, username: e.target.value })} /></Field>
+          <div className="col-span-2">
+            <Field label="Host / IP *" hint="The server connects on RTSP port 554 over TCP and detects the NVR's URL style (Hikvision, Dahua or Uniview).">
+              <input className={inputCls} value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="192.168.1.64" />
+            </Field>
+          </div>
+          <Field label="Username">
+            <input className={inputCls} value={form.username} autoComplete="off" onChange={(e) => setForm({ ...form, username: e.target.value })} />
+          </Field>
           <Field label="Password" hint={edit?.hasPassword ? 'Leave empty to keep the saved password' : 'Stored encrypted on the server; never shown again'}>
-            <input type="password" className={inputCls} value={password} autoComplete="new-password" disabled={clearPassword} onChange={(e) => setPassword(e.target.value)} placeholder={edit?.hasPassword ? '•••••••• (saved)' : ''} />
+            <input
+              type="password"
+              className={inputCls}
+              value={password}
+              autoComplete="new-password"
+              disabled={clearPassword}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder={edit?.hasPassword ? '(saved)' : ''}
+            />
             {edit?.hasPassword && (
               <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground mt-1">
                 <input type="checkbox" checked={clearPassword} onChange={(e) => setClearPassword(e.target.checked)} /> Remove saved password
               </span>
             )}
           </Field>
-          <Field label="Channels"><input type="number" min={1} max={256} className={inputCls} value={form.channelCount ?? ''} onChange={(e) => setForm({ ...form, channelCount: num(e.target.value) })} /></Field>
-          <Field label="Transport" hint="How viewers pull the stream (probes always use TCP)">
-            <select className={inputCls} value={form.transport} onChange={(e) => setForm({ ...form, transport: e.target.value as 'tcp' | 'udp' })}>
-              <option value="tcp">TCP (recommended)</option>
-              <option value="udp">UDP</option>
-            </select>
-          </Field>
           <div className="col-span-2">
-            <Field label="Notes"><textarea className={inputCls} rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></Field>
+            <Field label="Notes">
+              <textarea className={inputCls} rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} />
+            </Field>
           </div>
-          <label className="col-span-2 flex items-center gap-2 text-sm text-foreground">
-            <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} /> Enabled (include in health checks)
-          </label>
         </div>
         <button
           className={btnPrimary + ' w-full justify-center mt-2'}
           disabled={!form.name.trim() || !form.host.trim() || !form.siteId || save.isPending}
           onClick={() => save.mutate()}
         >
-          {save.isPending ? 'Saving…' : 'Save'}
+          {save.isPending ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving and connecting...</> : 'Save'}
         </button>
       </DialogContent>
     </Dialog>
   );
 }
 
+type CameraMode = 'bulk' | 'single';
+
 function CameraDialog({
-  edit, nvrs, defaultNvrId, onClose, onSaved,
-}: { edit?: CctvCamera; nvrs: CctvNvr[]; defaultNvrId: number; onClose: () => void; onSaved: () => void }) {
-  const [form, setForm] = useState<CctvCameraPayload>({
-    nvrId: edit?.nvrId ?? defaultNvrId,
-    name: edit?.name ?? '',
-    channel: edit?.channel ?? 1,
-    stream: edit?.stream ?? 'main',
-    rtspUrl: edit?.urlOverride ?? '',
-    username: edit?.username ?? '',
-    enabled: edit?.enabled ?? true,
-    notes: edit?.notes ?? '',
-  });
-  const [useOverride, setUseOverride] = useState(!!edit?.urlOverride);
-  const [ownCreds, setOwnCreds] = useState(!!edit?.username || !!edit?.hasPassword);
-  const [password, setPassword] = useState('');
+  edit, nvrs, defaultNvrId, defaultMode, onClose, onSaved,
+}: {
+  edit?: CctvCamera;
+  nvrs: CctvNvr[];
+  defaultNvrId: number;
+  defaultMode: CameraMode;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [mode, setMode] = useState<CameraMode>(edit ? 'single' : defaultMode);
+  const [nvrId, setNvrId] = useState(edit?.nvrId ?? defaultNvrId);
+  // Cameras always use the NVR's main (full quality) stream.
+  const stream = 'main' as const;
+  // single
+  const [name, setName] = useState(edit?.name ?? '');
+  const [channel, setChannel] = useState(edit?.channel ?? 1);
+  const [notes, setNotes] = useState(edit?.notes ?? '');
+  // bulk
+  const [from, setFrom] = useState(1);
+  const [to, setTo] = useState(4);
+
+  const nvr = nvrs.find((n) => n.id === nvrId);
+  const rangeOk = from >= 1 && to >= from && to <= 256;
+  const count = rangeOk ? to - from + 1 : 0;
 
   const save = useMutation({
-    mutationFn: () => {
-      const body: CctvCameraPayload = { ...form, rtspUrl: useOverride ? form.rtspUrl : '' };
-      if (!ownCreds) {
-        body.username = '';
-        if (edit?.hasPassword) body.password = '';
-      } else if (password || !edit) {
-        body.password = password;
+    mutationFn: async () => {
+      if (mode === 'bulk') {
+        const r = await cctvApi.createCamerasBulk({ nvrId, channelFrom: from, channelTo: to, stream });
+        if (r.created === 0) return `No new cameras: channels ${from} to ${to} already exist`;
+        return `${r.created} camera(s) added${r.skipped ? `, ${r.skipped} already existed` : ''}`;
       }
-      return edit ? cctvApi.updateCamera(edit.id, body) : cctvApi.createCamera(body);
+      const body: CctvCameraPayload = { nvrId, name, channel, stream, notes };
+      if (edit) await cctvApi.updateCamera(edit.id, body);
+      else await cctvApi.createCamera(body);
+      return edit ? 'Camera updated' : 'Camera added';
     },
-    onSuccess: () => {
-      toast.success(edit ? 'Camera updated' : 'Camera added');
+    onSuccess: (msg) => {
+      toast.success(msg);
       onSaved();
       onClose();
     },
     onError: (e) => toast.error('Could not save camera', { description: errMsg(e) }),
   });
 
-  const nvr = nvrs.find((n) => n.id === form.nvrId);
-  const preview = useMemo(() => {
-    if (useOverride || !nvr) return '';
-    const sub = form.stream === 'sub';
-    const ch = form.channel || 1;
-    const base = `rtsp://${nvr.host}:${nvr.rtspPort}`;
+  const sampleUrl = (ch: number) => {
+    if (!nvr) return '';
+    const base = `rtsp://${nvr.host}:554`;
     switch (nvr.vendor) {
-      case 'hikvision': return `${base}/Streaming/Channels/${ch}0${sub ? 2 : 1}`;
-      case 'dahua': return `${base}/cam/realmonitor?channel=${ch}&subtype=${sub ? 1 : 0}`;
-      case 'uniview': return `${base}/unicast/c${ch}/s${sub ? 1 : 0}/live`;
-      default: {
-        const p = nvr.pathTemplate
-          .replaceAll('{channel}', String(ch)).replaceAll('{channel2}', String(ch).padStart(2, '0'))
-          .replaceAll('{subtype}', sub ? '1' : '0').replaceAll('{streamno}', sub ? '2' : '1').replaceAll('{stream}', form.stream);
-        return base + (p.startsWith('/') ? p : '/' + p);
-      }
+      case 'dahua':
+        return `${base}/cam/realmonitor?channel=${ch}&subtype=0`;
+      case 'uniview':
+        return `${base}/unicast/c${ch}/s0/live`;
+      default:
+        return `${base}/Streaming/Channels/${ch}01`;
     }
-  }, [nvr, form.channel, form.stream, useOverride]);
+  };
+
+  const canSave = !!nvrId && (mode === 'bulk' ? rangeOk : !!name.trim() && channel >= 1 && channel <= 256);
+  const modes: { value: CameraMode; label: string; icon: React.ElementType }[] = [
+    { value: 'bulk', label: 'Bulk (channel range)', icon: Layers },
+    { value: 'single', label: 'Single camera', icon: Video },
+  ];
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="bg-card max-w-xl max-h-[90vh] overflow-y-auto">
-        <DialogHeader><DialogTitle className="font-display">{edit ? 'Edit camera' : 'Add camera'}</DialogTitle></DialogHeader>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="NVR *">
-            <select className={inputCls} value={form.nvrId} onChange={(e) => setForm({ ...form, nvrId: Number(e.target.value) })}>
-              {nvrs.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
-            </select>
-          </Field>
-          <Field label="Name *"><input className={inputCls} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Reception entrance" /></Field>
-          <Field label="Channel"><input type="number" min={1} max={256} className={inputCls} value={form.channel} onChange={(e) => setForm({ ...form, channel: Number(e.target.value) })} /></Field>
-          <Field label="Stream">
-            <select className={inputCls} value={form.stream} onChange={(e) => setForm({ ...form, stream: e.target.value as 'main' | 'sub' })}>
-              <option value="main">Main (full quality)</option>
-              <option value="sub">Sub (low bandwidth)</option>
-            </select>
-          </Field>
-          <label className="col-span-2 flex items-center gap-2 text-sm text-foreground">
-            <input type="checkbox" checked={useOverride} onChange={(e) => setUseOverride(e.target.checked)} /> Use a custom RTSP URL (direct IP camera)
-          </label>
-          {useOverride ? (
-            <div className="col-span-2">
-              <Field label="RTSP URL" hint="A user:password@ in the URL is moved into the encrypted credentials.">
-                <input className={inputCls + ' font-mono'} value={form.rtspUrl} onChange={(e) => setForm({ ...form, rtspUrl: e.target.value })} placeholder="rtsp://192.168.1.80:554/stream1" />
-              </Field>
-            </div>
-          ) : (
-            <p className="col-span-2 text-[11px] font-mono text-muted-foreground break-all">{preview}</p>
-          )}
-          <label className="col-span-2 flex items-center gap-2 text-sm text-foreground">
-            <input type="checkbox" checked={ownCreds} onChange={(e) => setOwnCreds(e.target.checked)} /> Use its own username / password (otherwise the NVR&apos;s)
-          </label>
-          {ownCreds && (
-            <>
-              <Field label="Username"><input className={inputCls} autoComplete="off" value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} /></Field>
-              <Field label="Password" hint={edit?.hasPassword ? 'Leave empty to keep the saved password' : undefined}>
-                <input type="password" className={inputCls} autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={edit?.hasPassword ? '•••••••• (saved)' : ''} />
-              </Field>
-            </>
-          )}
-          <div className="col-span-2">
-            <Field label="Notes"><textarea className={inputCls} rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></Field>
-          </div>
-          <label className="col-span-2 flex items-center gap-2 text-sm text-foreground">
-            <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} /> Enabled (include in health checks)
-          </label>
-        </div>
-        <button
-          className={btnPrimary + ' w-full justify-center mt-2'}
-          disabled={!form.name.trim() || !form.nvrId || (useOverride && !form.rtspUrl?.trim()) || save.isPending}
-          onClick={() => save.mutate()}
-        >
-          {save.isPending ? 'Saving…' : 'Save'}
-        </button>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function ScanDialog({ nvr, onClose, onDone }: { nvr: CctvNvr; onClose: () => void; onDone: () => void }) {
-  const [stream, setStream] = useState<'main' | 'sub'>('main');
-  const [createMissing, setCreateMissing] = useState(true);
-  const [result, setResult] = useState<CctvScanResult | null>(null);
-  const scan = useMutation({
-    mutationFn: () => cctvApi.scanNvr(nvr.id, { stream, createMissing }),
-    onSuccess: (r) => {
-      setResult(r);
-      onDone();
-      toast.success(`${r.online} of ${r.channels.length} channels streaming`, { description: r.created ? `${r.created} camera(s) added` : undefined });
-    },
-    onError: (e) => toast.error('Scan failed', { description: errMsg(e) }),
-  });
-  return (
-    <Dialog open onOpenChange={(o) => !o && !scan.isPending && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && !save.isPending && onClose()}>
       <DialogContent className="bg-card max-w-lg max-h-[90vh] overflow-y-auto">
-        <DialogHeader><DialogTitle className="font-display">Scan channels · {nvr.name}</DialogTitle></DialogHeader>
-        <p className="text-xs text-muted-foreground">
-          The server opens RTSP to channels 1–{nvr.channelCount} on {nvr.host}:{nvr.rtspPort}. If channel 1 rejects the
-          password the scan stops, so the NVR account is not locked out.
-        </p>
-        <div className="flex flex-wrap items-center gap-3">
-          <select className={inputCls + ' !w-40'} value={stream} onChange={(e) => setStream(e.target.value as 'main' | 'sub')} disabled={scan.isPending}>
-            <option value="main">Main stream</option>
-            <option value="sub">Sub stream</option>
-          </select>
-          <label className="flex items-center gap-2 text-sm text-foreground">
-            <input type="checkbox" checked={createMissing} onChange={(e) => setCreateMissing(e.target.checked)} disabled={scan.isPending} /> Add a camera for every channel found
-          </label>
-        </div>
-        <button className={btnPrimary + ' w-full justify-center'} disabled={scan.isPending} onClick={() => scan.mutate()}>
-          {scan.isPending ? <><Loader2 className="w-4 h-4 animate-spin" /> Scanning…</> : <><Radar className="w-4 h-4" /> Start scan</>}
-        </button>
-        {result && (
-          <div className="max-h-72 overflow-y-auto border border-border rounded-lg">
-            <table className="w-full text-xs">
-              <tbody>
-                {result.channels.map((ch) => (
-                  <tr key={ch.channel} className="border-b border-border/60">
-                    <td className="px-2 py-1.5 font-medium">Ch {ch.channel}</td>
-                    <td className="px-2 py-1.5"><StatusBadge status={ch.status} title={ch.error} /></td>
-                    <td className="px-2 py-1.5 text-muted-foreground">
-                      {ch.status === 'online' ? `${ch.codec ?? ''} · ${ch.latencyMs} ms` : ch.error}
-                    </td>
-                    <td className="px-2 py-1.5 text-right text-muted-foreground">
-                      {ch.created ? 'added' : ch.cameraId ? 'exists' : ''}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <DialogHeader><DialogTitle className="font-display">{edit ? 'Edit camera' : 'Add cameras'}</DialogTitle></DialogHeader>
+
+        {!edit && (
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1" role="tablist">
+            {modes.map(({ value, label, icon: Icon }) => (
+              <button
+                key={value}
+                type="button"
+                role="tab"
+                aria-selected={mode === value}
+                onClick={() => setMode(value)}
+                className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
+                  mode === value ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" /> {label}
+              </button>
+            ))}
           </div>
         )}
+
+        <div className="grid grid-cols-2 gap-3">
+          <div className="col-span-2">
+            <Field label="NVR *">
+              <select className={inputCls} value={nvrId} onChange={(e) => setNvrId(Number(e.target.value))}>
+                {nvrs.map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
+              </select>
+            </Field>
+          </div>
+
+          {mode === 'bulk' ? (
+            <>
+              <Field label="From channel *">
+                <input type="number" min={1} max={256} className={inputCls} value={from} onChange={(e) => setFrom(Number(e.target.value))} />
+              </Field>
+              <Field label="To channel *">
+                <input type="number" min={1} max={256} className={inputCls} value={to} onChange={(e) => setTo(Number(e.target.value))} />
+              </Field>
+              <p className="col-span-2 text-[11px] text-muted-foreground">
+                {rangeOk
+                  ? `Adds ${count} camera(s) named "${nvr?.name ?? 'NVR'} · Ch ${from}"${to > from ? ` to "Ch ${to}"` : ''}. Channels that already have a camera are skipped.`
+                  : 'Enter channels between 1 and 256; To must be the same as or after From.'}
+              </p>
+            </>
+          ) : (
+            <>
+              <Field label="Camera name *">
+                <input className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="Reception entrance" />
+              </Field>
+              <Field label="Channel *">
+                <input type="number" min={1} max={256} className={inputCls} value={channel} onChange={(e) => setChannel(Number(e.target.value))} />
+              </Field>
+              <div className="col-span-2">
+                <Field label="Notes">
+                  <textarea className={inputCls} rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+                </Field>
+              </div>
+            </>
+          )}
+          {nvr && (
+            <p className="col-span-2 text-[11px] font-mono text-muted-foreground break-all">{sampleUrl(mode === 'bulk' ? from : channel)}</p>
+          )}
+        </div>
+
+        <button className={btnPrimary + ' w-full justify-center mt-2'} disabled={!canSave || save.isPending} onClick={() => save.mutate()}>
+          {save.isPending ? 'Saving...' : mode === 'bulk' ? `Add ${count} camera(s)` : 'Save'}
+        </button>
       </DialogContent>
     </Dialog>
   );
@@ -861,7 +809,7 @@ function PreviewDialog({ camera, onClose }: { camera: CctvCamera; onClose: () =>
           <DialogTitle className="font-display">
             {camera.name}{' '}
             <span className="text-sm font-normal text-muted-foreground">
-              · {camera.nvrName} · {camera.urlOverride ? 'custom URL' : `ch ${camera.channel} ${camera.stream}`}
+              · {camera.nvrName} · ch {camera.channel} {camera.stream}
             </span>
           </DialogTitle>
         </DialogHeader>

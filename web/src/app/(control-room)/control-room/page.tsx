@@ -69,7 +69,7 @@ function ControlRoomInner() {
         all.push(...res.data);
         if (page >= res.totalPages) break;
       }
-      return all.filter((c) => c.enabled);
+      return all;
     },
     enabled: inRoom,
     refetchInterval: 60_000,

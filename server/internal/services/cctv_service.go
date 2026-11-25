@@ -32,16 +32,26 @@ func invalid(format string, a ...any) error {
 	return &CCTVValidationError{Msg: fmt.Sprintf(format, a...)}
 }
 
+// Every NVR is reached on the standard RTSP port over TCP (fixed, not configurable;
+// a var only so tests can point it at a local fake NVR).
+var cctvRTSPPort = 554
+
+const (
+	cctvMaxChannel  = 256
+	cctvMaxBulkSize = 256
+)
+
+// cctvVendorOrder is the URL-style detection order (most common first).
+var cctvVendorOrder = []string{"hikvision", "dahua", "uniview"}
+
 // CCTVConfig tunes the server-side RTSP checks.
 type CCTVConfig struct {
 	CredentialKey    string        // AES key secret for stored passwords
 	ProbeTimeout     time.Duration // per RTSP probe
-	ProbeConcurrency int           // NVRs probed in parallel (sweep) / channels in parallel (scan)
+	ProbeConcurrency int           // NVRs probed in parallel by the sweep
 	HealthInterval   time.Duration // 0 = no background sweep
 	SweepLimit       int           // max cameras per sweep
 }
-
-var cctvVendors = map[string]bool{"hikvision": true, "dahua": true, "uniview": true, "generic": true}
 
 type CCTVService struct {
 	repo *repository.CCTVRepo
@@ -89,53 +99,28 @@ func (s *CCTVService) open(cipher, nonce []byte) string {
 
 // ── RTSP URLs ────────────────────────────────────────────────────────────
 
-// streamPath returns the RTSP path (+query) for a channel on a vendor's NVR.
-func streamPath(vendor, template string, channel int, stream string) string {
-	sub := stream == "sub"
+// streamPath returns the RTSP path (+query) for a channel in a vendor's URL style.
+func streamPath(vendor string, channel int, stream string) string {
 	subtype, streamNo := "0", "1"
-	if sub {
+	if stream == "sub" {
 		subtype, streamNo = "1", "2"
 	}
 	switch vendor {
-	case "hikvision":
-		// 101 = channel 1 main, 102 = channel 1 sub, 201 = channel 2 main …
-		return fmt.Sprintf("/Streaming/Channels/%d%s", channel, "0"+streamNo)
 	case "dahua":
 		return fmt.Sprintf("/cam/realmonitor?channel=%d&subtype=%s", channel, subtype)
 	case "uniview":
 		return fmt.Sprintf("/unicast/c%d/s%s/live", channel, subtype)
+	default: // hikvision: 101 = channel 1 main, 102 = channel 1 sub, 201 = channel 2 main …
+		return fmt.Sprintf("/Streaming/Channels/%d0%s", channel, streamNo)
 	}
-	p := strings.NewReplacer(
-		"{channel}", strconv.Itoa(channel),
-		"{channel2}", fmt.Sprintf("%02d", channel),
-		"{subtype}", subtype,
-		"{streamno}", streamNo,
-		"{stream}", stream,
-	).Replace(strings.TrimSpace(template))
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	return p
 }
 
-func nvrBaseURL(n models.CCTVNVR) string {
-	return "rtsp://" + net.JoinHostPort(n.Host, strconv.Itoa(n.RTSPPort))
+func hostBaseURL(host string) string {
+	return "rtsp://" + net.JoinHostPort(host, strconv.Itoa(cctvRTSPPort))
 }
 
-// cameraTarget resolves the URL (no userinfo) and credentials used to reach a camera.
 func cameraURL(c models.CCTVCamera) string {
-	if c.URLOverride != "" {
-		return c.URLOverride
-	}
-	return nvrBaseURL(c.NVR) + streamPath(c.NVR.Vendor, c.NVR.PathTemplate, c.Channel, c.Stream)
-}
-
-func (s *CCTVService) cameraTarget(c models.CCTVCamera) (rawURL, user, pass string) {
-	rawURL = cameraURL(c)
-	if s.cameraUsesOwnCreds(c) {
-		return rawURL, c.Username, s.open(c.PasswordCipher, c.PasswordNonce)
-	}
-	return rawURL, c.NVR.Username, s.open(c.NVR.PasswordCipher, c.NVR.PasswordNonce)
+	return hostBaseURL(c.NVR.Host) + streamPath(c.NVR.Vendor, c.Channel, c.Stream)
 }
 
 // maskURL inserts "user:****@" so the UI shows which account is used without the secret.
@@ -155,8 +140,45 @@ func maskURL(rawURL, user string, hasPass bool) string {
 	return u.String()
 }
 
-func (s *CCTVService) cameraUsesOwnCreds(c models.CCTVCamera) bool {
-	return c.Username != "" || len(c.PasswordCipher) > 0
+// detectVendor finds the NVR's URL style by probing channel 1 (main) in each style. The
+// first answer that is not "not found" wins; an unreachable host or a rejected login stops
+// at once (every style would fail the same way, and repeated bad logins lock NVR accounts).
+func (s *CCTVService) detectVendor(ctx context.Context, host, user, pass, current string) (string, rtspprobe.Result) {
+	order := cctvVendorOrder
+	if current != "" { // try the stored style first
+		order = append([]string{current}, without(cctvVendorOrder, current)...)
+	}
+	var first rtspprobe.Result
+	for i, v := range order {
+		res := rtspprobe.Probe(ctx, hostBaseURL(host)+streamPath(v, 1, "main"), user, pass, s.cfg.ProbeTimeout)
+		if i == 0 {
+			first = res
+		}
+		switch res.Status {
+		case rtspprobe.StatusOnline:
+			return v, res
+		case rtspprobe.StatusOffline, rtspprobe.StatusAuthFailed:
+			return orDefaultStr(current, order[0]), res
+		}
+	}
+	return orDefaultStr(current, order[0]), first
+}
+
+func without(list []string, drop string) []string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if v != drop {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func orDefaultStr(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
 }
 
 // ── Validation helpers ───────────────────────────────────────────────────
@@ -187,6 +209,13 @@ func normalizeStream(s string) (string, error) {
 		return "", invalid("stream must be main or sub")
 	}
 	return s, nil
+}
+
+func checkChannel(ch int) error {
+	if ch < 1 || ch > cctvMaxChannel {
+		return invalid("channel must be between 1 and %d", cctvMaxChannel)
+	}
+	return nil
 }
 
 // ── Sites ────────────────────────────────────────────────────────────────
@@ -284,14 +313,11 @@ func (s *CCTVService) DeleteSite(ctx context.Context, id int64) error {
 
 func (s *CCTVService) nvrResp(n models.CCTVNVR) dto.CCTVNVRResponse {
 	hasPass := len(n.PasswordCipher) > 0
-	sample := nvrBaseURL(n) + streamPath(n.Vendor, n.PathTemplate, 1, "main")
 	return dto.CCTVNVRResponse{
 		ID: n.ID, SiteID: n.SiteID, SiteName: n.SiteName, Name: n.Name, Vendor: n.Vendor, Host: n.Host,
-		RTSPPort: n.RTSPPort, HTTPPort: n.HTTPPort, Username: n.Username, HasPassword: hasPass,
-		ChannelCount: n.ChannelCount, PathTemplate: n.PathTemplate, Transport: n.Transport,
-		Enabled: n.Enabled, Status: n.Status, LastCheckedAt: n.LastCheckedAt, LastError: n.LastError,
-		Notes: n.Notes, CameraCount: n.CameraCount, OnlineCount: n.OnlineCount,
-		SampleRTSPURL: maskURL(sample, n.Username, hasPass),
+		Username: n.Username, HasPassword: hasPass, Status: n.Status, LastCheckedAt: n.LastCheckedAt,
+		LastError: n.LastError, Notes: n.Notes, CameraCount: n.CameraCount, OnlineCount: n.OnlineCount,
+		SampleRTSPURL: maskURL(hostBaseURL(n.Host)+streamPath(n.Vendor, 1, "main"), n.Username, hasPass),
 		CreatedAt:     n.CreatedAt, UpdatedAt: n.UpdatedAt,
 	}
 }
@@ -299,52 +325,16 @@ func (s *CCTVService) nvrResp(n models.CCTVNVR) dto.CCTVNVRResponse {
 func (s *CCTVService) nvrModel(ctx context.Context, req dto.CCTVNVRRequest) (models.CCTVNVR, error) {
 	m := models.CCTVNVR{
 		SiteID: req.SiteID, Name: strings.TrimSpace(req.Name),
-		Vendor: strings.ToLower(strings.TrimSpace(req.Vendor)), RTSPPort: req.RTSPPort, HTTPPort: req.HTTPPort,
-		Username: strings.TrimSpace(req.Username), ChannelCount: req.ChannelCount,
-		PathTemplate: strings.TrimSpace(req.PathTemplate), Transport: strings.ToLower(strings.TrimSpace(req.Transport)),
-		Enabled: req.Enabled == nil || *req.Enabled, Notes: strings.TrimSpace(req.Notes),
+		Username: strings.TrimSpace(req.Username), Notes: strings.TrimSpace(req.Notes),
 	}
 	if m.Name == "" {
 		return m, invalid("NVR name is required")
-	}
-	if m.Vendor == "" {
-		m.Vendor = "generic"
-	}
-	if !cctvVendors[m.Vendor] {
-		return m, invalid("vendor must be hikvision, dahua, uniview or generic")
-	}
-	if m.Vendor == "generic" && m.PathTemplate == "" {
-		return m, invalid("a path template is required for a generic NVR, e.g. /live/ch{channel}")
-	}
-	if m.Vendor != "generic" {
-		m.PathTemplate = ""
 	}
 	host, err := cleanHost(req.Host)
 	if err != nil {
 		return m, err
 	}
 	m.Host = host
-	if m.RTSPPort == 0 {
-		m.RTSPPort = 554
-	}
-	if m.HTTPPort == 0 {
-		m.HTTPPort = 80
-	}
-	if m.RTSPPort < 1 || m.RTSPPort > 65535 || m.HTTPPort < 1 || m.HTTPPort > 65535 {
-		return m, invalid("ports must be between 1 and 65535")
-	}
-	if m.ChannelCount == 0 {
-		m.ChannelCount = 16
-	}
-	if m.ChannelCount < 1 || m.ChannelCount > 256 {
-		return m, invalid("channel count must be between 1 and 256")
-	}
-	if m.Transport == "" {
-		m.Transport = "tcp"
-	}
-	if m.Transport != "tcp" && m.Transport != "udp" {
-		return m, invalid("transport must be tcp or udp")
-	}
 	site, err := s.repo.GetSite(ctx, m.SiteID)
 	if err != nil {
 		return m, err
@@ -356,7 +346,7 @@ func (s *CCTVService) nvrModel(ctx context.Context, req dto.CCTVNVRRequest) (mod
 }
 
 func (s *CCTVService) ListNVRs(ctx context.Context, siteID int64) (*dto.CCTVNVRListResponse, error) {
-	nvrs, err := s.repo.ListNVRs(ctx, siteID, false)
+	nvrs, err := s.repo.ListNVRs(ctx, siteID)
 	if err != nil {
 		return nil, err
 	}
@@ -372,8 +362,10 @@ func (s *CCTVService) CreateNVR(ctx context.Context, req dto.CCTVNVRRequest) (*d
 	if err != nil {
 		return nil, err
 	}
+	pass := ""
 	if req.Password != nil {
-		if m.PasswordCipher, m.PasswordNonce, err = s.seal(*req.Password); err != nil {
+		pass = *req.Password
+		if m.PasswordCipher, m.PasswordNonce, err = s.seal(pass); err != nil {
 			return nil, err
 		}
 	}
@@ -381,6 +373,7 @@ func (s *CCTVService) CreateNVR(ctx context.Context, req dto.CCTVNVRRequest) (*d
 	if err != nil {
 		return nil, err
 	}
+	s.refreshNVR(ctx, id, m.Host, m.Username, pass, "")
 	return s.getNVR(ctx, id)
 }
 
@@ -388,6 +381,13 @@ func (s *CCTVService) UpdateNVR(ctx context.Context, id int64, req dto.CCTVNVRRe
 	m, err := s.nvrModel(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+	before, err := s.repo.GetNVR(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if before == nil {
+		return nil, ErrCCTVNotFound
 	}
 	setPass := req.Password != nil
 	if setPass {
@@ -402,7 +402,31 @@ func (s *CCTVService) UpdateNVR(ctx context.Context, id int64, req dto.CCTVNVRRe
 	if !ok {
 		return nil, ErrCCTVNotFound
 	}
+	if setPass || m.Host != before.Host || m.Username != before.Username {
+		pass := s.open(before.PasswordCipher, before.PasswordNonce)
+		if setPass {
+			pass = *req.Password
+		}
+		s.refreshNVR(ctx, id, m.Host, m.Username, pass, before.Vendor)
+	}
 	return s.getNVR(ctx, id)
+}
+
+// refreshNVR detects the URL style and records the NVR's health after a save.
+func (s *CCTVService) refreshNVR(ctx context.Context, id int64, host, user, pass, current string) {
+	vendor, res := s.detectVendor(ctx, host, user, pass, current)
+	if err := s.repo.SetNVRVendor(ctx, id, vendor); err != nil {
+		log.Printf("[cctv] NVR %d: store vendor: %v", id, err)
+	}
+	_ = s.repo.UpdateNVRProbe(ctx, id, models.CCTVProbeUpdate{Status: nvrStatus(res.Status), Error: res.Error, CheckedAt: time.Now()})
+}
+
+// nvrStatus: an RTSP "not found" for channel 1 still proves the recorder is up.
+func nvrStatus(probe string) string {
+	if probe == rtspprobe.StatusNotFound {
+		return models.CCTVStatusOnline
+	}
+	return probe
 }
 
 func (s *CCTVService) getNVR(ctx context.Context, id int64) (*dto.CCTVNVRResponse, error) {
@@ -428,7 +452,7 @@ func (s *CCTVService) DeleteNVR(ctx context.Context, id int64) error {
 	return nil
 }
 
-// TestNVR probes channel 1 (main stream) of the NVR and records the result on the NVR.
+// TestNVR re-detects the URL style, probes channel 1 (main) and records the result.
 func (s *CCTVService) TestNVR(ctx context.Context, id int64) (*dto.CCTVTestResponse, error) {
 	n, err := s.repo.GetNVR(ctx, id)
 	if err != nil {
@@ -437,168 +461,55 @@ func (s *CCTVService) TestNVR(ctx context.Context, id int64) (*dto.CCTVTestRespo
 	if n == nil {
 		return nil, ErrCCTVNotFound
 	}
-	rawURL := nvrBaseURL(*n) + streamPath(n.Vendor, n.PathTemplate, 1, "main")
-	res := rtspprobe.Probe(ctx, rawURL, n.Username, s.open(n.PasswordCipher, n.PasswordNonce), s.cfg.ProbeTimeout)
-	now := time.Now()
-	status := res.Status
-	if status == rtspprobe.StatusNotFound {
-		// The recorder answered RTSP, channel 1 just has no stream: the NVR itself is up.
-		status = models.CCTVStatusOnline
-	}
-	if err := s.repo.UpdateNVRProbe(ctx, id, models.CCTVProbeUpdate{Status: status, Error: res.Error, CheckedAt: now}); err != nil {
-		return nil, err
-	}
-	return testResp(res, maskURL(rawURL, n.Username, len(n.PasswordCipher) > 0), now), nil
-}
-
-// ScanNVR probes channels 1..channelCount and (optionally) adds a camera for every
-// channel that streams. It stops at once when channel 1 rejects the credentials so a
-// wrong password cannot lock the NVR account.
-func (s *CCTVService) ScanNVR(ctx context.Context, id int64, req dto.CCTVScanRequest) (*dto.CCTVScanResponse, error) {
-	n, err := s.repo.GetNVR(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if n == nil {
-		return nil, ErrCCTVNotFound
-	}
-	stream, err := normalizeStream(req.Stream)
-	if err != nil {
-		return nil, err
-	}
-	existing, err := s.repo.CameraIDsByChannel(ctx, id, stream)
-	if err != nil {
-		return nil, err
-	}
 	pass := s.open(n.PasswordCipher, n.PasswordNonce)
-	probeCh := func(ch int) rtspprobe.Result {
-		return rtspprobe.Probe(ctx, nvrBaseURL(*n)+streamPath(n.Vendor, n.PathTemplate, ch, stream), n.Username, pass, s.cfg.ProbeTimeout)
+	vendor, res := s.detectVendor(ctx, n.Host, n.Username, pass, n.Vendor)
+	if vendor != n.Vendor {
+		_ = s.repo.SetNVRVendor(ctx, id, vendor)
 	}
-
-	results := make([]rtspprobe.Result, n.ChannelCount)
-	results[0] = probeCh(1)
-	if results[0].Status != rtspprobe.StatusAuthFailed && results[0].Status != rtspprobe.StatusOffline {
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, min(s.cfg.ProbeConcurrency, 4)) // NVRs cap concurrent RTSP sessions
-		for ch := 2; ch <= n.ChannelCount; ch++ {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(ch int) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				results[ch-1] = probeCh(ch)
-			}(ch)
-		}
-		wg.Wait()
-	} else {
-		for i := 1; i < n.ChannelCount; i++ {
-			results[i] = rtspprobe.Result{Status: results[0].Status, Error: "skipped: channel 1 failed (" + results[0].Error + ")"}
-		}
-	}
-
 	now := time.Now()
-	out := &dto.CCTVScanResponse{NVRID: id, Stream: stream, Channels: make([]dto.CCTVScanChannel, 0, n.ChannelCount)}
-	for i, res := range results {
-		ch := i + 1
-		row := dto.CCTVScanChannel{Channel: ch, Status: res.Status, Codec: res.Codec, AudioCodec: res.AudioCodec, LatencyMs: res.LatencyMs, Error: res.Error}
-		if camID, ok := existing[ch]; ok {
-			cid := camID
-			row.CameraID = &cid
-			lat := res.LatencyMs
-			_ = s.repo.UpdateCameraProbe(ctx, camID, models.CCTVProbeUpdate{Status: res.Status, Codec: res.Codec, AudioCodec: res.AudioCodec, LatencyMs: &lat, Error: res.Error, CheckedAt: now})
-		} else if res.Status == rtspprobe.StatusOnline && req.CreateMissing {
-			lat := res.LatencyMs
-			camID, err := s.repo.CreateCamera(ctx, models.CCTVCamera{
-				NVRID: id, Name: fmt.Sprintf("%s · Ch %d", n.Name, ch), Channel: ch, Stream: stream, Enabled: true,
-				Status: res.Status, Codec: res.Codec, AudioCodec: res.AudioCodec, LastLatencyMs: &lat, LastCheckedAt: &now,
-			})
-			if err == nil {
-				row.CameraID, row.Created = &camID, true
-				out.Created++
-			} else if !errors.Is(err, repository.ErrCCTVDuplicate) {
-				return nil, err
-			}
-		}
-		if res.Status == rtspprobe.StatusOnline {
-			out.Online++
-		}
-		out.Channels = append(out.Channels, row)
+	if err := s.repo.UpdateNVRProbe(ctx, id, models.CCTVProbeUpdate{Status: nvrStatus(res.Status), Error: res.Error, CheckedAt: now}); err != nil {
+		return nil, err
 	}
-
-	nvrStatus := results[0].Status
-	if out.Online > 0 || nvrStatus == rtspprobe.StatusNotFound {
-		nvrStatus = models.CCTVStatusOnline
-	}
-	_ = s.repo.UpdateNVRProbe(ctx, id, models.CCTVProbeUpdate{Status: nvrStatus, Error: results[0].Error, CheckedAt: now})
-	return out, nil
+	rawURL := hostBaseURL(n.Host) + streamPath(vendor, 1, "main")
+	return testResp(res, maskURL(rawURL, n.Username, len(n.PasswordCipher) > 0), now), nil
 }
 
 // ── Cameras ──────────────────────────────────────────────────────────────
 
 func (s *CCTVService) cameraResp(c models.CCTVCamera) dto.CCTVCameraResponse {
-	user, hasPass := c.NVR.Username, len(c.NVR.PasswordCipher) > 0
-	if s.cameraUsesOwnCreds(c) {
-		user, hasPass = c.Username, len(c.PasswordCipher) > 0
-	}
-	rawURL := cameraURL(c)
 	return dto.CCTVCameraResponse{
 		ID: c.ID, NVRID: c.NVRID, NVRName: c.NVR.Name, SiteID: c.SiteID, SiteName: c.SiteName,
 		Name: c.Name, Channel: c.Channel, Stream: c.Stream,
-		RTSPURL: maskURL(rawURL, user, hasPass), URLOverride: c.URLOverride,
-		Username: c.Username, HasPassword: len(c.PasswordCipher) > 0, Enabled: c.Enabled,
-		Status: c.Status, Codec: c.Codec, AudioCodec: c.AudioCodec, LastLatencyMs: c.LastLatencyMs,
+		RTSPURL: maskURL(cameraURL(c), c.NVR.Username, len(c.NVR.PasswordCipher) > 0),
+		Status:  c.Status, Codec: c.Codec, AudioCodec: c.AudioCodec, LastLatencyMs: c.LastLatencyMs,
 		LastCheckedAt: c.LastCheckedAt, LastError: c.LastError, Notes: c.Notes,
 		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
 	}
 }
 
-// cameraModel validates input. Credentials typed into an override URL are moved out of it.
-func (s *CCTVService) cameraModel(ctx context.Context, req dto.CCTVCameraRequest) (models.CCTVCamera, *string, error) {
+func (s *CCTVService) cameraModel(ctx context.Context, req dto.CCTVCameraRequest) (models.CCTVCamera, error) {
 	m := models.CCTVCamera{
-		NVRID: req.NVRID, Name: strings.TrimSpace(req.Name), Channel: req.Channel,
-		Username: strings.TrimSpace(req.Username), Enabled: req.Enabled == nil || *req.Enabled,
-		Notes: strings.TrimSpace(req.Notes),
+		NVRID: req.NVRID, Name: strings.TrimSpace(req.Name), Channel: req.Channel, Notes: strings.TrimSpace(req.Notes),
 	}
-	password := req.Password
 	if m.Name == "" {
-		return m, nil, invalid("camera name is required")
+		return m, invalid("camera name is required")
 	}
 	stream, err := normalizeStream(req.Stream)
 	if err != nil {
-		return m, nil, err
+		return m, err
 	}
 	m.Stream = stream
-	if m.Channel == 0 {
-		m.Channel = 1
-	}
-	if m.Channel < 1 || m.Channel > 256 {
-		return m, nil, invalid("channel must be between 1 and 256")
-	}
-	if raw := strings.TrimSpace(req.RTSPURL); raw != "" {
-		u, err := url.Parse(raw)
-		if err != nil || !strings.EqualFold(u.Scheme, "rtsp") || u.Hostname() == "" {
-			return m, nil, invalid("RTSP URL must look like rtsp://host:554/path")
-		}
-		if u.User != nil {
-			if m.Username == "" {
-				m.Username = u.User.Username()
-			}
-			if p, ok := u.User.Password(); ok && password == nil {
-				password = &p
-			}
-			u.User = nil
-		}
-		u.Scheme = "rtsp"
-		m.URLOverride = u.String()
+	if err := checkChannel(m.Channel); err != nil {
+		return m, err
 	}
 	nvr, err := s.repo.GetNVR(ctx, m.NVRID)
 	if err != nil {
-		return m, nil, err
+		return m, err
 	}
 	if nvr == nil {
-		return m, nil, invalid("NVR not found")
+		return m, invalid("NVR not found")
 	}
-	return m, password, nil
+	return m, nil
 }
 
 func (s *CCTVService) ListCameras(ctx context.Context, q dto.CCTVCameraListQuery) (*dto.CCTVCameraListResponse, error) {
@@ -629,14 +540,9 @@ func (s *CCTVService) ListCameras(ctx context.Context, q dto.CCTVCameraListQuery
 }
 
 func (s *CCTVService) CreateCamera(ctx context.Context, req dto.CCTVCameraRequest) (*dto.CCTVCameraResponse, error) {
-	m, password, err := s.cameraModel(ctx, req)
+	m, err := s.cameraModel(ctx, req)
 	if err != nil {
 		return nil, err
-	}
-	if password != nil {
-		if m.PasswordCipher, m.PasswordNonce, err = s.seal(*password); err != nil {
-			return nil, err
-		}
 	}
 	id, err := s.repo.CreateCamera(ctx, m)
 	if err != nil {
@@ -645,18 +551,44 @@ func (s *CCTVService) CreateCamera(ctx context.Context, req dto.CCTVCameraReques
 	return s.getCamera(ctx, id)
 }
 
-func (s *CCTVService) UpdateCamera(ctx context.Context, id int64, req dto.CCTVCameraRequest) (*dto.CCTVCameraResponse, error) {
-	m, password, err := s.cameraModel(ctx, req)
+// CreateCamerasBulk adds a camera for every channel in the range, named "<NVR> · Ch N".
+func (s *CCTVService) CreateCamerasBulk(ctx context.Context, req dto.CCTVBulkCameraRequest) (*dto.CCTVBulkCameraResponse, error) {
+	if err := checkChannel(req.ChannelFrom); err != nil {
+		return nil, invalid("start channel must be between 1 and %d", cctvMaxChannel)
+	}
+	if err := checkChannel(req.ChannelTo); err != nil {
+		return nil, invalid("end channel must be between 1 and %d", cctvMaxChannel)
+	}
+	if req.ChannelTo < req.ChannelFrom {
+		return nil, invalid("end channel must be the same as or after the start channel")
+	}
+	if req.ChannelTo-req.ChannelFrom+1 > cctvMaxBulkSize {
+		return nil, invalid("at most %d channels at once", cctvMaxBulkSize)
+	}
+	stream, err := normalizeStream(req.Stream)
 	if err != nil {
 		return nil, err
 	}
-	setPass := password != nil
-	if setPass {
-		if m.PasswordCipher, m.PasswordNonce, err = s.seal(*password); err != nil {
-			return nil, err
-		}
+	nvr, err := s.repo.GetNVR(ctx, req.NVRID)
+	if err != nil {
+		return nil, err
 	}
-	ok, err := s.repo.UpdateCamera(ctx, id, m, setPass)
+	if nvr == nil {
+		return nil, invalid("NVR not found")
+	}
+	created, skipped, err := s.repo.CreateCamerasBulk(ctx, nvr.ID, nvr.Name, stream, req.ChannelFrom, req.ChannelTo)
+	if err != nil {
+		return nil, err
+	}
+	return &dto.CCTVBulkCameraResponse{Created: len(created), Skipped: skipped, Channels: created}, nil
+}
+
+func (s *CCTVService) UpdateCamera(ctx context.Context, id int64, req dto.CCTVCameraRequest) (*dto.CCTVCameraResponse, error) {
+	m, err := s.cameraModel(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := s.repo.UpdateCamera(ctx, id, m)
 	if err != nil {
 		return nil, err
 	}
@@ -698,8 +630,9 @@ func (s *CCTVService) TestCamera(ctx context.Context, id int64) (*dto.CCTVTestRe
 	if c == nil {
 		return nil, ErrCCTVNotFound
 	}
-	rawURL, user, pass := s.cameraTarget(*c)
-	res := rtspprobe.Probe(ctx, rawURL, user, pass, s.cfg.ProbeTimeout)
+	rawURL := cameraURL(*c)
+	pass := s.open(c.NVR.PasswordCipher, c.NVR.PasswordNonce)
+	res := rtspprobe.Probe(ctx, rawURL, c.NVR.Username, pass, s.cfg.ProbeTimeout)
 	now := time.Now()
 	lat := res.LatencyMs
 	if err := s.repo.UpdateCameraProbe(ctx, id, models.CCTVProbeUpdate{
@@ -707,7 +640,7 @@ func (s *CCTVService) TestCamera(ctx context.Context, id int64) (*dto.CCTVTestRe
 	}); err != nil {
 		return nil, err
 	}
-	return testResp(res, maskURL(rawURL, user, pass != ""), now), nil
+	return testResp(res, maskURL(rawURL, c.NVR.Username, pass != ""), now), nil
 }
 
 func (s *CCTVService) Summary(ctx context.Context) (*dto.CCTVSummaryResponse, error) {
@@ -725,9 +658,26 @@ func testResp(res rtspprobe.Result, masked string, at time.Time) *dto.CCTVTestRe
 	}
 }
 
+// LiveTarget resolves the RTSP URL + NVR login the live relay pulls for a camera. A main
+// stream falls back to the sub stream when main is not H.264.
+func (s *CCTVService) LiveTarget(ctx context.Context, cameraID int64) (cctvstream.Target, error) {
+	c, err := s.repo.GetCamera(ctx, cameraID)
+	if err != nil {
+		return cctvstream.Target{}, err
+	}
+	if c == nil {
+		return cctvstream.Target{}, ErrCCTVNotFound
+	}
+	t := cctvstream.Target{URL: cameraURL(*c), User: c.NVR.Username, Pass: s.open(c.NVR.PasswordCipher, c.NVR.PasswordNonce)}
+	if c.Stream == "main" {
+		t.AltURL = hostBaseURL(c.NVR.Host) + streamPath(c.NVR.Vendor, c.Channel, "sub")
+	}
+	return t, nil
+}
+
 // ── Background health sweep ──────────────────────────────────────────────
 
-// StartHealthSweep probes every enabled camera every HealthInterval until ctx ends.
+// StartHealthSweep probes every camera every HealthInterval until ctx ends.
 func (s *CCTVService) StartHealthSweep(ctx context.Context) {
 	if s.cfg.HealthInterval <= 0 {
 		log.Println("[cctv] health sweep disabled (CCTV_HEALTH_INTERVAL_SEC=0)")
@@ -756,15 +706,15 @@ func (s *CCTVService) StartHealthSweep(ctx context.Context) {
 }
 
 // sweepOnce probes cameras grouped per NVR: NVRs run in parallel, each NVR's cameras one
-// at a time (recorders cap RTSP sessions). When the NVR's own credentials are rejected the
-// remaining cameras on those credentials are marked auth_failed without another attempt,
-// so the sweep cannot trigger the NVR's failed-login lockout.
+// at a time (recorders cap RTSP sessions). Once the NVR rejects its login or is unreachable,
+// its remaining cameras are marked without another attempt, so the sweep cannot trigger the
+// NVR's failed-login lockout.
 func (s *CCTVService) sweepOnce(ctx context.Context) (int, error) {
 	cams, err := s.repo.ListCamerasForSweep(ctx, s.cfg.SweepLimit)
 	if err != nil {
 		return 0, err
 	}
-	nvrs, err := s.repo.ListNVRs(ctx, 0, true)
+	nvrs, err := s.repo.ListNVRs(ctx, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -799,40 +749,27 @@ func (s *CCTVService) sweepOnce(ctx context.Context) (int, error) {
 
 func (s *CCTVService) sweepNVR(ctx context.Context, n models.CCTVNVR, cams []models.CCTVCamera) int {
 	now := time.Now()
+	pass := s.open(n.PasswordCipher, n.PasswordNonce)
 	if len(cams) == 0 {
-		rawURL := nvrBaseURL(n) + streamPath(n.Vendor, n.PathTemplate, 1, "main")
-		res := rtspprobe.Probe(ctx, rawURL, n.Username, s.open(n.PasswordCipher, n.PasswordNonce), s.cfg.ProbeTimeout)
-		status := res.Status
-		if status == rtspprobe.StatusNotFound {
-			status = models.CCTVStatusOnline
-		}
-		_ = s.repo.UpdateNVRProbe(ctx, n.ID, models.CCTVProbeUpdate{Status: status, Error: res.Error, CheckedAt: now})
+		res := rtspprobe.Probe(ctx, hostBaseURL(n.Host)+streamPath(n.Vendor, 1, "main"), n.Username, pass, s.cfg.ProbeTimeout)
+		_ = s.repo.UpdateNVRProbe(ctx, n.ID, models.CCTVProbeUpdate{Status: nvrStatus(res.Status), Error: res.Error, CheckedAt: now})
 		return 1
 	}
 
-	nvrCredsRejected := false
-	unreachable := ""
+	stop := rtspprobe.Result{} // set once the NVR is unreachable or rejects the login
 	online, authFailed := 0, 0
 	lastErr := ""
 	for _, c := range cams {
 		if ctx.Err() != nil {
 			break
 		}
-		ownCreds := s.cameraUsesOwnCreds(c)
 		var res rtspprobe.Result
-		switch {
-		case !ownCreds && nvrCredsRejected:
-			res = rtspprobe.Result{Status: rtspprobe.StatusAuthFailed, Error: "skipped: NVR credentials were rejected"}
-		case c.URLOverride == "" && unreachable != "":
-			res = rtspprobe.Result{Status: rtspprobe.StatusOffline, Error: "skipped: NVR unreachable (" + unreachable + ")"}
-		default:
-			rawURL, user, pass := s.cameraTarget(c)
-			res = rtspprobe.Probe(ctx, rawURL, user, pass, s.cfg.ProbeTimeout)
-			if res.Status == rtspprobe.StatusAuthFailed && !ownCreds {
-				nvrCredsRejected = true
-			}
-			if res.Status == rtspprobe.StatusOffline && c.URLOverride == "" {
-				unreachable = res.Error
+		if stop.Status != "" {
+			res = rtspprobe.Result{Status: stop.Status, Error: "skipped: " + stop.Error}
+		} else {
+			res = rtspprobe.Probe(ctx, cameraURL(c), n.Username, pass, s.cfg.ProbeTimeout)
+			if res.Status == rtspprobe.StatusAuthFailed || res.Status == rtspprobe.StatusOffline {
+				stop = res
 			}
 		}
 		lat := res.LatencyMs
@@ -850,8 +787,7 @@ func (s *CCTVService) sweepNVR(ctx context.Context, n models.CCTVNVR, cams []mod
 		}
 	}
 
-	status := models.CCTVStatusOffline
-	errText := lastErr
+	status, errText := models.CCTVStatusOffline, lastErr
 	switch {
 	case online > 0:
 		status, errText = models.CCTVStatusOnline, ""
@@ -860,25 +796,4 @@ func (s *CCTVService) sweepNVR(ctx context.Context, n models.CCTVNVR, cams []mod
 	}
 	_ = s.repo.UpdateNVRProbe(ctx, n.ID, models.CCTVProbeUpdate{Status: status, Error: errText, CheckedAt: now})
 	return len(cams)
-}
-
-// LiveTarget resolves the RTSP URL + credentials the live relay pulls for a camera.
-// Channel cameras on the main stream fall back to the sub stream when main is not H.264.
-func (s *CCTVService) LiveTarget(ctx context.Context, cameraID int64) (cctvstream.Target, error) {
-	c, err := s.repo.GetCamera(ctx, cameraID)
-	if err != nil {
-		return cctvstream.Target{}, err
-	}
-	if c == nil {
-		return cctvstream.Target{}, ErrCCTVNotFound
-	}
-	if !c.Enabled || !c.NVR.Enabled {
-		return cctvstream.Target{}, invalid("camera is disabled")
-	}
-	rawURL, user, pass := s.cameraTarget(*c)
-	t := cctvstream.Target{URL: rawURL, User: user, Pass: pass}
-	if c.URLOverride == "" && c.Stream == "main" {
-		t.AltURL = nvrBaseURL(c.NVR) + streamPath(c.NVR.Vendor, c.NVR.PathTemplate, c.Channel, "sub")
-	}
-	return t, nil
 }

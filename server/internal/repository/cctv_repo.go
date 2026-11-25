@@ -128,9 +128,9 @@ func (r *CCTVRepo) DeleteSite(ctx context.Context, id int64) (bool, error) {
 // ── NVRs ─────────────────────────────────────────────────────────────────
 
 const cctvNVRSelect = `
-	SELECT n.id, n.site_id, s.name, n.name, n.vendor, n.host, n.rtsp_port, n.http_port, n.username,
-	       n.password_ciphertext, n.password_nonce, n.channel_count, n.path_template, n.transport,
-	       n.enabled, n.status, n.last_checked_at, n.last_error, n.notes, n.created_at, n.updated_at,
+	SELECT n.id, n.site_id, s.name, n.name, n.vendor, n.host, n.username,
+	       n.password_ciphertext, n.password_nonce, n.status, n.last_checked_at, n.last_error,
+	       n.notes, n.created_at, n.updated_at,
 	       (SELECT COUNT(*) FROM cctv_cameras c WHERE c.nvr_id = n.id AND c.deleted_at IS NULL),
 	       (SELECT COUNT(*) FROM cctv_cameras c WHERE c.nvr_id = n.id AND c.deleted_at IS NULL AND c.status = 'online')
 	FROM cctv_nvrs n
@@ -138,22 +138,19 @@ const cctvNVRSelect = `
 
 func scanNVR(row pgx.Row) (*models.CCTVNVR, error) {
 	var n models.CCTVNVR
-	if err := row.Scan(&n.ID, &n.SiteID, &n.SiteName, &n.Name, &n.Vendor, &n.Host, &n.RTSPPort, &n.HTTPPort,
-		&n.Username, &n.PasswordCipher, &n.PasswordNonce, &n.ChannelCount, &n.PathTemplate, &n.Transport,
-		&n.Enabled, &n.Status, &n.LastCheckedAt, &n.LastError, &n.Notes, &n.CreatedAt, &n.UpdatedAt,
-		&n.CameraCount, &n.OnlineCount); err != nil {
+	if err := row.Scan(&n.ID, &n.SiteID, &n.SiteName, &n.Name, &n.Vendor, &n.Host, &n.Username,
+		&n.PasswordCipher, &n.PasswordNonce, &n.Status, &n.LastCheckedAt, &n.LastError,
+		&n.Notes, &n.CreatedAt, &n.UpdatedAt, &n.CameraCount, &n.OnlineCount); err != nil {
 		return nil, err
 	}
 	return &n, nil
 }
 
 // ListNVRs lists live NVRs; siteID 0 = every site.
-func (r *CCTVRepo) ListNVRs(ctx context.Context, siteID int64, enabledOnly bool) ([]models.CCTVNVR, error) {
-	q := cctvNVRSelect + ` WHERE n.deleted_at IS NULL AND s.deleted_at IS NULL AND ($1 = 0 OR n.site_id = $1)`
-	if enabledOnly {
-		q += ` AND n.enabled`
-	}
-	rows, err := r.pool.Query(ctx, q+` ORDER BY LOWER(s.name), LOWER(n.name)`, siteID)
+func (r *CCTVRepo) ListNVRs(ctx context.Context, siteID int64) ([]models.CCTVNVR, error) {
+	rows, err := r.pool.Query(ctx, cctvNVRSelect+`
+		WHERE n.deleted_at IS NULL AND s.deleted_at IS NULL AND ($1 = 0 OR n.site_id = $1)
+		ORDER BY LOWER(s.name), LOWER(n.name)`, siteID)
 	if err != nil {
 		return nil, cctvErr("list cctv_nvrs", err)
 	}
@@ -183,13 +180,10 @@ func (r *CCTVRepo) GetNVR(ctx context.Context, id int64) (*models.CCTVNVR, error
 func (r *CCTVRepo) CreateNVR(ctx context.Context, n models.CCTVNVR) (int64, error) {
 	var id int64
 	err := r.pool.QueryRow(ctx, `
-		INSERT INTO cctv_nvrs (site_id, name, vendor, host, rtsp_port, http_port, username,
-		                       password_ciphertext, password_nonce, channel_count, path_template,
-		                       transport, enabled, notes)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		INSERT INTO cctv_nvrs (site_id, name, vendor, host, username, password_ciphertext, password_nonce, notes)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id`,
-		n.SiteID, n.Name, n.Vendor, n.Host, n.RTSPPort, n.HTTPPort, n.Username,
-		n.PasswordCipher, n.PasswordNonce, n.ChannelCount, n.PathTemplate, n.Transport, n.Enabled, n.Notes,
+		n.SiteID, n.Name, orDefault(n.Vendor, "hikvision"), n.Host, n.Username, n.PasswordCipher, n.PasswordNonce, n.Notes,
 	).Scan(&id)
 	if err != nil {
 		return 0, cctvErr("create cctv_nvr", err)
@@ -198,24 +192,31 @@ func (r *CCTVRepo) CreateNVR(ctx context.Context, n models.CCTVNVR) (int64, erro
 }
 
 // UpdateNVR rewrites the NVR; the password columns change only when setPassword is true.
-// Connection changes reset the health status to unknown.
+// A host / login change resets the health status to unknown.
 func (r *CCTVRepo) UpdateNVR(ctx context.Context, id int64, n models.CCTVNVR, setPassword bool) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE cctv_nvrs SET
-			site_id = $2, name = $3, vendor = $4, host = $5, rtsp_port = $6, http_port = $7, username = $8,
-			password_ciphertext = CASE WHEN $9 THEN $10::bytea ELSE password_ciphertext END,
-			password_nonce      = CASE WHEN $9 THEN $11::bytea ELSE password_nonce END,
-			channel_count = $12, path_template = $13, transport = $14, enabled = $15, notes = $16,
-			status = CASE WHEN $9 OR host <> $5 OR rtsp_port <> $6 OR username <> $8 OR vendor <> $4
-			              OR path_template <> $13 THEN 'unknown' ELSE status END,
+			site_id = $2, name = $3, host = $4, username = $5,
+			password_ciphertext = CASE WHEN $6 THEN $7::bytea ELSE password_ciphertext END,
+			password_nonce      = CASE WHEN $6 THEN $8::bytea ELSE password_nonce END,
+			notes = $9,
+			status = CASE WHEN $6 OR host <> $4 OR username <> $5 THEN 'unknown' ELSE status END,
 			updated_at = NOW()
 		WHERE id = $1 AND deleted_at IS NULL`,
-		id, n.SiteID, n.Name, n.Vendor, n.Host, n.RTSPPort, n.HTTPPort, n.Username,
-		setPassword, n.PasswordCipher, n.PasswordNonce, n.ChannelCount, n.PathTemplate, n.Transport, n.Enabled, n.Notes)
+		id, n.SiteID, n.Name, n.Host, n.Username, setPassword, n.PasswordCipher, n.PasswordNonce, n.Notes)
 	if err != nil {
 		return false, cctvErr("update cctv_nvr", err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+// SetNVRVendor stores the URL style the server detected.
+func (r *CCTVRepo) SetNVRVendor(ctx context.Context, id int64, vendor string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE cctv_nvrs SET vendor = $2 WHERE id = $1`, id, vendor)
+	if err != nil {
+		return cctvErr("set cctv_nvr vendor", err)
+	}
+	return nil
 }
 
 // DeleteNVR soft-deletes the NVR and its cameras.
@@ -251,22 +252,19 @@ func (r *CCTVRepo) UpdateNVRProbe(ctx context.Context, id int64, u models.CCTVPr
 // ── Cameras ──────────────────────────────────────────────────────────────
 
 const cctvCameraSelect = `
-	SELECT c.id, c.nvr_id, c.name, c.channel, c.stream, c.rtsp_url_override, c.username,
-	       c.password_ciphertext, c.password_nonce, c.enabled, c.status, c.codec, c.audio_codec,
+	SELECT c.id, c.nvr_id, c.name, c.channel, c.stream, c.status, c.codec, c.audio_codec,
 	       c.last_latency_ms, c.last_checked_at, c.last_error, c.notes, c.created_at, c.updated_at,
-	       n.name, n.vendor, n.host, n.rtsp_port, n.username, n.password_ciphertext, n.password_nonce,
-	       n.path_template, n.transport, n.enabled, s.id, s.name
+	       n.name, n.vendor, n.host, n.username, n.password_ciphertext, n.password_nonce,
+	       s.id, s.name
 	FROM cctv_cameras c
 	JOIN cctv_nvrs n ON n.id = c.nvr_id
 	JOIN cctv_sites s ON s.id = n.site_id`
 
 func scanCamera(row pgx.Row) (*models.CCTVCamera, error) {
 	var c models.CCTVCamera
-	if err := row.Scan(&c.ID, &c.NVRID, &c.Name, &c.Channel, &c.Stream, &c.URLOverride, &c.Username,
-		&c.PasswordCipher, &c.PasswordNonce, &c.Enabled, &c.Status, &c.Codec, &c.AudioCodec,
+	if err := row.Scan(&c.ID, &c.NVRID, &c.Name, &c.Channel, &c.Stream, &c.Status, &c.Codec, &c.AudioCodec,
 		&c.LastLatencyMs, &c.LastCheckedAt, &c.LastError, &c.Notes, &c.CreatedAt, &c.UpdatedAt,
-		&c.NVR.Name, &c.NVR.Vendor, &c.NVR.Host, &c.NVR.RTSPPort, &c.NVR.Username,
-		&c.NVR.PasswordCipher, &c.NVR.PasswordNonce, &c.NVR.PathTemplate, &c.NVR.Transport, &c.NVR.Enabled,
+		&c.NVR.Name, &c.NVR.Vendor, &c.NVR.Host, &c.NVR.Username, &c.NVR.PasswordCipher, &c.NVR.PasswordNonce,
 		&c.SiteID, &c.SiteName); err != nil {
 		return nil, err
 	}
@@ -326,10 +324,10 @@ func (r *CCTVRepo) ListCameras(ctx context.Context, siteID, nvrID int64, status,
 	return out, total, rows.Err()
 }
 
-// ListCamerasForSweep returns every enabled camera on an enabled NVR (bounded).
+// ListCamerasForSweep returns every live camera (bounded), least recently checked first.
 func (r *CCTVRepo) ListCamerasForSweep(ctx context.Context, limit int) ([]models.CCTVCamera, error) {
 	rows, err := r.pool.Query(ctx, cctvCameraSelect+` WHERE`+cctvCameraLive+
-		` AND c.enabled AND n.enabled ORDER BY c.last_checked_at NULLS FIRST LIMIT $1`, limit)
+		` ORDER BY c.last_checked_at NULLS FIRST LIMIT $1`, limit)
 	if err != nil {
 		return nil, cctvErr("list cctv_cameras sweep", err)
 	}
@@ -356,36 +354,13 @@ func (r *CCTVRepo) GetCamera(ctx context.Context, id int64) (*models.CCTVCamera,
 	return c, nil
 }
 
-// CameraIDsByChannel maps channel → camera id for one NVR stream.
-func (r *CCTVRepo) CameraIDsByChannel(ctx context.Context, nvrID int64, stream string) (map[int]int64, error) {
-	rows, err := r.pool.Query(ctx, `SELECT channel, id FROM cctv_cameras WHERE nvr_id = $1 AND stream = $2 AND deleted_at IS NULL`, nvrID, stream)
-	if err != nil {
-		return nil, cctvErr("list nvr channels", err)
-	}
-	defer rows.Close()
-	out := map[int]int64{}
-	for rows.Next() {
-		var ch int
-		var id int64
-		if err := rows.Scan(&ch, &id); err != nil {
-			return nil, err
-		}
-		out[ch] = id
-	}
-	return out, rows.Err()
-}
-
 func (r *CCTVRepo) CreateCamera(ctx context.Context, c models.CCTVCamera) (int64, error) {
 	var id int64
 	err := r.pool.QueryRow(ctx, `
-		INSERT INTO cctv_cameras (nvr_id, name, channel, stream, rtsp_url_override, username,
-		                          password_ciphertext, password_nonce, enabled, notes,
-		                          status, codec, audio_codec, last_latency_ms, last_checked_at, last_error)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+		INSERT INTO cctv_cameras (nvr_id, name, channel, stream, notes)
+		VALUES ($1, $2, $3, $4, $5)
 		RETURNING id`,
-		c.NVRID, c.Name, c.Channel, c.Stream, c.URLOverride, c.Username, c.PasswordCipher, c.PasswordNonce,
-		c.Enabled, c.Notes, orDefault(c.Status, models.CCTVStatusUnknown), c.Codec, c.AudioCodec,
-		c.LastLatencyMs, c.LastCheckedAt, c.LastError,
+		c.NVRID, c.Name, c.Channel, c.Stream, c.Notes,
 	).Scan(&id)
 	if err != nil {
 		return 0, cctvErr("create cctv_camera", err)
@@ -393,19 +368,44 @@ func (r *CCTVRepo) CreateCamera(ctx context.Context, c models.CCTVCamera) (int64
 	return id, nil
 }
 
-func (r *CCTVRepo) UpdateCamera(ctx context.Context, id int64, c models.CCTVCamera, setPassword bool) (bool, error) {
+// CreateCamerasBulk adds one camera per channel in [from, to] in one statement; channels
+// that already have a live camera on that stream are skipped. Returns the channels created
+// and how many were skipped.
+func (r *CCTVRepo) CreateCamerasBulk(ctx context.Context, nvrID int64, nvrName, stream string, from, to int) ([]int, int, error) {
+	rows, err := r.pool.Query(ctx, `
+		INSERT INTO cctv_cameras (nvr_id, name, channel, stream)
+		SELECT $1, $2 || ' · Ch ' || ch, ch, $3
+		FROM generate_series($4::int, $5::int) AS ch
+		WHERE NOT EXISTS (
+			SELECT 1 FROM cctv_cameras c
+			WHERE c.nvr_id = $1 AND c.channel = ch AND c.stream = $3 AND c.deleted_at IS NULL)
+		RETURNING channel`, nvrID, nvrName, stream, from, to)
+	if err != nil {
+		return nil, 0, cctvErr("bulk create cctv_cameras", err)
+	}
+	defer rows.Close()
+	created := []int{}
+	for rows.Next() {
+		var ch int
+		if err := rows.Scan(&ch); err != nil {
+			return nil, 0, err
+		}
+		created = append(created, ch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, cctvErr("bulk create cctv_cameras", err)
+	}
+	return created, (to - from + 1) - len(created), nil
+}
+
+func (r *CCTVRepo) UpdateCamera(ctx context.Context, id int64, c models.CCTVCamera) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE cctv_cameras SET
-			nvr_id = $2, name = $3, channel = $4, stream = $5, rtsp_url_override = $6, username = $7,
-			password_ciphertext = CASE WHEN $8 THEN $9::bytea ELSE password_ciphertext END,
-			password_nonce      = CASE WHEN $8 THEN $10::bytea ELSE password_nonce END,
-			enabled = $11, notes = $12,
-			status = CASE WHEN $8 OR nvr_id <> $2 OR channel <> $4 OR stream <> $5
-			              OR rtsp_url_override <> $6 OR username <> $7 THEN 'unknown' ELSE status END,
+			nvr_id = $2, name = $3, channel = $4, stream = $5, notes = $6,
+			status = CASE WHEN nvr_id <> $2 OR channel <> $4 OR stream <> $5 THEN 'unknown' ELSE status END,
 			updated_at = NOW()
 		WHERE id = $1 AND deleted_at IS NULL`,
-		id, c.NVRID, c.Name, c.Channel, c.Stream, c.URLOverride, c.Username,
-		setPassword, c.PasswordCipher, c.PasswordNonce, c.Enabled, c.Notes)
+		id, c.NVRID, c.Name, c.Channel, c.Stream, c.Notes)
 	if err != nil {
 		return false, cctvErr("update cctv_camera", err)
 	}
