@@ -206,11 +206,13 @@ type ScreenGuardLock struct {
 	UnlockedBy   string     `json:"unlockedBy"`
 	UnlockNote   string     `json:"unlockNote"`
 	HasSnapshot  bool       `json:"hasSnapshot"`
+	// Reason: capture | multiple_persons | unknown_person (migration 082).
+	Reason string `json:"reason"`
 }
 
 const screenGuardLockCols = `l.id, l.event_id::text, l.employee_id, COALESCE(emp.name, ''), l.machine_id, l.locked_at,
 	l.capture_prob, l.unlocked_at, COALESCE(NULLIF(u.name, ''), l.unlocked_by), l.unlock_note,
-	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> '')`
+	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> ''), l.reason`
 
 const screenGuardLockFrom = ` FROM screen_guard_locks l
 	LEFT JOIN employees emp ON emp.employee_id = l.employee_id
@@ -219,19 +221,29 @@ const screenGuardLockFrom = ` FROM screen_guard_locks l
 func scanScreenGuardLock(row pgx.Row) (*ScreenGuardLock, error) {
 	var l ScreenGuardLock
 	if err := row.Scan(&l.ID, &l.EventID, &l.EmployeeID, &l.EmployeeName, &l.MachineID, &l.LockedAt,
-		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot); err != nil {
+		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason); err != nil {
 		return nil, err
 	}
 	return &l, nil
 }
 
-// CreateLock records the lock raised by a CAPTURE_ALERT (idempotent on the alert id).
+// CreateLock records the lock raised by a CAPTURE_ALERT / PERSON_ALERT (idempotent on the alert id).
 func (r *ScreenGuardRepo) CreateLock(ctx context.Context, ev *ScreenGuardEvent) error {
+	reason := "capture"
+	if ev.EventType == "PERSON_ALERT" {
+		reason = "multiple_persons"
+		var p struct {
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(ev.Payload, &p) == nil && p.Reason == "unknown_person" {
+			reason = p.Reason
+		}
+	}
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO screen_guard_locks (event_id, employee_id, machine_id, locked_at, capture_prob)
-		VALUES ($1::uuid, $2, $3, $4, $5)
+		INSERT INTO screen_guard_locks (event_id, employee_id, machine_id, locked_at, capture_prob, reason)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
 		ON CONFLICT (event_id) DO NOTHING`,
-		ev.ID, ev.EmployeeID, ev.MachineID, ev.OccurredAt, ev.CaptureProb)
+		ev.ID, ev.EmployeeID, ev.MachineID, ev.OccurredAt, ev.CaptureProb, reason)
 	return err
 }
 
@@ -246,22 +258,46 @@ func (r *ScreenGuardRepo) GetLockByEvent(ctx context.Context, eventID string) (*
 }
 
 // ListLocks returns locks newest first; activeOnly limits to still-locked PCs.
-func (r *ScreenGuardRepo) ListLocks(ctx context.Context, activeOnly bool, employeeID string, limit int) ([]ScreenGuardLock, error) {
+// ScreenGuardLockFilter narrows GET /screen-guard/locks. Cursor = (locked_at, id) of the last row seen.
+type ScreenGuardLockFilter struct {
+	ActiveOnly bool
+	EmployeeID string
+	From, To   *time.Time
+	Cursor     *time.Time
+	CursorID   int64
+	Limit      int
+}
+
+// ListLocks returns locks newest first (active only, or the full history with a date range + cursor).
+func (r *ScreenGuardRepo) ListLocks(ctx context.Context, f ScreenGuardLockFilter) ([]ScreenGuardLock, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	where := "1=1"
 	args := []any{}
-	if activeOnly {
+	if f.ActiveOnly {
 		where += " AND l.unlocked_at IS NULL"
 	}
-	if employeeID != "" {
-		args = append(args, employeeID)
+	if f.EmployeeID != "" {
+		args = append(args, f.EmployeeID)
 		where += fmt.Sprintf(" AND l.employee_id = $%d", len(args))
+	}
+	if f.From != nil {
+		args = append(args, *f.From)
+		where += fmt.Sprintf(" AND l.locked_at >= $%d", len(args))
+	}
+	if f.To != nil {
+		args = append(args, *f.To)
+		where += fmt.Sprintf(" AND l.locked_at <= $%d", len(args))
+	}
+	if f.Cursor != nil {
+		args = append(args, *f.Cursor, f.CursorID)
+		where += fmt.Sprintf(" AND (l.locked_at, l.id) < ($%d, $%d)", len(args)-1, len(args))
 	}
 	args = append(args, limit)
 	rows, err := r.pool.Query(ctx, `SELECT `+screenGuardLockCols+screenGuardLockFrom+` WHERE `+where+
-		fmt.Sprintf(` ORDER BY l.locked_at DESC LIMIT $%d`, len(args)), args...)
+		fmt.Sprintf(` ORDER BY l.locked_at DESC, l.id DESC LIMIT $%d`, len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -275,6 +311,18 @@ func (r *ScreenGuardRepo) ListLocks(ctx context.Context, activeOnly bool, employ
 		out = append(out, *l)
 	}
 	return out, rows.Err()
+}
+
+// UnlockAll unlocks every still-locked PC (optionally one employee's) with the same admin + note.
+// Returns how many locks were opened.
+func (r *ScreenGuardRepo) UnlockAll(ctx context.Context, employeeID, userID, note string) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE screen_guard_locks SET unlocked_at = NOW(), unlocked_by = $2, unlock_note = $3
+		WHERE unlocked_at IS NULL AND ($1 = '' OR employee_id = $1)`, employeeID, userID, note)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 // Unlock marks a lock unlocked by an admin (no-op when already unlocked). Returns false if not found.

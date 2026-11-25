@@ -12,6 +12,8 @@ public sealed class ScreenGuardLockState
     public string EmployeeId { get; set; } = "";
     public DateTimeOffset LockedAt { get; set; }
     public double? CaptureProb { get; set; }
+    /// <summary>capture | multiple_persons | unknown_person - picks the lock screen's wording.</summary>
+    public string Reason { get; set; } = "capture";
 }
 
 /// <summary>Admin's unlock message shown to the employee when the lock screen goes away.</summary>

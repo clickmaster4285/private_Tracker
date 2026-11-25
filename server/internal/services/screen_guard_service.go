@@ -27,7 +27,7 @@ var ScreenGuardModelNames = []string{
 
 var ScreenGuardEventTypes = map[string]bool{
 	"SESSION_START": true, "PERSON_ENTER": true, "PERSON_ABSENT": true,
-	"PERSON_RETURN": true, "CAPTURE_ALERT": true, "SESSION_END": true,
+	"PERSON_RETURN": true, "CAPTURE_ALERT": true, "PERSON_ALERT": true, "SESSION_END": true,
 }
 
 // ScreenGuardModel is one manifest entry.
@@ -151,7 +151,7 @@ func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuar
 		return false, err
 	}
 	// The PC locked its screen for this alert: record the lock so an admin can unlock it.
-	if ev.EventType == "CAPTURE_ALERT" && payloadFlag(ev.Payload, "lock") {
+	if isLockingAlert(ev) {
 		if err := s.repo.CreateLock(ctx, ev); err != nil {
 			return false, err
 		}
@@ -196,7 +196,7 @@ func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string)
 	if err != nil || ev == nil {
 		return nil, err
 	}
-	if ev.EventType != "CAPTURE_ALERT" || !payloadFlag(ev.Payload, "lock") {
+	if !isLockingAlert(ev) {
 		return nil, nil
 	}
 	if err := s.repo.CreateLock(ctx, ev); err != nil {
@@ -205,8 +205,17 @@ func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string)
 	return s.repo.GetLockByEvent(ctx, eventID)
 }
 
-func (s *ScreenGuardService) ListLocks(ctx context.Context, activeOnly bool, employeeID string, limit int) ([]repository.ScreenGuardLock, error) {
-	return s.repo.ListLocks(ctx, activeOnly, employeeID, limit)
+// isLockingAlert: a capture alert or a person alert (2+ faces / not the employee) that locked the PC.
+func isLockingAlert(ev *repository.ScreenGuardEvent) bool {
+	return (ev.EventType == "CAPTURE_ALERT" || ev.EventType == "PERSON_ALERT") && payloadFlag(ev.Payload, "lock")
+}
+
+func (s *ScreenGuardService) ListLocks(ctx context.Context, f repository.ScreenGuardLockFilter) ([]repository.ScreenGuardLock, error) {
+	return s.repo.ListLocks(ctx, f)
+}
+
+func (s *ScreenGuardService) UnlockAll(ctx context.Context, employeeID, userID, note string) (int64, error) {
+	return s.repo.UnlockAll(ctx, employeeID, userID, note)
 }
 
 func (s *ScreenGuardService) Unlock(ctx context.Context, id int64, userID, note string) (bool, error) {

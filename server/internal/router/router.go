@@ -450,6 +450,7 @@ func Setup(
 		protected.GET("/screen-guard/summary", screenGuardHandler.Summary)
 		protected.GET("/screen-guard/events/:id/snapshot", screenGuardHandler.Snapshot)
 		protected.GET("/screen-guard/locks", screenGuardHandler.ListLocks)
+		protected.POST("/screen-guard/locks/unlock-all", screenGuardHandler.UnlockAll)
 		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)
 	}
 }

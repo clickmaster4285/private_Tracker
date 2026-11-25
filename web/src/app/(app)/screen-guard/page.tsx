@@ -10,22 +10,40 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { useUrlActivityFilter } from '@/hooks/use-url-activity-filter';
 import { employeesApi, screenGuardApi, type ScreenGuardEvent, type ScreenGuardLock } from '@/lib/api';
 
-type View = 'alerts' | 'presence' | 'all';
+type View = 'alerts' | 'locks' | 'presence' | 'all';
 
 const VIEW_TYPES: Record<View, string | undefined> = {
-  alerts: 'CAPTURE_ALERT',
+  alerts: 'CAPTURE_ALERT,PERSON_ALERT',
+  locks: undefined,
   presence: 'SESSION_START,PERSON_ENTER,PERSON_ABSENT,PERSON_RETURN,SESSION_END',
   all: undefined,
 };
 
 const EVENT_LABEL: Record<string, { label: string; className: string }> = {
   CAPTURE_ALERT: { label: 'Capture alert', className: 'bg-red-500/15 text-red-600 dark:text-red-400' },
-  PERSON_ENTER: { label: 'P01 in front', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
-  PERSON_RETURN: { label: 'P01 returned', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
-  PERSON_ABSENT: { label: 'P01 away', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400' },
+  PERSON_ALERT: { label: 'Person alert', className: 'bg-red-500/15 text-red-600 dark:text-red-400' },
+  PERSON_ENTER: { label: 'Employee in front', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
+  PERSON_RETURN: { label: 'Employee returned', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
+  PERSON_ABSENT: { label: 'Employee away', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400' },
   SESSION_START: { label: 'Session start', className: 'bg-muted text-muted-foreground' },
   SESSION_END: { label: 'Session end', className: 'bg-muted text-muted-foreground' },
 };
+
+const REASON_LABEL: Record<string, string> = {
+  capture: 'Screen capture',
+  multiple_persons: 'More than one person',
+  unknown_person: 'Not the employee',
+};
+
+/** Short label for an alert: "97%" for a capture, the reason for a person alert. */
+function alertBadge(ev: ScreenGuardEvent): string {
+  if (ev.eventType === 'PERSON_ALERT') {
+    const reason = typeof ev.payload?.reason === 'string' ? ev.payload.reason : 'multiple_persons';
+    const faces = typeof ev.payload?.face_count === 'number' ? ` (${ev.payload.face_count})` : '';
+    return (REASON_LABEL[reason] ?? reason) + (reason === 'multiple_persons' ? faces : '');
+  }
+  return `${Math.round((ev.captureProb ?? 0) * 100)}%`;
+}
 
 function hms(seconds: number | null | undefined): string {
   const s = Math.max(0, Math.round(seconds ?? 0));
@@ -53,25 +71,95 @@ function Tile({ icon: Icon, label, value, hint }: { icon: typeof Clock; label: s
   );
 }
 
-/** PCs locked by a capture alert — only an admin can unlock them. */
-function LockedPcs({ employeeId }: { employeeId?: string }) {
+/** Which PC(s) the unlock dialog opens: one lock, or every still-locked PC in the current filter. */
+type UnlockTarget = { kind: 'one'; lock: ScreenGuardLock } | { kind: 'all'; count: number; employeeId?: string };
+
+/** Admin unlock with an optional message to the employee(s). */
+function UnlockDialog({ target, onClose }: { target: UnlockTarget | null; onClose: () => void }) {
   const queryClient = useQueryClient();
-  const [confirm, setConfirm] = useState<ScreenGuardLock | null>(null);
   const [note, setNote] = useState('');
-  const locks = useQuery({
-    queryKey: ['screen-guard', 'locks', employeeId ?? ''],
-    queryFn: () => screenGuardApi.locks({ status: 'active', employeeId }),
-    refetchInterval: 10_000,
-  });
   const unlock = useMutation({
-    mutationFn: (l: ScreenGuardLock) => screenGuardApi.unlock(l.id, note.trim() || undefined),
-    onSuccess: (_, l) => {
-      toast.success(`Unlock sent — ${l.employeeName || l.employeeId}'s PC unlocks within a few seconds`);
-      setConfirm(null);
+    mutationFn: async (t: UnlockTarget) => {
+      if (t.kind === 'one') {
+        await screenGuardApi.unlock(t.lock.id, note.trim() || undefined);
+        return 1;
+      }
+      return (await screenGuardApi.unlockAll(note.trim() || undefined, t.employeeId)).unlocked;
+    },
+    onSuccess: (n, t) => {
+      toast.success(
+        t.kind === 'one'
+          ? `Unlock sent — ${t.lock.employeeName || t.lock.employeeId}'s PC unlocks within a few seconds`
+          : `Unlock sent to ${n} PC(s) — they unlock within a few seconds`,
+      );
       setNote('');
+      onClose();
       queryClient.invalidateQueries({ queryKey: ['screen-guard'] });
     },
     onError: (err: Error) => toast.error(err.message || 'Unlock failed'),
+  });
+  const title =
+    target?.kind === 'all'
+      ? `Unlock all ${target.count} locked PC(s)?`
+      : `Unlock ${target?.lock.employeeName || target?.lock.employeeId}'s PC?`;
+
+  return (
+    <Dialog open={!!target} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+        </DialogHeader>
+        <p className="text-sm text-muted-foreground">
+          The red lock screen on the PC turns into a green &ldquo;This PC has been unlocked&rdquo; screen within a few
+          seconds. The unlock is recorded with your name.
+        </p>
+        <label htmlFor="sg-unlock-message" className="text-sm font-medium">
+          Message to the employee <span className="font-normal text-muted-foreground">(optional)</span>
+        </label>
+        <textarea
+          id="sg-unlock-message"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          rows={4}
+          maxLength={500}
+          placeholder="e.g. Photographing the screen is not allowed. If you need a copy of a document, ask IT. Next time this is reported to HR."
+          className="w-full rounded-md border border-border bg-background p-2 text-sm"
+        />
+        <p className="-mt-1 flex justify-between text-xs text-muted-foreground">
+          <span>Shown in large text on the employee&apos;s screen until they press OK.</span>
+          <span>{note.length}/500</span>
+        </p>
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="h-9 rounded-md border border-border px-3 text-sm">
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={unlock.isPending}
+            onClick={() => target && unlock.mutate(target)}
+            className="inline-flex h-9 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+          >
+            {unlock.isPending && <Loader2 className="w-4 h-4 animate-spin" />}
+            {target?.kind === 'all' ? `Unlock all (${target.count})` : 'Unlock'}
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function lockReason(l: ScreenGuardLock): string {
+  const label = REASON_LABEL[l.reason] ?? 'Screen capture';
+  return l.reason === 'capture' && l.captureProb != null ? `${label} ${Math.round(l.captureProb * 100)}%` : label;
+}
+
+/** PCs that are locked right now — only an admin can unlock them. */
+function LockedPcs({ employeeId }: { employeeId?: string }) {
+  const [confirm, setConfirm] = useState<UnlockTarget | null>(null);
+  const locks = useQuery({
+    queryKey: ['screen-guard', 'locks', 'active', employeeId ?? ''],
+    queryFn: () => screenGuardApi.locks({ status: 'active', employeeId }),
+    refetchInterval: 10_000,
   });
   const rows = locks.data?.data ?? [];
   if (rows.length === 0) return null;
@@ -80,14 +168,24 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
     <div className="rounded-lg border border-red-500/40 bg-red-500/5 p-3 space-y-2">
       <div className="flex items-center gap-2 text-sm font-semibold text-red-700 dark:text-red-400">
         <Lock className="w-4 h-4" />
-        Locked PCs ({rows.length}) — screen capture detected; only an admin can unlock
+        <span className="flex-1">Locked PCs ({rows.length}) — only an admin can unlock</span>
+        {rows.length > 1 && (
+          <button
+            type="button"
+            onClick={() => setConfirm({ kind: 'all', count: rows.length, employeeId })}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
+          >
+            <LockOpen className="w-4 h-4" />
+            Unlock all ({rows.length})
+          </button>
+        )}
       </div>
       <div className="space-y-2">
         {rows.map((l) => (
           <div key={l.id} className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-background p-2">
             {l.hasSnapshot ? (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={screenGuardApi.snapshotSrc(l.eventId)} alt="Capture snapshot" className="h-14 w-24 rounded object-cover bg-muted" />
+              <img src={screenGuardApi.snapshotSrc(l.eventId)} alt="Lock snapshot" className="h-14 w-24 rounded object-cover bg-muted" />
             ) : (
               <div className="h-14 w-24 rounded bg-muted flex items-center justify-center text-[10px] text-muted-foreground">
                 snapshot pending
@@ -99,12 +197,13 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
               </div>
               <div className="text-xs text-muted-foreground">
                 Locked {fmtTime(l.lockedAt)}
-                {l.captureProb != null && ` · capture ${Math.round(l.captureProb * 100)}%`}
+                {' · '}
+                <span className="font-medium text-red-600 dark:text-red-400">{lockReason(l)}</span>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => setConfirm(l)}
+              onClick={() => setConfirm({ kind: 'one', lock: l })}
               className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
             >
               <LockOpen className="w-4 h-4" />
@@ -113,49 +212,179 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
           </div>
         ))}
       </div>
+      <UnlockDialog target={confirm} onClose={() => setConfirm(null)} />
+    </div>
+  );
+}
 
-      <Dialog open={!!confirm} onOpenChange={(o) => !o && setConfirm(null)}>
-        <DialogContent className="max-w-md">
+/** Every blocked screen in the range (still locked + unlocked history), infinite scroll. */
+function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; to?: string } }) {
+  const [confirm, setConfirm] = useState<UnlockTarget | null>(null);
+  const [open, setOpen] = useState<ScreenGuardLock | null>(null);
+  const locks = useInfiniteQuery({
+    queryKey: ['screen-guard', 'locks', 'all', base],
+    queryFn: ({ pageParam }) =>
+      screenGuardApi.locks({ status: 'all', ...base, cursor: pageParam || undefined, limit: 40 }),
+    initialPageParam: '',
+    getNextPageParam: (last) => (last.hasMore && last.nextCursor ? last.nextCursor : undefined),
+    placeholderData: keepPreviousData,
+    refetchInterval: 15_000,
+  });
+  const rows = locks.data?.pages.flatMap((p) => p.data) ?? [];
+
+  const sentinel = useRef<HTMLDivElement>(null);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = locks;
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && hasNextPage && !isFetchingNextPage) void fetchNextPage();
+      },
+      { rootMargin: '300px' },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [hasNextPage, isFetchingNextPage, fetchNextPage, rows.length]);
+
+  if (locks.isLoading)
+    return (
+      <div className="flex justify-center py-10">
+        <Loader2 className="w-6 h-6 animate-spin text-primary" />
+      </div>
+    );
+  if (locks.isError)
+    return (
+      <div className="flex items-center gap-2 rounded-md border border-destructive/40 p-3 text-sm text-destructive">
+        <AlertTriangle className="w-4 h-4" />
+        {(locks.error as Error)?.message || 'Failed to load blocked screens'}
+      </div>
+    );
+  if (rows.length === 0)
+    return <p className="py-10 text-center text-sm text-muted-foreground">No blocked screens in this range.</p>;
+
+  const stillLocked = rows.filter((l) => !l.unlockedAt).length;
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-muted-foreground">
+          {rows.length}
+          {hasNextPage ? '+' : ''} blocked screen(s) · {stillLocked} still locked
+        </p>
+        {stillLocked > 0 && (
+          <button
+            type="button"
+            onClick={() => setConfirm({ kind: 'all', count: stillLocked, employeeId: base.employeeId })}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
+          >
+            <LockOpen className="w-4 h-4" />
+            Unlock all locked ({stillLocked})
+          </button>
+        )}
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        {rows.map((l) => {
+          const locked = !l.unlockedAt;
+          return (
+            <div key={l.id} className={`rounded-lg border overflow-hidden ${locked ? 'border-red-500/60' : 'border-border'}`}>
+              <button type="button" onClick={() => setOpen(l)} className="block w-full text-left">
+                {l.hasSnapshot ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={screenGuardApi.snapshotSrc(l.eventId)}
+                    alt="Blocked screen snapshot"
+                    loading="lazy"
+                    className="w-full aspect-video object-cover bg-muted"
+                  />
+                ) : (
+                  <div className="w-full aspect-video bg-muted flex items-center justify-center text-xs text-muted-foreground">
+                    No snapshot
+                  </div>
+                )}
+              </button>
+              <div className="p-2 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <span className="font-medium truncate">{l.employeeName || l.employeeId}</span>
+                  <span
+                    className={`shrink-0 inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium ${
+                      locked
+                        ? 'bg-red-500/15 text-red-600 dark:text-red-400'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {locked ? <Lock className="w-3 h-3" /> : <LockOpen className="w-3 h-3" />}
+                    {locked ? 'Locked' : 'Unlocked'}
+                  </span>
+                </div>
+                <div className="text-xs font-medium text-red-600 dark:text-red-400">{lockReason(l)}</div>
+                <div className="text-xs text-muted-foreground">Locked {fmtTime(l.lockedAt)}</div>
+                {l.unlockedAt ? (
+                  <div className="text-xs text-muted-foreground">
+                    Unlocked {fmtTime(l.unlockedAt)}
+                    {l.unlockedBy ? ` by ${l.unlockedBy}` : ''} · after{' '}
+                    {hms((Date.parse(l.unlockedAt) - Date.parse(l.lockedAt)) / 1000)}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirm({ kind: 'one', lock: l })}
+                    className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-md bg-emerald-600 px-2.5 text-xs font-medium text-white hover:bg-emerald-700"
+                  >
+                    <LockOpen className="w-3.5 h-3.5" />
+                    Unlock PC
+                  </button>
+                )}
+                {l.unlockNote && (
+                  <div className="text-xs italic text-muted-foreground line-clamp-2">&ldquo;{l.unlockNote}&rdquo;</div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <div ref={sentinel} />
+      {isFetchingNextPage && (
+        <div className="flex justify-center py-2 text-xs text-muted-foreground">
+          <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Loading more…
+        </div>
+      )}
+      {!hasNextPage && <p className="text-center text-xs text-muted-foreground">Showing all {rows.length}</p>}
+
+      <UnlockDialog target={confirm} onClose={() => setConfirm(null)} />
+      <Dialog open={!!open} onOpenChange={(o) => !o && setOpen(null)}>
+        <DialogContent className="max-w-4xl">
           <DialogHeader>
-            <DialogTitle>Unlock {confirm?.employeeName || confirm?.employeeId}&apos;s PC?</DialogTitle>
+            <DialogTitle>
+              Blocked screen — {open?.employeeName || open?.employeeId} · {open ? fmtTime(open.lockedAt) : ''}
+            </DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground">
-            The red lock screen on the PC turns into a green &ldquo;This PC has been unlocked&rdquo; screen within a few
-            seconds. The unlock is recorded with your name.
-          </p>
-          <label htmlFor="sg-unlock-message" className="text-sm font-medium">
-            Message to the employee <span className="font-normal text-muted-foreground">(optional)</span>
-          </label>
-          <textarea
-            id="sg-unlock-message"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            rows={4}
-            maxLength={500}
-            placeholder="e.g. Photographing the screen is not allowed. If you need a copy of a document, ask IT. Next time this is reported to HR."
-            className="w-full rounded-md border border-border bg-background p-2 text-sm"
-          />
-          <p className="-mt-1 flex justify-between text-xs text-muted-foreground">
-            <span>Shown in large text on the employee&apos;s screen until they press OK.</span>
-            <span>{note.length}/500</span>
-          </p>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setConfirm(null)} className="h-9 rounded-md border border-border px-3 text-sm">
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={unlock.isPending}
-              onClick={() => confirm && unlock.mutate(confirm)}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
-            >
-              {unlock.isPending && <Loader2 className="w-4 h-4 animate-spin" />}
-              Unlock
-            </button>
-          </div>
+          {open?.hasSnapshot && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={screenGuardApi.snapshotSrc(open.eventId)} alt="Blocked screen snapshot" className="w-full rounded-md" />
+          )}
+          {open && (
+            <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
+              <div>
+                <div className="text-xs text-muted-foreground">Reason</div>
+                {lockReason(open)}
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">Status</div>
+                {open.unlockedAt ? 'Unlocked' : 'Still locked'}
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">Unlocked</div>
+                {open.unlockedAt ? `${fmtTime(open.unlockedAt)}${open.unlockedBy ? ` by ${open.unlockedBy}` : ''}` : '—'}
+              </div>
+              <div>
+                <div className="text-xs text-muted-foreground">Message to employee</div>
+                {open.unlockNote || '—'}
+              </div>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
-    </div>
+    </>
   );
 }
 
@@ -165,7 +394,8 @@ function ScreenGuardInner() {
     { employeeId: '', view: 'alerts' },
     'today',
   );
-  const view: View = extra.view === 'presence' || extra.view === 'all' ? extra.view : 'alerts';
+  const view: View =
+    extra.view === 'presence' || extra.view === 'all' || extra.view === 'locks' ? extra.view : 'alerts';
   const [open, setOpen] = useState<ScreenGuardEvent | null>(null);
 
   const employeesQuery = useQuery({
@@ -195,6 +425,7 @@ function ScreenGuardInner() {
     initialPageParam: '',
     getNextPageParam: (last) => (last.hasMore && last.nextCursor ? last.nextCursor : undefined),
     placeholderData: keepPreviousData,
+    enabled: view !== 'locks',
   });
   const rows = events.data?.pages.flatMap((p) => p.data) ?? [];
 
@@ -225,7 +456,7 @@ function ScreenGuardInner() {
             <div>
               <h3 className="font-display font-semibold text-foreground">Screen Capture Guard</h3>
               <p className="text-xs text-muted-foreground">
-                The shift webcam watches for a phone aimed at the screen and tracks whether the employee (P01) is in
+                The shift webcam watches for a phone aimed at the screen and tracks whether the enrolled employee is in
                 front of the PC. Analysed on each PC; alerts arrive here with a snapshot.
               </p>
             </div>
@@ -281,6 +512,7 @@ function ScreenGuardInner() {
           {(
             [
               ['alerts', 'Capture alerts'],
+              ['locks', 'Blocked screens'],
               ['presence', 'Presence timeline'],
               ['all', 'All events'],
             ] as const
@@ -298,7 +530,9 @@ function ScreenGuardInner() {
           ))}
         </div>
 
-        {events.isLoading ? (
+        {view === 'locks' ? (
+          <BlockedScreens base={base} />
+        ) : events.isLoading ? (
           <div className="flex justify-center py-10">
             <Loader2 className="w-6 h-6 animate-spin text-primary" />
           </div>
@@ -336,13 +570,11 @@ function ScreenGuardInner() {
                 <div className="p-2 space-y-0.5">
                   <div className="flex items-center justify-between text-sm">
                     <span className="font-medium truncate">{ev.employeeName || ev.employeeId}</span>
-                    <span className="text-red-600 dark:text-red-400 font-semibold">
-                      {Math.round((ev.captureProb ?? 0) * 100)}%
-                    </span>
+                    <span className="text-red-600 dark:text-red-400 font-semibold">{alertBadge(ev)}</span>
                   </div>
                   <div className="text-xs text-muted-foreground">{fmtTime(ev.occurredAt)}</div>
                   <div className="text-xs text-muted-foreground">
-                    {ev.personId || 'UNENROLLED'} · in front {hms(ev.frontS)}
+                    {ev.personId || 'Not identified'} · in front {hms(ev.frontS)}
                   </div>
                 </div>
               </button>
@@ -356,7 +588,7 @@ function ScreenGuardInner() {
                   <th className="px-3 py-2 text-left">Time</th>
                   <th className="px-3 py-2 text-left">Employee</th>
                   <th className="px-3 py-2 text-left">Event</th>
-                  <th className="px-3 py-2 text-left">P01 in front</th>
+                  <th className="px-3 py-2 text-left">Employee in front</th>
                   <th className="px-3 py-2 text-left">Session present / away</th>
                 </tr>
               </thead>
@@ -373,8 +605,8 @@ function ScreenGuardInner() {
                       <td className="px-3 py-2">{ev.employeeName || ev.employeeId}</td>
                       <td className="px-3 py-2">
                         <span className={`rounded px-2 py-0.5 text-xs font-medium ${meta.className}`}>{meta.label}</span>
-                        {ev.eventType === 'CAPTURE_ALERT' && ev.captureProb != null && (
-                          <span className="ml-2 text-xs text-muted-foreground">{Math.round(ev.captureProb * 100)}%</span>
+                        {(ev.eventType === 'PERSON_ALERT' || (ev.eventType === 'CAPTURE_ALERT' && ev.captureProb != null)) && (
+                          <span className="ml-2 text-xs text-muted-foreground">{alertBadge(ev)}</span>
                         )}
                       </td>
                       <td className="px-3 py-2">{ev.frontS != null ? hms(ev.frontS) : '—'}</td>
@@ -389,13 +621,13 @@ function ScreenGuardInner() {
           </div>
         )}
 
-        <div ref={sentinel} />
-        {isFetchingNextPage && (
+        {view !== 'locks' && <div ref={sentinel} />}
+        {view !== 'locks' && isFetchingNextPage && (
           <div className="flex justify-center py-2 text-xs text-muted-foreground">
             <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Loading more…
           </div>
         )}
-        {!hasNextPage && rows.length > 0 && (
+        {view !== 'locks' && !hasNextPage && rows.length > 0 && (
           <p className="text-center text-xs text-muted-foreground">Showing all {rows.length}</p>
         )}
       </div>
@@ -404,7 +636,8 @@ function ScreenGuardInner() {
         <DialogContent className="max-w-4xl">
           <DialogHeader>
             <DialogTitle>
-              Capture alert — {open?.employeeName || open?.employeeId} · {open ? fmtTime(open.occurredAt) : ''}
+              {open?.eventType === 'PERSON_ALERT' ? 'Person alert' : 'Capture alert'} — {open?.employeeName || open?.employeeId} ·{' '}
+              {open ? fmtTime(open.occurredAt) : ''}
             </DialogTitle>
           </DialogHeader>
           {open?.hasSnapshot && (
@@ -414,15 +647,17 @@ function ScreenGuardInner() {
           {open && (
             <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
               <div>
-                <div className="text-xs text-muted-foreground">Capture probability</div>
-                {Math.round((open.captureProb ?? 0) * 100)}%
+                <div className="text-xs text-muted-foreground">
+                  {open.eventType === 'PERSON_ALERT' ? 'Reason' : 'Capture probability'}
+                </div>
+                {alertBadge(open)}
               </div>
               <div>
                 <div className="text-xs text-muted-foreground">Person</div>
-                {open.personId || 'UNENROLLED'}
+                {open.personId || 'Not identified'}
               </div>
               <div>
-                <div className="text-xs text-muted-foreground">P01 in front</div>
+                <div className="text-xs text-muted-foreground">Employee in front</div>
                 {hms(open.frontS)}
               </div>
               <div>

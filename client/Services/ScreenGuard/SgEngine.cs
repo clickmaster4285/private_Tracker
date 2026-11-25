@@ -14,6 +14,11 @@ public sealed record ScreenGuardOptions
     public double CocoPhoneConf { get; init; } = 0.25;
     public double PoseKptConf { get; init; } = 0.25;
     public double Threshold { get; init; } = 0.50;
+    /// <summary>Detection area (cm from the webcam). Outside it nothing is tracked or drawn. 0 = unlimited.</summary>
+    public double MaxDistanceCm { get; init; }
+    public double MinDistanceCm { get; init; }
+    public bool LockOnMultipleFaces { get; init; }
+    public bool LockOnUnknownPerson { get; init; }
     public int StreakOn { get; init; } = 3;
     /// <summary>
     /// Seconds the phone must stay in capture position before the alert fires. Converted to frames
@@ -51,12 +56,25 @@ public sealed record ScreenGuardOptions
     /// <summary>Face lock recognition model (w600k_r50.onnx) used to compare with the templates.</summary>
     public string? LoginRecognizerPath { get; init; }
     public string LoginPersonId { get; init; } = "P01";
+    /// <summary>Only the enrolled employee's face is tracked (no first-face fallback).</summary>
+    public bool RequireLoginFace { get; init; }
+    /// <summary>
+    /// Run the phone models on a background thread so the face / person checks run on every frame instead of
+    /// waiting ~2 s for them. Same rules: one capture streak step per phone result. Off in the CLI (parity).
+    /// </summary>
+    public bool AsyncCapture { get; init; }
+    /// <summary>Background phone check rests capMs × (1/duty − 1) after each run (same CPU budget as before).</summary>
+    public double CaptureDuty { get; init; } = 0.5;
     public double LoginFaceThreshold { get; init; } = 0.45;
 
     public static ScreenGuardOptions FromConfig(AppConfig c) => new()
     {
         UseCocoFallback = c.ScreenGuardCocoFallback,
         Threshold = c.ScreenGuardThreshold,
+        MaxDistanceCm = c.ScreenGuardMaxDistanceCm,
+        MinDistanceCm = c.ScreenGuardMinDistanceCm,
+        LockOnMultipleFaces = c.ScreenGuardLockOnMultipleFaces,
+        LockOnUnknownPerson = c.ScreenGuardLockOnUnknownPerson,
         StreakOn = c.ScreenGuardStreakOn,
         AlertHoldSec = c.ScreenGuardAlertHoldSec,
         MotionThreshold = c.ScreenGuardMotionThreshold,
@@ -72,6 +90,8 @@ public sealed record ScreenGuardOptions
         ShowPoseOverlay = c.ScreenGuardPoseOverlay,
         OrtThreads = c.ScreenGuardOrtThreads,
         LoginFaceThreshold = c.ScreenGuardLoginFaceThreshold,
+        RequireLoginFace = c.ScreenGuardUseLoginFace,
+        CaptureDuty = c.ScreenGuardMaxCpuDuty,
     };
 }
 
@@ -125,8 +145,17 @@ public sealed class SgEngine : IDisposable
     private int _safeStreak;
     private double _frameIntervalEma;      // real seconds between analysed frames
     // Detection diagnostics (ride in every uploaded event's payload as "stats").
-    private long _statFrames, _statFramesWithPhone, _statSafeDesk, _statSafeEar, _statPassive, _statActive, _statAlerts;
+    private long _statFrames, _statFramesWithPhone, _statSafeDesk, _statSafeEar, _statFar, _statPassive, _statActive, _statAlerts;
     private double _statMaxP, _statInferMsEma;
+    // Background phone check (AsyncCapture): the frame it is analysing, the running task, and its rest.
+    private Task<(CaptureResult Det, double Ms)>? _captureTask;
+    private Mat? _captureFrame;
+    private double _captureRestUntil = double.NegativeInfinity;
+    // Person alerts (2+ faces near / not the employee): frames in a row, re-armed once it clears.
+    private int _personStreak;
+    private bool _personArmed = true;
+    private long _statPersonAlerts;
+    private int _lastNearFaces;
     private DateTime? _statLastPhoneUtc;
     private long _statCaptureRuns, _statCaptureSkipped;
     private Mat? _motionRef;                // 16×12 grey of the last frame the phone pipeline saw
@@ -153,6 +182,7 @@ public sealed class SgEngine : IDisposable
         _id = new SgFaceIdentity(models.YuNet, models.SFace, opt.YuNetInputSize, opt.YuNetScoreThresh, ortOpts,
             useLogin ? opt.LoginRecognizerPath : null);
         _tracker = new SgPrimaryFaceTracker(_id, "P01", opt.PrimaryMinHFrac, opt.MaxTrackMiss, opt.ReidSimThresh, opt.EmbedEveryNFrames);
+        _tracker.RequireLoginFace = opt.RequireLoginFace;
         if (useLogin && _id.UsesLoginModel)
             _tracker.SeedFromLoginTemplates(opt.LoginTemplates, opt.LoginPersonId, opt.LoginFaceThreshold);
         _capture = new SgCaptureDetector(models, opt, ortOpts);
@@ -233,6 +263,11 @@ public sealed class SgEngine : IDisposable
         ["framesWithPhone"] = _statFramesWithPhone,
         ["safeDeskRest"] = _statSafeDesk,
         ["safeEarCall"] = _statSafeEar,
+        ["farIgnored"] = _statFar,
+        ["personAlerts"] = _statPersonAlerts,
+        ["nearFaces"] = _lastNearFaces,
+        ["maxDistanceCm"] = _opt.MaxDistanceCm,
+        ["minDistanceCm"] = _opt.MinDistanceCm,
         ["passive"] = _statPassive,
         ["active"] = _statActive,
         ["alerts"] = _statAlerts,
@@ -245,6 +280,126 @@ public sealed class SgEngine : IDisposable
     };
 
     public void ResetPrimary() => _tracker.Reset();
+
+    /// <summary>Phone check on this thread (CLI / parity): one result per frame.</summary>
+    private CaptureResult RunCaptureNow(Mat frameBgr, List<YuNetFace> faces, double mono)
+    {
+        if (!ShouldRunCapture(frameBgr, mono))
+        {
+            // Nothing moved and no phone was in view: same answer as last time, no heavy inference.
+            _statCaptureSkipped++;
+            return new CaptureResult { ImgSz = _capture.Stage1ImgSz };
+        }
+        var c0 = Stopwatch.GetTimestamp();
+        var det = _capture.DetectAndClassify(frameBgr, faces);
+        NoteCaptureRun(Stopwatch.GetElapsedTime(c0).TotalMilliseconds, mono);
+        return det;
+    }
+
+    private void NoteCaptureRun(double capMs, double mono)
+    {
+        _captureMsEma = _captureMsEma <= 0 ? capMs : 0.6 * _captureMsEma + 0.4 * capMs;
+        if (_statCaptureRuns > 0 && !double.IsNegativeInfinity(_lastCaptureMono))
+        {
+            var gap = Math.Min(mono - _lastCaptureMono, 5.0);
+            _captureIntervalEma = _captureIntervalEma <= 0 ? gap : 0.5 * _captureIntervalEma + 0.5 * gap;
+        }
+        _lastCaptureMono = mono;
+        _statCaptureRuns++;
+    }
+
+    /// <summary>
+    /// Background phone check: picks up a finished result (fresh) and starts the next run on the newest frame
+    /// once the CPU rest is over. Between results the last phone result is shown (not counted again).
+    /// </summary>
+    private (CaptureResult Det, bool Fresh) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, double mono)
+    {
+        var det = _lastDet ?? new CaptureResult { ImgSz = _capture.Stage1ImgSz };
+        var fresh = false;
+        if (_captureTask is { IsCompleted: true } done)
+        {
+            _captureTask = null;
+            _captureFrame?.Dispose();
+            _captureFrame = null;
+            if (done.IsCompletedSuccessfully)
+            {
+                var (d, capMs) = done.Result;
+                det = d;
+                fresh = true;
+                NoteCaptureRun(capMs, mono);
+                var duty = Math.Clamp(_opt.CaptureDuty, 0.1, 1.0);
+                _captureRestUntil = mono + capMs / 1000.0 * (1.0 / duty - 1.0);
+            }
+        }
+        if (_captureTask is null && mono >= _captureRestUntil)
+        {
+            if (ShouldRunCapture(frameBgr, mono))
+            {
+                var clone = frameBgr.Clone();
+                var snapshotFaces = faces.ToList();
+                _captureFrame = clone;
+                _captureTask = Task.Run(() =>
+                {
+                    var c0 = Stopwatch.GetTimestamp();
+                    var r = _capture.DetectAndClassify(clone, snapshotFaces);
+                    return (r, Stopwatch.GetElapsedTime(c0).TotalMilliseconds);
+                });
+            }
+            else if (!fresh)
+            {
+                _statCaptureSkipped++;
+                det = new CaptureResult { ImgSz = _capture.Stage1ImgSz };
+                fresh = true;
+            }
+        }
+        return (det, fresh);
+    }
+
+    private void WaitCapture()
+    {
+        try { _captureTask?.Wait(); } catch { /* result no longer needed */ }
+        _captureTask = null;
+        _captureFrame?.Dispose();
+        _captureFrame = null;
+    }
+
+    /// <summary>Distance of a face from the webcam (cm), same scale as the phone distance limit.</summary>
+
+    /// <summary>
+    /// Person alert: 2+ faces within the detection distance (multiple_persons), or - when P01 is the
+    /// logged-in employee's login face - a near face that is not them while they are not in view
+    /// (unknown_person). Needs StreakOn frames in a row; fires once and re-arms when it clears.
+    /// </summary>
+    private void CheckPersons(List<TrackedFace> tracked, Mat annotated, string activePid, double frontS)
+    {
+        if (!_opt.LockOnMultipleFaces && !_opt.LockOnUnknownPerson) return;
+        // Faces outside the detection area were already removed; with no area set, use P01's size rule.
+        var band = SgDistance.Enabled(_opt.MinDistanceCm, _opt.MaxDistanceCm);
+        var near = tracked.Where(t => t.Box.Conf >= 0.6 && (band || t.HFrac >= _opt.PrimaryMinHFrac)).ToList();
+        _lastNearFaces = near.Count;
+
+        string? reason = null;
+        if (_opt.LockOnMultipleFaces && near.Count >= 2)
+            reason = "multiple_persons";
+        else if (_opt.LockOnUnknownPerson && _tracker.IdentitySource == "login_face"
+                 && !near.Any(t => t.IsPrimary)
+                 && near.Any(t => t.Sim is { } s && s < _opt.LoginFaceThreshold))
+            reason = "unknown_person";
+
+        if (reason is null)
+        {
+            _personStreak = 0;
+            _personArmed = true;
+            return;
+        }
+        if (++_personStreak < Math.Max(1, _opt.StreakOn) || !_personArmed) return;
+        _personArmed = false;
+        _statPersonAlerts++;
+        byte[]? jpeg = null;
+        try { Cv2.ImEncode(".jpg", annotated, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 85)); }
+        catch { /* the alert still goes out without the picture */ }
+        Session.LogPersonAlert(reason, near.Count, activePid, frontS, jpeg);
+    }
 
     /// <summary>Process one BGR frame. Returns the annotated frame (caller disposes) and the status.</summary>
     public (Mat Annotated, JsonObject Status) ProcessFrame(Mat frameBgr, double? nowMono = null)
@@ -260,76 +415,70 @@ public sealed class SgEngine : IDisposable
         int w = frameBgr.Cols, h = frameBgr.Rows;
         var annotated = frameBgr.Clone();
 
-        var yunet = _id.Detect(frameBgr);
+        var yunetAll = _id.Detect(frameBgr);
+        var yunet = yunetAll;
+        // Detection area: only faces inside MIN..MAX cm reach the tracker (presence, P01, overlay). The phone
+        // check still gets every YuNet face so it measures each person the same way and drops the far ones.
+        if (SgDistance.Enabled(_opt.MinDistanceCm, _opt.MaxDistanceCm))
+            yunet = yunetAll.Where(f => SgDistance.InBand(
+                SgDistance.FaceFracToCm((f.Box.Y2 - f.Box.Y1) / Math.Max(1.0, h)),
+                _opt.MinDistanceCm, _opt.MaxDistanceCm)).ToList();
         var tracked = _tracker.Update(frameBgr, yunet, w, h, dtS);
         var primary = tracked.FirstOrDefault(t => t.IsPrimary);
         Session.Update(primary, dtS, mono);
 
-        CaptureResult det;
-        if (ShouldRunCapture(frameBgr, mono))
-        {
-            var c0 = Stopwatch.GetTimestamp();
-            det = _capture.DetectAndClassify(frameBgr, yunet);
-            var capMs = Stopwatch.GetElapsedTime(c0).TotalMilliseconds;
-            _captureMsEma = _captureMsEma <= 0 ? capMs : 0.6 * _captureMsEma + 0.4 * capMs;
-            if (_statCaptureRuns > 0 && !double.IsNegativeInfinity(_lastCaptureMono))
-            {
-                var gap = Math.Min(mono - _lastCaptureMono, 5.0);
-                _captureIntervalEma = _captureIntervalEma <= 0 ? gap : 0.5 * _captureIntervalEma + 0.5 * gap;
-            }
-            _lastCaptureMono = mono;
-            _statCaptureRuns++;
-        }
-        else
-        {
-            // Nothing moved and no phone was in view: same answer as last time, no heavy inference.
-            det = new CaptureResult { ImgSz = _capture.Stage1ImgSz };
-            _statCaptureSkipped++;
-        }
-        _lastDet = det;
+        // fresh = a new phone-check result is available this frame (one streak step per phone check).
+        var (det, fresh) = _opt.AsyncCapture ? NextCaptureAsync(frameBgr, yunetAll, mono) : (RunCaptureNow(frameBgr, yunetAll, mono), true);
         var maxP = det.FrameMaxProb;
         var inferMsNow = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         _statInferMsEma = _statInferMsEma <= 0 ? inferMsNow : 0.7 * _statInferMsEma + 0.3 * inferMsNow;
         var streakOn = EffectiveStreak(_opt.StreakOn);
         var streakOff = EffectiveStreak(_opt.StreakOff);
-        var wasAlert = AlertActive;
-        if (maxP >= _capture.AlertThresh)
+        if (fresh)
         {
-            PosStreak++;
-            _safeStreak = 0;
-            if (PosStreak >= streakOn) AlertActive = true;
+            _lastDet = det;
+            _statFar += det.OutOfAreaDropped;
+            var wasAlert = AlertActive;
+            if (maxP >= _capture.AlertThresh)
+            {
+                PosStreak++;
+                _safeStreak = 0;
+                if (PosStreak >= streakOn) AlertActive = true;
+            }
+            else
+            {
+                _safeStreak++;
+                PosStreak = 0;
+                if (_safeStreak >= streakOff) AlertActive = false;
+            }
+            if (AlertActive && !wasAlert) _statAlerts++;
+            if (det.Mobiles.Count > 0) { _statFramesWithPhone++; _statLastPhoneUtc = DateTime.UtcNow; }
+            foreach (var o in det.Outcomes)
+            {
+                if (o.Tag == "SAFE: DESK REST") _statSafeDesk++;
+                else if (o.Tag == "SAFE: EAR CALL") _statSafeEar++;
+                else if (o.Status == "PASSIVE") _statPassive++;
+                else if (o.Status == "ACTIVE") _statActive++;
+            }
+            _statMaxP = Math.Max(_statMaxP, maxP);
         }
-        else
-        {
-            _safeStreak++;
-            PosStreak = 0;
-            if (_safeStreak >= streakOff) AlertActive = false;
-        }
-        if (AlertActive && !wasAlert) _statAlerts++;
         CurrentStreakOn = streakOn;
 
         var inferMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         _statFrames++;
-        if (det.Mobiles.Count > 0) { _statFramesWithPhone++; _statLastPhoneUtc = DateTime.UtcNow; }
-        foreach (var o in det.Outcomes)
-        {
-            if (o.Tag == "SAFE: DESK REST") _statSafeDesk++;
-            else if (o.Tag == "SAFE: EAR CALL") _statSafeEar++;
-            else if (o.Status == "PASSIVE") _statPassive++;
-            else if (o.Status == "ACTIVE") _statActive++;
-        }
-        _statMaxP = Math.Max(_statMaxP, maxP);
         _fpsEma = 0.85 * _fpsEma + 0.15 * Math.Min(120.0, 1000.0 / Math.Max(1.0, inferMs));
 
-        var activePid = _tracker.Enrolled ? _tracker.PrimaryPid : "UNENROLLED";
+        var activePid = _tracker.Enrolled ? _tracker.PrimaryPid
+            : _tracker.IdentitySource == "none" ? "NO FACE DATA" : "UNENROLLED";
         var frontS = _tracker.FrontS;
 
         SgRecorder.RenderAnnotations(annotated, tracked, det, Session, activePid, frontS, AlertActive, PosStreak,
             streakOn, _fpsEma, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, _capture.UseFallback);
 
         _overlay = new LiveOverlay(tracked, det, activePid, frontS, AlertActive, PosStreak, _fpsEma, w, h, DateTime.UtcNow);
+        CheckPersons(tracked, annotated, activePid, frontS);
 
-        var (snap, clip) = _recorder.Step(annotated, AlertActive, maxP, _capture.AlertThresh, activePid, frontS);
+        var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS);
 
         var status = new JsonObject
         {
@@ -411,6 +560,7 @@ public sealed class SgEngine : IDisposable
 
     public void Dispose()
     {
+        WaitCapture(); // the background phone check must finish before its models are released
         try { Close(); } catch { /* finalize is best-effort */ }
         _capture.Dispose();
         _id.Dispose();

@@ -186,6 +186,21 @@ public sealed class SgSessionTracker
         Emit("CAPTURE_ALERT", payload, (string)row["person_id"], Math.Round(frontS, 2), Math.Round(prob, 4), snapshotJpeg);
     }
 
+    /// <summary>2+ faces near the webcam, or someone who is not the employee: locks the PC like a capture.</summary>
+    public void LogPersonAlert(string reason, int faceCount, string pid, double frontS, byte[]? snapshotJpeg)
+    {
+        var person = string.IsNullOrEmpty(pid) ? "UNKNOWN" : pid;
+        var payload = new JsonObject
+        {
+            ["reason"] = reason,
+            ["face_count"] = faceCount,
+            ["person_id"] = person,
+            ["person_front_s"] = Math.Round(frontS, 2),
+            ["absent_total_s"] = Math.Round(AbsentTotalS, 2),
+        };
+        Emit("PERSON_ALERT", payload, person, Math.Round(frontS, 2), null, snapshotJpeg);
+    }
+
     public JsonObject Finalize(IReadOnlyDictionary<string, double> perPersonFrontS, string? sessionVideoName)
     {
         var endIso = NowIso();

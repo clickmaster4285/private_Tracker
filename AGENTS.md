@@ -3,6 +3,68 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-24: **ScreenGuard speed-up, no logic change (3.0.45, client).** Person locks waited for the phone models
+> every frame (~4 s/check on the lab PC → ~12–25 s to lock). `ScreenGuardOptions.AsyncCapture` (tracker only): the
+> phone pipeline (`DetectAndClassify`) runs on a background task on a copy of the frame; the face / identity / person
+> rules run on every webcam frame (~0.5 s). Same rules: the capture streak advances once per phone result, the alert
+> snapshot / CAPTURE_ALERT only on a fresh result, the phone check rests capMs × (1/duty − 1) after each run
+> (`MAX_CPU_DUTY`), between results the last phone result is only drawn. Pose now runs next to Stage 1 (separate
+> ORT sessions). CLI stays synchronous (parity: identical faces / phones / outcomes / p); new
+> `ALPHA_SCREENGUARD_CLI_REALTIME=1` (+ `…_CLI_ASYNC=0`) for timing. Dev PC: phone check 5.4 → 4.2 s (pose in
+> parallel); two-face lock 14.3 s → 1.2 s after the 2nd face appears; capture alert still fires (3 phone results).
+>
+> - 2026-11-24: **Fix: ScreenGuard login-face model never downloaded on PCs without the face lock (3.0.44, client).**
+> Lab PC on 3.0.43 logged `identity: none` and never locked for another person: `FaceApiClient.DownloadModelPackageAsync`
+> wrote `face\models\w600k_r50.onnx.tmp` before creating the folder (`DirectoryNotFoundException`, the face lock had
+> never run there to create it), so no recognizer → nobody tracked → no `unknown_person`. Folder is now created first
+> (also `FacePaths.EnsureDirectories()` in ScreenGuard); with the model missing the session retries after 2 min
+> (30 min when only the enrolment is missing). Migration 082 confirmed applied on the API DB.
+>
+> - 2026-11-24: **ScreenGuard tracks only the admin-enrolled employee, shown by name (3.0.43, client + web).**
+> `ScreenGuardService.LoadLoginTemplatesAsync` now gets the employee's admin-enrolled face from the server (DeviceAuth
+> `GET /face-profiles/me/embeddings`, buffalo_l 512-D) and downloads the face lock's `w600k_r50.onnx` from
+> `/face-models/packages/buffalo-l-rec` when missing — the face lock no longer has to be enabled on the PC. Server
+> answer wins (0 embeddings = not enrolled); offline → face lock `biometric.db` → ScreenGuard's DPAPI copy
+> (`screenguardace_<emp>.bin`). With `ALPHA_SCREENGUARD_USE_LOGIN_FACE=true` the first-face fallback is gone
+> (`SgPrimaryFaceTracker.RequireLoginFace`): no face data → nobody is tracked (`identity_source=none`, status
+> "NO FACE DATA"; the session re-fetches every 30 min). The tracked person's label/person_id is the employee's
+> **name** (not "P01"), overlay `Name ~61cm | 00m05s` (no "[PRIMARY]"). Web: "Employee in front / returned / away".
+>
+> - 2026-11-24: **ScreenGuard detection area 50–70 cm (3.0.43, client).** Replaces the 130 cm limit:
+> `ALPHA_SCREENGUARD_MIN_DISTANCE_CM=50` / `ALPHA_SCREENGUARD_MAX_DISTANCE_CM=70` (0 = that end unlimited). Distance uses
+> the face lock's own scale (`SgDistance.FaceFracToCm`: face height ÷ picture height 0.25 = 70 cm, 0.48 = 50 cm,
+> linear between, 1/d outside), always measured on the YuNet box. Outside the area things are **removed, not
+> labelled**: YuNet faces are filtered before the tracker (no box, no presence, no P01, no person alert); in
+> `DetectAndClassify` phones whose holder face (nearest within 4 face-heights, measured with all faces) is outside
+> the area are dropped (with no face near the phone only the far end applies, by phone size), out-of-area faces are
+> dropped from Stage 2/3 and pose skeletons stay only when their head is in a kept face. Every face box on the live
+> view / snapshots shows `~NNcm`. Stats `farIgnored` = phones removed, plus `minDistanceCm`. Lab (same face at 6
+> sizes): 32 / 48 cm removed, 61 / 66 cm kept with its phone, ~80 cm+ removed with its phone.
+>
+> - 2026-11-24: **ScreenGuard person lock: 2+ faces / not the employee (3.0.42, client + server + web).**
+> `SgEngine.CheckPersons` (every frame, face branch): faces within `ALPHA_SCREENGUARD_MAX_DISTANCE_CM` (same face-size
+> distance, YuNet conf ≥ 0.6). **multiple_persons** = 2+ such faces; **unknown_person** = only with login-face
+> identity (`identity_source=login_face`): a near face whose cosine to the employee's login templates is below
+> `LOGIN_FACE_THRESHOLD` while the employee is not in view. `STREAK_ON` frames in a row → new event **PERSON_ALERT**
+> (payload `reason`, `face_count`, annotated JPEG); fires once, re-arms when it clears. The tracker locks on it like a
+> capture (`lock.json` `reason`), lock screen title "MORE THAN ONE PERSON DETECTED" / "UNAUTHORISED PERSON DETECTED".
+> Switches `ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES` / `…_LOCK_ON_UNKNOWN_PERSON` (default true). **Server:**
+> migration **082** adds `PERSON_ALERT` to the event type check and `screen_guard_locks.reason`
+> (capture | multiple_persons | unknown_person); PERSON_ALERT with `payload.lock` creates the lock. **Web:** alerts
+> view includes person alerts (badge = reason), Locked PCs shows the reason. Lab: two-face composite → one
+> PERSON_ALERT on frame 3, none with one face. ⚠️ Restart the API (082) **before** PCs get 3.0.42, otherwise
+> PERSON_ALERT uploads are rejected and those locks never reach the web. unknown_person needs the face lock's
+> `w600k_r50.onnx` + enrolled templates in that Windows profile (lab PC has none → first_face, rule inactive).
+>
+> - 2026-11-24: **ScreenGuard detection distance limit (client).** New `ALPHA_SCREENGUARD_MAX_DISTANCE_CM`
+> (default **130**, 0 = off; `.env` + `.env.example`). Same method as the face lock's 50–70 cm band: the phone's holder
+> is the face nearest the phone (≤ 4 face-heights away) and its distance = 100 cm × 0.175 ÷ (face height ÷ frame
+> height) (0.175 = the face lock's 0.25 ≈ 70 cm); with no face near the phone its long side is used, biased to
+> "near". A phone further than the limit gets outcome `SAFE` / tag `FAR ~153cm` (shown on the live view and
+> snapshots), skips Stage 2/3 and can never alert or lock. Event stats add `farIgnored` + `maxDistanceCm`. Check on
+> the 14 reference images at 130 cm: all 8 close-up captures unchanged; one street photo of a person seen from
+> behind (phone at the ear) went from ear-call safe to `FAR ~153cm`. Rebuild Windows Setup (re-bake `config.enc`).
+>
 > - 2026-11-24: **Unlock screen shows the role, not the admin's name (3.0.42, client).** "Unlocked by the
 > administrator at HH:mm" (bold) replaces "Unlocked by <name>"; the server still records who unlocked. The note label is sized to its wrapped text
 > (TextRenderer.MeasureText) instead of a fixed 300 px, so there is no big gap above / below it. Lab-tested.

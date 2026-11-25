@@ -200,9 +200,18 @@ public static class ScreenGuardLockHost
 
                 var lockedAt = state?.LockedAt.ToLocalTime().DateTime ?? DateTime.Now;
                 panel.Controls.Add(new Label { Dock = DockStyle.Fill }, 0, 0);
-                _title = L("⚠  SCREEN CAPTURE DETECTED", 34, FontStyle.Bold, Color.White);
+                var (title, why) = (state?.Reason ?? "capture") switch
+                {
+                    "multiple_persons" => ("⚠  MORE THAN ONE PERSON DETECTED",
+                        "More than one person is in front of this screen. Only you may sit at this PC."),
+                    "unknown_person" => ("⚠  UNAUTHORISED PERSON DETECTED",
+                        "The person in front of this screen is not the employee signed in to this PC."),
+                    _ => ("⚠  SCREEN CAPTURE DETECTED",
+                        "A phone was pointed at this screen to photograph or record it. This is not allowed."),
+                };
+                _title = L(title, 34, FontStyle.Bold, Color.White);
                 panel.Controls.Add(_title, 0, 1);
-                panel.Controls.Add(L("A phone was pointed at this screen to photograph or record it. This is not allowed.", 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 2);
+                panel.Controls.Add(L(why, 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 2);
                 panel.Controls.Add(L("This PC is locked by the security policy and the incident has been reported to your administrator.", 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 3);
                 _adminLine = L("Only an administrator can unlock this PC.", 22, FontStyle.Bold, Amber);
                 panel.Controls.Add(_adminLine, 0, 4);

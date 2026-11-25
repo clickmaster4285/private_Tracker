@@ -178,7 +178,20 @@ public sealed class ScreenGuardService : BackgroundService
         _lastFrameAtUtc = DateTime.UtcNow;
 
         if (_engine is null)
-            OpenSession(emp.EmployeeId, await LoadLoginTemplatesAsync(emp.EmployeeId, ct).ConfigureAwait(false));
+        {
+            var templates = await LoadLoginTemplatesAsync(emp.EmployeeId, emp.DeviceToken!, ct).ConfigureAwait(false);
+            OpenSession(emp.EmployeeId, string.IsNullOrWhiteSpace(emp.Name) ? emp.EmployeeId : emp.Name.Trim(), templates);
+            _sessionHasFaceData = templates.Count > 0;
+            // Model missing (download failed / offline): retry soon; not enrolled yet: every 30 min.
+            _nextFaceDataRetryUtc = DateTime.UtcNow.AddMinutes(
+                File.Exists(client.Services.FaceVerify.FacePaths.RecPath) ? 30 : 2);
+        }
+        else if (!_sessionHasFaceData && _config.ScreenGuardUseLoginFace && DateTime.UtcNow >= _nextFaceDataRetryUtc)
+        {
+            // No enrolled face data yet (not enrolled / offline): reopen the session to fetch it again.
+            CloseSession("face_data_retry");
+            return 100;
+        }
 
         using var bgr = ToBgr(frame);
         var started = Environment.TickCount64;
@@ -210,36 +223,142 @@ public sealed class ScreenGuardService : BackgroundService
     }
 
     /// <summary>
-    /// The employee's enrolled login face templates (what the face lock unlocks with), read from
-    /// LocalAppData faceiometric.db. Only buffalo_l 512-D templates are usable; anything else = none.
+    /// The employee's face as enrolled by the admin (server <c>employee_face_embeddings</c>, buffalo_l 512-D),
+    /// fetched with DeviceAuth <c>GET /face-profiles/me/embeddings</c>; the face lock's recognition model
+    /// (<c>w600k_r50.onnx</c>) is downloaded from <c>/face-models/packages/buffalo-l-rec</c> when missing.
+    /// Server answer wins (an admin who removes the face removes it here too). Offline: the face lock's
+    /// local templates, then ScreenGuard's own DPAPI copy of the last server answer. None = nobody tracked.
     /// </summary>
-    private async Task<IReadOnlyList<float[]>> LoadLoginTemplatesAsync(string employeeId, CancellationToken ct)
+    private async Task<IReadOnlyList<float[]>> LoadLoginTemplatesAsync(string employeeId, string deviceToken, CancellationToken ct)
     {
         if (!_config.ScreenGuardUseLoginFace) return Array.Empty<float[]>();
-        if (!File.Exists(client.Services.FaceVerify.FacePaths.RecPath))
+        var recPath = client.Services.FaceVerify.FacePaths.RecPath;
+        var baseUrl = (_config.ServerUrl ?? "").Trim().TrimEnd('/');
+        client.Services.FaceVerify.FaceApiClient? api = null;
+        try
         {
-            _logger.LogInformation("ScreenGuard: login face model not on this PC yet — P01 = first face in front");
-            return Array.Empty<float[]>();
+            if (!string.IsNullOrEmpty(baseUrl))
+                api = new client.Services.FaceVerify.FaceApiClient(baseUrl, deviceToken);
+
+            if (!File.Exists(recPath) && api is not null)
+            {
+                client.Services.FaceVerify.FacePaths.EnsureDirectories();
+                _liveStatus = "SCREENGUARD: downloading the face recognition model";
+                _logger.LogInformation("ScreenGuard: downloading the login face model (w600k_r50) from the API");
+                try
+                {
+                    await api.DownloadRecPackageAsync(recPath,
+                        new Progress<client.Services.FaceVerify.FaceDownloadProgress>(_ => { }), ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "ScreenGuard: login face model download failed — retrying later");
+                }
+            }
+            if (!File.Exists(recPath))
+            {
+                _logger.LogInformation("ScreenGuard: no face recognition model — nobody is tracked as the employee");
+                return Array.Empty<float[]>();
+            }
+
+            if (api is not null)
+            {
+                try
+                {
+                    var resp = await api.GetEmbeddingsAsync(ct).ConfigureAwait(false);
+                    var fromServer = (resp.Embeddings ?? new())
+                        .Where(e => e.Vector is { Length: 512 } &&
+                                    string.Equals(e.ModelId, client.Services.FaceVerify.FaceModelIds.BuffaloL, StringComparison.OrdinalIgnoreCase))
+                        .Select(e => e.Vector!)
+                        .ToList();
+                    SaveFaceCache(employeeId, fromServer);
+                    _logger.LogInformation("ScreenGuard: {Count} admin-enrolled face embedding(s) for {Emp} from the server{Note}",
+                        fromServer.Count, employeeId, fromServer.Count == 0 ? " — not enrolled: nobody is tracked" : "");
+                    return fromServer;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogInformation("ScreenGuard: face embeddings not reachable ({Msg}) — using the local copy", ex.Message);
+                }
+            }
+
+            var local = await ReadFaceLockTemplatesAsync(employeeId, ct).ConfigureAwait(false);
+            if (local.Count == 0) local = LoadFaceCache(employeeId);
+            _logger.LogInformation("ScreenGuard: {Count} local face template(s) for {Emp}{Note}",
+                local.Count, employeeId, local.Count == 0 ? " — nobody is tracked" : "");
+            return local;
         }
+        finally
+        {
+            api?.Dispose();
+        }
+    }
+
+    private static async Task<List<float[]>> ReadFaceLockTemplatesAsync(string employeeId, CancellationToken ct)
+    {
         try
         {
             using var store = new client.Services.FaceVerify.FaceBiometricStore();
             await store.InitializeAsync(ct).ConfigureAwait(false);
             var templates = await store.GetTemplatesAsync(employeeId, ct).ConfigureAwait(false);
-            var usable = templates
+            return templates
                 .Where(t => t.Vector.Length == 512 &&
                             string.Equals(t.ModelId, client.Services.FaceVerify.FaceModelIds.BuffaloL, StringComparison.OrdinalIgnoreCase))
                 .Select(t => t.Vector)
                 .ToList();
-            _logger.LogInformation("ScreenGuard: {Count} enrolled login face template(s) for {Emp}{Note}",
-                usable.Count, employeeId, usable.Count == 0 ? " — P01 = first face in front" : "");
-            return usable;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "ScreenGuard: could not read login face templates — P01 = first face in front");
-            return Array.Empty<float[]>();
+            return new List<float[]>();
         }
+    }
+
+    // ScreenGuard's own copy of the server embeddings (DPAPI CurrentUser, like the face lock's biometric.db).
+    private static string FaceCachePath(string employeeId) =>
+        Path.Combine(ScreenGuardPaths.Root, $"face_{string.Concat(employeeId.Where(char.IsLetterOrDigit))}.bin");
+
+    private void SaveFaceCache(string employeeId, List<float[]> vectors)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var path = FaceCachePath(employeeId);
+            if (vectors.Count == 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+            ScreenGuardPaths.EnsureDirs();
+            var plain = new byte[vectors.Count * 512 * sizeof(float)];
+            for (var i = 0; i < vectors.Count; i++)
+                Buffer.BlockCopy(vectors[i], 0, plain, i * 512 * sizeof(float), 512 * sizeof(float));
+            File.WriteAllBytes(path, client.Services.FaceVerify.FaceDpapi.Protect(plain));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "ScreenGuard: could not cache face embeddings");
+        }
+    }
+
+    private static List<float[]> LoadFaceCache(string employeeId)
+    {
+        var list = new List<float[]>();
+        if (!OperatingSystem.IsWindows()) return list;
+        try
+        {
+            var path = FaceCachePath(employeeId);
+            if (!File.Exists(path)) return list;
+            var plain = client.Services.FaceVerify.FaceDpapi.Unprotect(File.ReadAllBytes(path));
+            var per = 512 * sizeof(float);
+            for (var off = 0; off + per <= plain.Length; off += per)
+            {
+                var v = new float[512];
+                Buffer.BlockCopy(plain, off, v, 0, per);
+                list.Add(v);
+            }
+        }
+        catch { /* unreadable: treat as none */ }
+        return list;
     }
 
     /// <summary>
@@ -258,11 +377,14 @@ public sealed class ScreenGuardService : BackgroundService
                 EmployeeId = employeeId,
                 LockedAt = ev.Timestamp,
                 CaptureProb = ev.CaptureProb,
+                Reason = ev.Event == "PERSON_ALERT"
+                    ? ev.Payload["reason"]?.ToString() ?? "multiple_persons"
+                    : "capture",
             });
             ScreenGuardLock.LaunchWindow();
             _nextLockPollUtc = DateTime.UtcNow.AddSeconds(10);
-            _logger.LogWarning("ScreenGuard: screen capture detected (p={P}) — PC locked until an administrator unlocks it (ref {Id})",
-                ev.CaptureProb, ev.Id);
+            _logger.LogWarning("ScreenGuard: {What} (p={P}) — PC locked until an administrator unlocks it (ref {Id})",
+                ev.Event == "PERSON_ALERT" ? ev.Payload["reason"]?.ToString() : "screen capture", ev.CaptureProb, ev.Id);
         }
         catch (Exception ex)
         {
@@ -312,7 +434,10 @@ public sealed class ScreenGuardService : BackgroundService
         }
     }
 
-    private void OpenSession(string employeeId, IReadOnlyList<float[]> loginTemplates)
+    private bool _sessionHasFaceData;
+    private DateTime _nextFaceDataRetryUtc = DateTime.MinValue;
+
+    private void OpenSession(string employeeId, string employeeName, IReadOnlyList<float[]> loginTemplates)
     {
         ScreenGuardPaths.EnsureDirs();
         ScreenGuardPendingStore.PruneSessions(_config.ScreenGuardLocalRetentionDays, null);
@@ -325,12 +450,14 @@ public sealed class ScreenGuardService : BackgroundService
             {
                 LoginTemplates = loginTemplates,
                 LoginRecognizerPath = client.Services.FaceVerify.FacePaths.RecPath,
-                LoginPersonId = employeeId,
+                LoginPersonId = employeeName,
+                RequireLoginFace = _config.ScreenGuardUseLoginFace,
+                AsyncCapture = true,
             },
             dir, sessionId,
             ev =>
             {
-                if (ev.Event == "CAPTURE_ALERT") TryLockOnAlert(ev, employeeId);
+                if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT") TryLockOnAlert(ev, employeeId);
                 ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId);
             });
         _sessionEmployee = employeeId;

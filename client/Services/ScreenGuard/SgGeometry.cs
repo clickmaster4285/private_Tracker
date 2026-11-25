@@ -12,6 +12,27 @@ public readonly record struct ScoredBox(float X1, float Y1, float X2, float Y2, 
     public float Height => Y2 - Y1;
 }
 
+/// <summary>
+/// Webcam distance from face size, on the face lock's own scale (face height ÷ picture height:
+/// 0.25 = 70 cm, 0.48 = 50 cm, linear in between; 1/distance outside that band).
+/// </summary>
+public static class SgDistance
+{
+    public static double FaceFracToCm(double frac)
+    {
+        if (frac <= 0) return double.MaxValue;
+        if (frac <= 0.25) return 17.5 / frac;               // 70 cm at 0.25, further = smaller face
+        if (frac <= 0.48) return 70.0 - (frac - 0.25) / 0.23 * 20.0;
+        return 24.0 / frac;                                 // 50 cm at 0.48, closer = bigger face
+    }
+
+    /// <summary>True when <paramref name="cm"/> is inside [min, max] (0 = that end not limited).</summary>
+    public static bool InBand(double cm, double minCm, double maxCm) =>
+        (maxCm <= 0 || cm <= maxCm) && (minCm <= 0 || cm >= minCm);
+
+    public static bool Enabled(double minCm, double maxCm) => minCm > 0 || maxCm > 0;
+}
+
 /// <summary>One pose person: normalised bbox + visible keypoints (normalised x, y, conf).</summary>
 public sealed class PosePerson
 {

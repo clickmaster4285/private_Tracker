@@ -1663,6 +1663,7 @@ export type ScreenGuardEventType =
   | 'PERSON_ABSENT'
   | 'PERSON_RETURN'
   | 'CAPTURE_ALERT'
+  | 'PERSON_ALERT'
   | 'SESSION_END';
 
 export interface ScreenGuardEvent {
@@ -1714,10 +1715,23 @@ export const screenGuardApi = {
     }),
   /** Absolute path for <img src> through the Next rewrite (cookies included). */
   snapshotSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/snapshot`,
-  /** PCs locked by a capture alert (status=active: still locked; all: history). */
-  locks: (params: { status?: 'active' | 'all'; employeeId?: string; limit?: number }) =>
-    request<{ data: ScreenGuardLock[] }>('/screen-guard/locks', {
+  /** Blocked screens (status=active: still locked; all: full history, newest first, cursor paged). */
+  locks: (params: {
+    status?: 'active' | 'all';
+    employeeId?: string;
+    from?: string;
+    to?: string;
+    cursor?: string;
+    limit?: number;
+  }) =>
+    request<{ data: ScreenGuardLock[]; nextCursor?: string; hasMore?: boolean }>('/screen-guard/locks', {
       params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  /** Admin unlock of every still-locked PC (optionally one employee's) with one message. */
+  unlockAll: (note?: string, employeeId?: string) =>
+    request<{ unlocked: number }>('/screen-guard/locks/unlock-all', {
+      method: 'POST',
+      body: { note: note ?? '', employeeId: employeeId ?? '' },
     }),
   /** Admin unlock: the PC removes its lock screen within a few seconds. */
   unlock: (id: number, note?: string) =>
@@ -1739,6 +1753,8 @@ export interface ScreenGuardLock {
   unlockedBy: string;
   unlockNote: string;
   hasSnapshot: boolean;
+  /** Why the PC locked: capture | multiple_persons | unknown_person. */
+  reason: string;
 }
 
 // ──────────────────────────

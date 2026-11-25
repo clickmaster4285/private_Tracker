@@ -194,6 +194,14 @@ public class AppConfig
     /// <summary>Also run the big COCO yolo11x phone detector (217 MB, slow on CPU).</summary>
     public bool ScreenGuardCocoFallback { get; init; } = true;
     public double ScreenGuardThreshold { get; init; } = 0.50;
+    /// <summary>Phones further than this from the webcam are ignored (cm, from the face size like the face lock). 0 = off.</summary>
+    public double ScreenGuardMaxDistanceCm { get; init; } = 70;
+    /// <summary>People / phones closer than this (cm) are ignored too. 0 = no near limit.</summary>
+    public double ScreenGuardMinDistanceCm { get; init; } = 50;
+    /// <summary>Lock when 2+ faces are within the detection distance at once.</summary>
+    public bool ScreenGuardLockOnMultipleFaces { get; init; } = true;
+    /// <summary>Lock when the face in front is not the logged-in employee (needs the login face templates).</summary>
+    public bool ScreenGuardLockOnUnknownPerson { get; init; } = true;
     public int ScreenGuardStreakOn { get; init; } = 3;
     public int ScreenGuardStreakOff { get; init; } = 3;
     /// <summary>Seconds the phone must stay in capture position before alerting (converted to frames by real speed).</summary>
@@ -339,6 +347,10 @@ public class AppConfig
             // Handover parity: config.yaml use_coco_fallback: true (COCO phones + pose faces in the geometry).
             ScreenGuardCocoFallback = GetEnv("ALPHA_SCREENGUARD_COCO_FALLBACK") is "1" or "true" or "True",
             ScreenGuardThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_THRESHOLD"), 0.50), 0.05, 0.95),
+            ScreenGuardMaxDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_DISTANCE_CM"), 70), 0, 500),
+            ScreenGuardMinDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MIN_DISTANCE_CM"), 50), 0, 500),
+            ScreenGuardLockOnMultipleFaces = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES") is not ("0" or "false" or "False"),
+            ScreenGuardLockOnUnknownPerson = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_UNKNOWN_PERSON") is not ("0" or "false" or "False"),
             ScreenGuardStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_ON"), out var sgOn) ? sgOn : 3, 1, 20),
             ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 0), 0, 255),
             ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),

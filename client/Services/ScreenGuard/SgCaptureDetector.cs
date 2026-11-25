@@ -19,6 +19,8 @@ public sealed class CaptureResult
     public Dictionary<int, (double P, float[] Kin)> KinDebug { get; init; } = new();
     public double FrameMaxProb { get; init; }
     public int ImgSz { get; init; }
+    /// <summary>Phones removed this frame because they were outside the detection area.</summary>
+    public int OutOfAreaDropped { get; init; }
 }
 
 /// <summary>
@@ -36,6 +38,8 @@ public sealed class SgCaptureDetector : IDisposable
     private readonly float[] _kinStdSafe;
     private readonly double _stage1Conf;
     private readonly double _cocoConf;
+    private readonly double _maxDistanceCm;
+    private readonly double _minDistanceCm;
     private readonly double _poseKptConf;
     private readonly double _cropExpand;
     private readonly int _cropSize;
@@ -58,6 +62,8 @@ public sealed class SgCaptureDetector : IDisposable
         _cropExpand = root.TryGetProperty("expand_ratio", out var er) ? er.GetDouble() : 0.35;
 
         _stage1Conf = opt.Stage1Conf;
+        _maxDistanceCm = opt.MaxDistanceCm;
+        _minDistanceCm = opt.MinDistanceCm;
         _cocoConf = opt.CocoPhoneConf;
         _poseKptConf = opt.PoseKptConf;
         UseFallback = opt.UseCocoFallback;
@@ -222,15 +228,67 @@ public sealed class SgCaptureDetector : IDisposable
         return (persons, poseFaces);
     }
 
+    /// <summary>
+    /// Distance of the person holding <paramref name="phone"/> on the face lock's scale. The holder is the
+    /// face nearest the phone within 4 face-heights; with no such face the phone's long side is used
+    /// (a ~16 cm phone vs a ~20 cm face box, biased to "near" so a hidden face never drops a real capture).
+    /// <paramref name="fromFace"/> is false for the phone-size estimate.
+    /// </summary>
+    private static double EstimateDistanceCm(ScoredBox phone, IReadOnlyList<ScoredBox> faces, int frameH,
+        Func<ScoredBox, double> faceCm, out bool fromFace)
+    {
+        fromFace = false;
+        if (frameH <= 0) return 0;
+        double pcx = (phone.X1 + phone.X2) / 2, pcy = (phone.Y1 + phone.Y2) / 2;
+        double bestNd = double.MaxValue;
+        ScoredBox? best = null;
+        foreach (var f in faces)
+        {
+            double fh = f.Y2 - f.Y1;
+            if (fh <= 1) continue;
+            double fcx = (f.X1 + f.X2) / 2, fcy = (f.Y1 + f.Y2) / 2;
+            var nd = Math.Sqrt((pcx - fcx) * (pcx - fcx) + (pcy - fcy) * (pcy - fcy)) / fh;
+            if (nd <= 4.0 && nd < bestNd)
+            {
+                bestNd = nd;
+                best = f;
+            }
+        }
+        if (best is { } holder)
+        {
+            fromFace = true;
+            return faceCm(holder);
+        }
+        var longSide = Math.Max(phone.X2 - phone.X1, phone.Y2 - phone.Y1) / frameH;
+        return longSide <= 0 ? 0 : SgDistance.FaceFracToCm(longSide / 0.8);
+    }
+
+    private bool InArea(double cm) => SgDistance.InBand(cm, _minDistanceCm, _maxDistanceCm);
+
+    /// <summary>True when a visible head keypoint (nose / eyes / ears) of <paramref name="p"/> lies in the face box (+25 %).</summary>
+    private static bool HeadInside(PosePerson p, ScoredBox f, int w, int h)
+    {
+        double padX = (f.X2 - f.X1) * 0.25, padY = (f.Y2 - f.Y1) * 0.25;
+        foreach (var k in new[] { "nose", "left_eye", "right_eye", "left_ear", "right_ear" })
+        {
+            if (!p.Kps.TryGetValue(k, out var v)) continue;
+            double x = v.X * w, y = v.Y * h;
+            if (x >= f.X1 - padX && x <= f.X2 + padX && y >= f.Y1 - padY && y <= f.Y2 + padY) return true;
+        }
+        return false;
+    }
+
     public CaptureResult DetectAndClassify(Mat frame, IReadOnlyList<YuNetFace> yunetFaces)
     {
         int h = frame.Rows, w = frame.Cols;
         var faces = new List<ScoredBox>();
         var mobiles = new List<ScoredBox>();
 
+        // Pose runs next to Stage 1 (separate sessions, read-only frame): same results, less waiting.
+        var poseTask = Task.Run(() => DetectPose(frame));
         foreach (var (box, cls) in DetectYolo(_stage1, frame, _stage1Conf, new[] { 0, 1 }))
             (cls == 0 ? faces : mobiles).Add(box);
-        var (persons, poseFaces) = DetectPose(frame);
+        var (persons, poseFaces) = poseTask.GetAwaiter().GetResult();
         if (UseFallback)
         {
             faces = SgGeometry.MergeUnique(faces, poseFaces, 0.25);
@@ -242,6 +300,39 @@ public sealed class SgCaptureDetector : IDisposable
         }
 
         var allFaces = SgGeometry.MergeUnique(faces, yunetFaces.Select(f => f.Box), 0.25);
+        var dropped = 0;
+        if (SgDistance.Enabled(_minDistanceCm, _maxDistanceCm))
+        {
+            // Detection area: people / faces / phones outside MIN..MAX cm are removed entirely (not drawn,
+            // not classified, never alert). Phones are judged by their holder's face (all faces), and only
+            // the far end applies when no face is near the phone (a phone close to the lens is the threat).
+            var everyFace = allFaces;
+            // One distance per person: measure with the YuNet box (what the tracker and the live label use);
+            // Stage 1 face boxes are tighter and would read further away.
+            double FaceCm(ScoredBox f)
+            {
+                var hgt = (double)(f.Y2 - f.Y1);
+                var bestIou = 0.25;
+                foreach (var y in yunetFaces)
+                {
+                    var iou = SgGeometry.Iou(f, y.Box);
+                    if (iou >= bestIou) { bestIou = iou; hgt = y.Box.Y2 - y.Box.Y1; }
+                }
+                return SgDistance.FaceFracToCm(hgt / Math.Max(1.0, h));
+            }
+            var keptMobiles = new List<ScoredBox>();
+            foreach (var m in mobiles)
+            {
+                var cm = EstimateDistanceCm(m, everyFace, h, FaceCm, out var fromFace);
+                var keep = fromFace ? InArea(cm) : (_maxDistanceCm <= 0 || cm <= _maxDistanceCm);
+                if (keep) keptMobiles.Add(m);
+                else dropped++;
+            }
+            mobiles = keptMobiles;
+            allFaces = everyFace.Where(f => InArea(FaceCm(f))).ToList();
+            // A pose skeleton stays only when its head belongs to a face inside the area.
+            persons = persons.Where(p => allFaces.Any(f => HeadInside(p, f, w, h))).ToList();
+        }
         var faceXywhns = allFaces.Select(b => SgGeometry.ToXywhn(b, w, h)).ToList();
 
         var outcomes = Enumerable.Repeat(new MobileOutcome("", "", 0.0), mobiles.Count).ToList();
@@ -310,6 +401,7 @@ public sealed class SgCaptureDetector : IDisposable
             KinDebug = kinDebug,
             FrameMaxProb = frameMax,
             ImgSz = Stage1ImgSz,
+            OutOfAreaDropped = dropped,
         };
     }
 

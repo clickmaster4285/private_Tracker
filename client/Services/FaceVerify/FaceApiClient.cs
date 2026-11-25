@@ -131,6 +131,8 @@ public sealed class FaceApiClient : IDisposable
     {
         var url = $"{_apiBase}/api/v1/face-models/packages/{packageId}";
         var tmp = destPath + ".tmp";
+        // The folder may not exist yet (e.g. ScreenGuard downloads before the face lock ever ran on this PC).
+        Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
         var eta = new FaceDownloadEtaTracker(label, fileIndex, fileCount);
         try
         {

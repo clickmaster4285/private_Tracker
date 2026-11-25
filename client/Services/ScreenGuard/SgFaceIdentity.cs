@@ -250,8 +250,14 @@ public sealed class SgPrimaryFaceTracker
 
     public string PrimaryPid { get; private set; }
     public bool Enrolled { get; private set; }
-    /// <summary>"login_face" when P01 = the logged-in employee's enrolled face, else "first_face".</summary>
-    public string IdentitySource => _seed.Count > 0 ? "login_face" : "first_face";
+    /// <summary>
+    /// True: only the employee's enrolled login face (admin-saved embeddings) can be the tracked person;
+    /// without them nobody is tracked. False: the old "first big face = P01" behaviour.
+    /// </summary>
+    public bool RequireLoginFace { get; set; }
+
+    /// <summary>"login_face" (tracking the enrolled employee), "none" (no face data: nobody tracked) or "first_face".</summary>
+    public string IdentitySource => _seed.Count > 0 ? "login_face" : RequireLoginFace ? "none" : "first_face";
 
     /// <summary>
     /// Use the employee's enrolled login face templates as P01's identity. Only a face whose code
@@ -343,6 +349,7 @@ public sealed class SgPrimaryFaceTracker
 
         if (!Enrolled)
         {
+            if (RequireLoginFace) return items; // no enrolled face data: never adopt whoever sits down
             var fg = items.Where(it => it.HFrac >= _minHFrac && it.Box.Conf >= 0.70).ToList();
             if (fg.Count > 0)
             {

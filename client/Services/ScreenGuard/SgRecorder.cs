@@ -163,9 +163,11 @@ public sealed class SgRecorder : IDisposable
         foreach (var tr in faces)
         {
             var col = tr.IsPrimary ? new Scalar(255, 190, 40) : new Scalar(140, 150, 170);
+            // Estimated distance from the webcam (face lock scale) so the detection area can be checked live.
+            var dist = $" ~{SgDistance.FaceFracToCm(tr.HFrac):0}cm";
             var tag = tr.IsPrimary
-                ? $"{tr.Pid} | Front: {SgGeometry.FmtHms(tr.FrontS)} [PRIMARY]"
-                : "OTHER" + (tr.Sim is { } s ? $" (sim={s:0.00})" : "");
+                ? $"{tr.Pid}{dist} | {SgGeometry.FmtHms(tr.FrontS)}"
+                : "OTHER" + dist + (tr.Sim is { } s ? $" (sim={s:0.00})" : "");
             Cv2.Rectangle(frame, P(tr.Box.X1, tr.Box.Y1), P(tr.Box.X2, tr.Box.Y2), col, tr.IsPrimary ? 3 : 1);
             Cv2.PutText(frame, tag, P(tr.Box.X1, Math.Max(56, tr.Box.Y1 - 8)), HersheyFonts.HersheySimplex,
                 tr.IsPrimary ? 0.56 : 0.46, col, tr.IsPrimary ? 2 : 1);

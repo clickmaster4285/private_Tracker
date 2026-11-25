@@ -69,13 +69,21 @@ public static class ScreenGuardCli
         var images = args.Skip(i + 3).Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
 
         var cfg = AppConfig.FromEnv();
-        var opt = ScreenGuardOptions.FromConfig(cfg);
+        // ALPHA_SCREENGUARD_CLI_REALTIME=1: like the tracker (background phone check, real clock, a frame every
+        // ALPHA_SCREENGUARD_CLI_FRAME_SEC) to measure how long alerts take; prints the time of every event.
+        var realtime = Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_REALTIME") == "1";
+        var opt = ScreenGuardOptions.FromConfig(cfg) with { AsyncCapture = realtime && Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_ASYNC") != "0" };
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         var sessionDir = Path.Combine(Path.GetDirectoryName(outPath)!, "cs_session");
         if (Directory.Exists(sessionDir)) Directory.Delete(sessionDir, true);
 
         var events = new List<JsonNode>();
         using var engine = new SgEngine(SgModelSet.FromDir(modelsDir), opt, sessionDir, Guid.NewGuid().ToString(),
-            ev => events.Add(ev.Payload.DeepClone()));
+            ev =>
+            {
+                events.Add(ev.Payload.DeepClone());
+                if (realtime) Console.WriteLine($"EVENT {clock.Elapsed.TotalSeconds:0.0}s {ev.Event} {ev.Payload["reason"]}");
+            });
         using var writer = new StreamWriter(outPath);
         // ALPHA_SCREENGUARD_CLI_FRAME_SEC: simulated seconds between frames (default 0.5).
         var step = double.TryParse(Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_FRAME_SEC"),
@@ -90,7 +98,9 @@ public static class ScreenGuardCli
                 continue;
             }
             mono += step;
-            var (annotated, status) = engine.ProcessFrame(frame, mono);
+            if (realtime) Console.WriteLine($"FRAME {clock.Elapsed.TotalSeconds:0.0}s {Path.GetFileName(img)}");
+            var (annotated, status) = realtime ? engine.ProcessFrame(frame) : engine.ProcessFrame(frame, mono);
+            if (realtime) Thread.Sleep(TimeSpan.FromSeconds(step));
             using (annotated)
                 Cv2.ImWrite(Path.Combine(sessionDir, Path.GetFileNameWithoutExtension(img) + "_annotated.jpg"), annotated);
             status["image"] = Path.GetFileName(img);

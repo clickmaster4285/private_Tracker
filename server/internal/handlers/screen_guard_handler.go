@@ -281,18 +281,61 @@ func (h *ScreenGuardHandler) LockStatus(c echo.Context) error {
 		"unlockedBy": l.UnlockedBy, "unlockNote": l.UnlockNote})
 }
 
-// ListLocks handles JWT GET /screen-guard/locks?status=active|all&employeeId=&limit=
+// ListLocks handles JWT GET /screen-guard/locks?status=active|all&employeeId=&from=&to=&cursor=&limit=
+// (status=all = every blocked screen, newest first; cursor = "<RFC3339Nano>|<id>").
 func (h *ScreenGuardHandler) ListLocks(c echo.Context) error {
-	limit, _ := strconv.Atoi(c.QueryParam("limit"))
-	active := strings.TrimSpace(c.QueryParam("status")) != "all"
-	items, err := h.svc.ListLocks(c.Request().Context(), active, strings.TrimSpace(c.QueryParam("employeeId")), limit)
+	ef, err := parseScreenGuardFilter(c)
+	if err != nil {
+		return err
+	}
+	f := repository.ScreenGuardLockFilter{
+		ActiveOnly: strings.TrimSpace(c.QueryParam("status")) != "all",
+		EmployeeID: ef.EmployeeID, From: ef.From, To: ef.To,
+	}
+	f.Limit, _ = strconv.Atoi(c.QueryParam("limit"))
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	if raw := strings.TrimSpace(c.QueryParam("cursor")); raw != "" {
+		parts := strings.SplitN(raw, "|", 2)
+		if t, e := time.Parse(time.RFC3339Nano, parts[0]); e == nil && len(parts) == 2 {
+			if id, e2 := strconv.ParseInt(parts[1], 10, 64); e2 == nil {
+				f.Cursor, f.CursorID = &t, id
+			}
+		}
+	}
+	items, err := h.svc.ListLocks(c.Request().Context(), f)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
-	return c.JSON(http.StatusOK, map[string]any{"data": items})
+	next := ""
+	if len(items) > 0 {
+		last := items[len(items)-1]
+		next = last.LockedAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(last.ID, 10)
+	}
+	return c.JSON(http.StatusOK, map[string]any{"data": items, "nextCursor": next, "hasMore": len(items) >= f.Limit})
 }
 
 // Unlock handles JWT POST /screen-guard/locks/:id/unlock {note} — only an admin can unlock a PC.
+// UnlockAll handles JWT POST /screen-guard/locks/unlock-all {note, employeeId?} — opens every
+// still-locked PC at once (each PC sees the unlock on its next 5 s poll).
+func (h *ScreenGuardHandler) UnlockAll(c echo.Context) error {
+	var body struct {
+		Note       string `json:"note"`
+		EmployeeID string `json:"employeeId"`
+	}
+	if err := c.Bind(&body); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "body must be {\"note\": \"...\", \"employeeId\"?: \"...\"}")
+	}
+	uid, _ := c.Get("user_id").(string)
+	n, err := h.svc.UnlockAll(c.Request().Context(), strings.TrimSpace(body.EmployeeID), uid,
+		truncate(strings.TrimSpace(body.Note), 500))
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+	}
+	return c.JSON(http.StatusOK, map[string]any{"unlocked": n})
+}
+
 func (h *ScreenGuardHandler) Unlock(c echo.Context) error {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
