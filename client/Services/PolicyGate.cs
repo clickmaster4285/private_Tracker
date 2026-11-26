@@ -25,7 +25,9 @@ public static class PolicyGate
         }
     }
 
-    public static Task WaitAsync(CancellationToken ct = default)
+    /// <param name="employeeId">When set, the screen also stays up while this employee has no
+    /// shift ("Go to HR and update your shift"); it closes once HR assigns one.</param>
+    public static Task WaitAsync(CancellationToken ct = default, string? employeeId = null)
     {
         // Defer AppBlockNotice until the gate closes — competing GetEnforceStatus
         // calls starve the pipe during AppLocker Apply and caused false pipe_timeout.
@@ -41,7 +43,7 @@ public static class PolicyGate
             try
             {
 #if FACE_WINFORMS_LOCKER
-                PolicyGateForm.Run(ct);
+                PolicyGateForm.Run(ct, employeeId);
 #endif
                 tcs.TrySetResult();
             }
@@ -67,7 +69,7 @@ internal static class PolicyGateForm
 {
     private const string MutexName = "Local\\AlphaAITracker.PolicyGate";
 
-    public static void Run(CancellationToken ct)
+    public static void Run(CancellationToken ct, string? employeeId)
     {
         using var mutex = new Mutex(false, MutexName);
         var acquired = false;
@@ -88,7 +90,7 @@ internal static class PolicyGateForm
                 return;
 
             System.Windows.Forms.Application.EnableVisualStyles();
-            using var form = new GateForm(ct);
+            using var form = new GateForm(ct, employeeId);
             System.Windows.Forms.Application.Run(form);
         }
         finally
@@ -108,12 +110,16 @@ internal static class PolicyGateForm
         private readonly System.Windows.Forms.Button _retry;
         private readonly System.Windows.Forms.Timer _timer;
         private readonly CancellationToken _ct;
+        private readonly string? _employeeId;
         private bool _allowClose;
         private int _pollBusy;
+        private int _shiftBusy;
+        private DateTimeOffset _lastShiftCheck = DateTimeOffset.MinValue;
 
-        public GateForm(CancellationToken ct)
+        public GateForm(CancellationToken ct, string? employeeId)
         {
             _ct = ct;
+            _employeeId = string.IsNullOrWhiteSpace(employeeId) ? null : employeeId.Trim();
             var screen = System.Windows.Forms.SystemInformation.VirtualScreen;
             FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
             StartPosition = System.Windows.Forms.FormStartPosition.Manual;
@@ -344,7 +350,7 @@ internal static class PolicyGateForm
 
                 if (phase == "enforcing" && !rebootArmed && string.IsNullOrEmpty(rebootError))
                 {
-                    CloseReady();
+                    CloseIfShiftAssigned();
                     return;
                 }
 
@@ -447,8 +453,65 @@ internal static class PolicyGateForm
             _retry.Visible = true;
         }
 
+        /// <summary>
+        /// Blocking is verified. Close only when the employee has a shift; a confirmed
+        /// "no shift" keeps this screen up with the HR message (re-checked every 5 s).
+        /// </summary>
+        private void CloseIfShiftAssigned()
+        {
+            client.Configuration.AppConfig? config = null;
+            try { config = client.Configuration.AppConfig.FromEnv(); }
+            catch { /* no config → no shift check */ }
+            if (_employeeId == null || config == null || !config.FaceShiftGate)
+            {
+                CloseReady();
+                return;
+            }
+            if (DateTimeOffset.UtcNow - _lastShiftCheck < TimeSpan.FromSeconds(5))
+                return;
+            if (Interlocked.Exchange(ref _shiftBusy, 1) == 1)
+                return;
+            _lastShiftCheck = DateTimeOffset.UtcNow;
+            var employeeId = _employeeId;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var source = await ShiftSource.LoadAsync(employeeId, config, _ct);
+                    var noShift = source.NoShift
+                                  || (source.Schedule != null && !ShiftUnlockGate.HasShift(source.Schedule));
+                    Post(() =>
+                    {
+                        if (!noShift)
+                        {
+                            CloseReady();
+                            return;
+                        }
+                        _title.Text = ShiftUnlockGate.NoShiftTitle;
+                        _body.Text = "Security policy is on, but this PC stays locked.";
+                        _solution.Text = ShiftUnlockGate.NoShiftMessage;
+                        _solution.Visible = true;
+                        _retry.Visible = false;
+                        Cursor = System.Windows.Forms.Cursors.Default;
+                    });
+                }
+                catch (OperationCanceledException) { /* closing */ }
+                catch
+                {
+                    // Shift unknown here → the face lock decides (it also blocks without a shift).
+                    Post(CloseReady);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _shiftBusy, 0);
+                }
+            });
+        }
+
         private void CloseReady()
         {
+            if (_allowClose)
+                return;
             _allowClose = true;
             _timer.Stop();
             Close();

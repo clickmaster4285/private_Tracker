@@ -3,7 +3,35 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
-> - 2026-11-26: **NVR address change restarts live view (server + web).** Saving a new host,
+> - 2026-11-26: **No shift = PC stays locked: "Go to HR and update your shift" (client).** Before,
+>   an employee with no shift was let in on purpose (`no_schedule` → allowed). Now the face lock
+>   (`FaceVerifyController.WaitForShiftWindowAsync`) never unlocks without a shift. A server 404
+>   on `/schedules/me` ("No active schedule assigned") shows "No shift assigned — PC locked / No
+>   shift is assigned to you. Go to HR and update your shift." A shift that can't be loaded at all
+>   after ~60 s shows the same message. It re-checks every 5 s and unlocks once HR assigns a shift
+>   (the `policy_changed` push gets the new shift to the PC within seconds). The post-login policy
+>   screen (`PolicyGate`, now given the employee id) also stays up with that message after blocking
+>   is verified, when the employee has no shift. `ShiftSource.Result.NoShift` = confirmed no shift
+>   (service `ShiftStore` noShift, or the tracker's new `app_status` key `ta_no_shift_employee`).
+>   `ScheduleCacheService` used to ignore 404 and keep the old cached shift; it now writes that
+>   key, and a later successful pull clears it. `ShiftUnlockGate.Evaluate` is unchanged, so
+>   `ShiftEndEnforcer` and the webcam keep their old rules. Switch: `ALPHA_FACE_SHIFT_GATE=false`
+>   turns the whole shift gate off. Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>
+> - 2026-11-26: **Fix: camera gate opened a shared PC for the wrong employee (4.0.2, DlpService).**
+>   PC TEAM (test1 = EMP-10012, test2 = EMP-10013, test4 = EMP-10014): EMP-10014 was never seen
+>   but had internet. `CameraGateWorker` asked the server with `DlpConfig.DeviceToken`, which is the
+>   newest tracker token on the PC (`TrackerTokenProbe.TryReadNewest`) — a coworker who had been
+>   seen. Now the gate asks about the **active console user only** (`ActiveEmployeeProbe`: WTS
+>   active session → ProfileList → that profile's tracker login + its own device token) and an
+>   answer opens only for the employee it was granted to (`CameraGateState.IsOpenFor`). A user switch
+>   closes the gate within ~3 s (local check every 3 s). Nobody active / no tracker login / **404 →
+>   closed** (404 no longer opens). With `ALPHA_DLP_CAMERA_GATE` on, network lockdown is always applied
+>   (`CameraGateState.WantLockdown`): closed = server only, open = allowlist only — published
+>   lockdown off or an admin pause no longer gives full internet. Note: an employee with **no shift**
+>   stays server-only (`no_shift`) even when seen — assign a shift. Tests `CameraGateStateTests`.
+>   Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>> - 2026-11-26: **NVR address change restarts live view (server + web).** Saving a new host,
 >   username, or password closed nothing, so an open preview or control-room tile kept the RTSP
 >   pull (and its FFmpeg process) to the old recorder. `UpdateNVR` now drops that NVR's relays
 >   immediately; the tile reconnects within about a second and the next pull reads the saved

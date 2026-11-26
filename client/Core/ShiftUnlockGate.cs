@@ -13,6 +13,13 @@ namespace client.Core;
 /// </summary>
 public static class ShiftUnlockGate
 {
+    /// <summary>Shown on the face lock and the policy screen when the employee has no shift.</summary>
+    public const string NoShiftTitle = "No shift assigned — PC locked";
+    public const string NoShiftMessage = "No shift is assigned to you. Go to HR and update your shift.";
+
+    /// <summary>True when the schedule has at least one working day (an empty pattern = no shift).</summary>
+    public static bool HasShift(Schedule? schedule) => schedule != null && schedule.WeeklyPattern.Count > 0;
+
     /// <summary>Extra time an admin gave for one work date ("Give extra time").</summary>
     public sealed record Extra(int BeforeMinutes, int AfterMinutes);
 

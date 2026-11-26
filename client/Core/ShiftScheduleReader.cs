@@ -11,15 +11,48 @@ namespace client.Core;
 /// </summary>
 public static class ShiftScheduleReader
 {
+    private static string? ResolveDbPath(AppConfig config)
+    {
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var paths = TrackerDeviceTokenReader.CandidatePaths(local, profile, config.DbPath);
+        return TrackerDeviceTokenReader.TryPickNewest(paths, out _, out _, out var dbPath, out _)
+               && !string.IsNullOrWhiteSpace(dbPath)
+            ? dbPath
+            : null;
+    }
+
+    /// <summary>
+    /// True when this tracker's last <c>/schedules/me</c> pull got "no shift" (404) for this
+    /// employee (<see cref="ShiftSource.NoShiftStatusKey"/>, written by ScheduleCacheService).
+    /// </summary>
+    public static bool IsMarkedNoShift(string employeeId, AppConfig config)
+    {
+        if (string.IsNullOrWhiteSpace(employeeId)) return false;
+        try
+        {
+            var dbPath = ResolveDbPath(config);
+            if (dbPath == null) return false;
+            using var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT value FROM app_status WHERE key = $k LIMIT 1";
+            cmd.Parameters.AddWithValue("$k", ShiftSource.NoShiftStatusKey);
+            return cmd.ExecuteScalar() is string v
+                   && string.Equals(v.Trim(), employeeId.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static ShiftUnlockGate.Schedule? Load(string employeeId, AppConfig config)
     {
         try
         {
-            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            var paths = TrackerDeviceTokenReader.CandidatePaths(local, profile, config.DbPath);
-            if (!TrackerDeviceTokenReader.TryPickNewest(paths, out _, out _, out var dbPath, out _)
-                || string.IsNullOrWhiteSpace(dbPath))
+            var dbPath = ResolveDbPath(config);
+            if (dbPath == null)
                 return null;
 
             using var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");

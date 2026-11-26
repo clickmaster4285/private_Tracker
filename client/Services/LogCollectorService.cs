@@ -195,8 +195,9 @@ public class LogCollectorService : BackgroundService
     {
         try
         {
-            await PolicyGate.WaitAsync(ct);
             var info = await _store.GetEmployeeInfoAsync(ct);
+            await PolicyGate.WaitAsync(ct, info?.EmployeeId);
+            info = await _store.GetEmployeeInfoAsync(ct) ?? info;
             if (info != null)
                 FaceVerifyLauncher.TryLaunchOnSessionStart(_config, info);
         }

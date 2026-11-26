@@ -47,8 +47,38 @@ internal static class CameraGateState
         }
     }
 
-    /// <summary>True when the PC must stay server-only (local switch on and gate not open).</summary>
-    public static bool IsClosed(DlpConfig cfg) => cfg.CameraGate && !Current.Open;
+    private static string _activeEmployeeId = "";
+
+    /// <summary>
+    /// Employee at the keyboard (active console session), set by <see cref="CameraGateWorker"/>.
+    /// Memory only: after a service restart it is empty until the first check, so the gate is
+    /// closed for those few seconds (fail-closed).
+    /// </summary>
+    public static string ActiveEmployeeId
+    {
+        get { lock (Gate) return _activeEmployeeId; }
+        set { lock (Gate) _activeEmployeeId = value ?? ""; }
+    }
+
+    /// <summary>True when the PC must stay server-only (local switch on and gate not open
+    /// for the employee who is at the keyboard right now).</summary>
+    public static bool IsClosed(DlpConfig cfg) => cfg.CameraGate && !IsOpenFor(Current, ActiveEmployeeId);
+
+    /// <summary>
+    /// An answer only opens the gate for the employee it was granted to. A coworker's "seen"
+    /// on a shared shift PC never opens the internet for the person signed in now.
+    /// </summary>
+    internal static bool IsOpenFor(Snapshot s, string activeEmployeeId) =>
+        s.Open && activeEmployeeId.Length > 0 &&
+        string.Equals(s.EmployeeId, activeEmployeeId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether network lockdown is applied. With the camera gate switch on it is ALWAYS applied:
+    /// closed → server only, open → the published allowlist. Lockdown off / an admin pause no
+    /// longer opens the full internet while the gate is on.
+    /// </summary>
+    internal static bool WantLockdown(bool cameraGateOn, bool networkLockdown, bool paused, bool bundleLockdown) =>
+        cameraGateOn || (networkLockdown && !paused && bundleLockdown);
 
     /// <summary>Store a new answer. Returns true when open/closed changed.</summary>
     public static bool Set(Snapshot next)
@@ -56,7 +86,8 @@ internal static class CameraGateState
         bool changed;
         lock (Gate)
         {
-            changed = _current.Open != next.Open;
+            changed = _current.Open != next.Open ||
+                      (next.Open && !string.Equals(_current.EmployeeId, next.EmployeeId, StringComparison.OrdinalIgnoreCase));
             _current = next;
             Save(next);
         }

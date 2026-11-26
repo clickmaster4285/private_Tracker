@@ -756,11 +756,13 @@ public sealed class EnforceWorker : BackgroundService
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        // Camera attendance gate: until a CCTV camera has seen this PC's employee in the
-        // current shift, only the server is reachable. Overrides lockdown off / admin pause
-        // (there is no manual unlock — only a camera detection opens it).
-        var cameraGateClosed = OperatingSystem.IsWindows() && CameraGateState.IsClosed(_cfg);
-        var want = (_cfg.NetworkLockdown && !paused && bundle.LockdownEnabled) || cameraGateClosed;
+        // Camera attendance gate: until a CCTV camera has seen the employee at the keyboard in
+        // the current shift, only the server is reachable. Once seen, only the allowlist is.
+        // With the gate on, lockdown off / admin pause never open the full internet (there is
+        // no manual unlock — only a camera detection opens it, and only to the allowlist).
+        var cameraGateOn = OperatingSystem.IsWindows() && _cfg.CameraGate;
+        var cameraGateClosed = cameraGateOn && CameraGateState.IsClosed(_cfg);
+        var want = CameraGateState.WantLockdown(cameraGateOn, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
 
         string? blockedOpen = null;
         if (!want)
@@ -808,8 +810,8 @@ public sealed class EnforceWorker : BackgroundService
             _lastCameraGateClosed = cameraGateClosed;
             var g = CameraGateState.Current;
             _logger.LogWarning(
-                "Network: camera gate {State} (reason={Reason}) — {What} ({Detail})",
-                cameraGateClosed ? "CLOSED" : "OPEN", g.Reason,
+                "Network: camera gate {State} (reason={Reason}, granted={Granted}, active={Active}) — {What} ({Detail})",
+                cameraGateClosed ? "CLOSED" : "OPEN", g.Reason, g.EmployeeId, CameraGateState.ActiveEmployeeId,
                 cameraGateClosed ? "server only" : "normal lockdown allowlist", result.Detail);
         }
 
@@ -979,7 +981,8 @@ public sealed class EnforceWorker : BackgroundService
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
         // DeviceAuth is not required — fail-closed with network lockdown.
-        var lockdownOn = _cfg.NetworkLockdown && !paused && bundle.LockdownEnabled;
+        var lockdownOn = CameraGateState.WantLockdown(
+            OperatingSystem.IsWindows() && _cfg.CameraGate, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
         if (!lockdownOn && !ProductionFailClosed.AllowFailOpen(
                 !_cfg.NetworkLockdown ? "disabled_local" : paused ? "paused" : "lockdown_off",
                 out _))

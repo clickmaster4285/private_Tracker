@@ -163,9 +163,11 @@ public sealed class FaceVerifyController : IDisposable
     }
 
     /// <summary>
-    /// Blocks until the employee's shift is open. No shift assigned / never synced → no block
-    /// (after a short wait for the tracker's first schedule pull). Toggle with
-    /// <c>ALPHA_FACE_SHIFT_GATE</c>; allow early unlock with <c>ALPHA_FACE_SHIFT_EARLY_MIN</c>.
+    /// Blocks until the employee's shift is open. No shift assigned → the PC stays locked with
+    /// "Go to HR and update your shift" (re-checked every few seconds, so it unlocks as soon as
+    /// HR assigns one). A shift that cannot be loaded at all is treated the same way — the PC
+    /// never unlocks without a known shift. Toggle with <c>ALPHA_FACE_SHIFT_GATE</c>; allow
+    /// early unlock with <c>ALPHA_FACE_SHIFT_EARLY_MIN</c>.
     /// </summary>
     private async Task WaitForShiftWindowAsync(string employeeId, CancellationToken ct)
     {
@@ -175,32 +177,49 @@ public sealed class FaceVerifyController : IDisposable
         if (!config.FaceShiftGate) return;
 
         // A just-logged-in tracker pulls the schedule within seconds; give it up to ~60 s.
-        var schedule = (await ShiftSource.LoadAsync(employeeId, config, ct)).Schedule;
-        for (var i = 0; schedule == null && i < 12 && !ct.IsCancellationRequested; i++)
+        var source = await ShiftSource.LoadAsync(employeeId, config, ct);
+        for (var i = 0; source.Schedule == null && !source.NoShift && i < 12 && !ct.IsCancellationRequested; i++)
         {
             StatusTitle = "Checking your shift…";
             StatusDetail = "Loading your shift schedule.";
             RaiseChanged();
             await Task.Delay(TimeSpan.FromSeconds(5), ct);
-            schedule = (await ShiftSource.LoadAsync(employeeId, config, ct)).Schedule;
+            source = await ShiftSource.LoadAsync(employeeId, config, ct);
         }
 
         var checks = 0;
+        var schedule = source.Schedule;
         while (!ct.IsCancellationRequested)
         {
             var now = DateTimeOffset.UtcNow;
-            var decision = ShiftUnlockGate.Evaluate(now, schedule, config.FaceShiftEarlyMinutes);
-            if (decision.Allowed) return;
+            if (source.NoShift || !ShiftUnlockGate.HasShift(schedule))
+            {
+                StatusTitle = ShiftUnlockGate.NoShiftTitle;
+                StatusDetail = source.NoShift || schedule != null
+                    ? ShiftUnlockGate.NoShiftMessage
+                    : "Your shift could not be loaded. " + ShiftUnlockGate.NoShiftMessage;
+                RaiseChanged();
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+            else
+            {
+                var decision = ShiftUnlockGate.Evaluate(now, schedule, config.FaceShiftEarlyMinutes);
+                if (decision.Allowed) return;
 
-            StatusTitle = "Outside your shift — PC locked";
-            StatusDetail = ShiftUnlockGate.Describe(decision, now);
-            RaiseChanged();
-            // Right after sign-in the tracker is downloading the latest shift (the admin may have
-            // just moved this employee to another shift): re-check every 3 s for the first ~30 s,
-            // then every 30 s.
-            await Task.Delay(TimeSpan.FromSeconds(checks++ < 10 ? 3 : 30), ct);
-            // Admin may have changed the shift; the tracker re-mirrors it, so re-read.
-            schedule = (await ShiftSource.LoadAsync(employeeId, config, ct)).Schedule ?? schedule;
+                StatusTitle = "Outside your shift — PC locked";
+                StatusDetail = ShiftUnlockGate.Describe(decision, now);
+                RaiseChanged();
+                // Right after sign-in the tracker is downloading the latest shift (the admin may
+                // have just moved this employee to another shift): re-check every 3 s for the
+                // first ~30 s, then every 30 s.
+                await Task.Delay(TimeSpan.FromSeconds(checks++ < 10 ? 3 : 30), ct);
+            }
+
+            // Admin may have changed the shift; the service / tracker re-mirrors it, so re-read.
+            // A "no shift" answer replaces the old copy; only an unreachable source keeps it.
+            source = await ShiftSource.LoadAsync(employeeId, config, ct);
+            if (source.NoShift) schedule = null;
+            else if (source.Schedule != null) schedule = source.Schedule;
         }
     }
 
