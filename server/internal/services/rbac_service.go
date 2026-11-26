@@ -55,6 +55,7 @@ var rbacCatalog = []moduleSeed{
 		Submodules: []submodulesSeed{
 			{Key: "timesheets", Name: "Timesheets", Route: "/timesheets"},
 			{Key: "attendance", Name: "Attendance Log", Route: "/attendance"},
+			{Key: "camera-attendance", Name: "Camera Attendance", Route: "/camera-attendance"},
 			{Key: "gps-location", Name: "GPS & Location", Route: "/gps-location"},
 			{Key: "hours-insights", Name: "Hours Insights", Route: "/hours-insights"},
 		},

@@ -37,6 +37,8 @@ func ResolveFFmpeg(configured string) string {
 
 // ffmpegArgs builds: RTSP (TCP) in → H.264 baseline Annex-B on stdout, no audio, no
 // B-frames, a keyframe every ~2 s with SPS/PPS repeated and access unit delimiters.
+// The default encoder is h264_nvenc: the NVIDIA card decodes and encodes. libx264 is
+// only used when CCTV_TRANSCODE_ENCODER is set to it.
 func (m *Manager) ffmpegArgs(input string) []string {
 	width := m.cfg.TranscodeMaxWidth
 	if width <= 0 {
@@ -46,9 +48,9 @@ func (m *Manager) ffmpegArgs(input string) []string {
 	if kbps <= 0 {
 		kbps = 2000
 	}
-	enc := m.cfg.TranscodeEncoder
-	if enc == "" {
-		enc = "libx264"
+	enc := strings.TrimSpace(m.cfg.TranscodeEncoder)
+	if enc == "" || enc == "h264_nvenc" {
+		return nvidiaTranscodeArgs(input, width, kbps)
 	}
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin",
@@ -74,9 +76,37 @@ func (m *Manager) ffmpegArgs(input string) []string {
 	return args
 }
 
+// nvidiaTranscodeArgs keeps the frame on the GPU: NVDEC decode, scale_cuda, NVENC.
+// Hardware flags must come before -i. p1 + ull is the low-latency preset (the old
+// libx264 veryfast/zerolatency pair).
+func nvidiaTranscodeArgs(input string, width, kbps int) []string {
+	b := strconv.Itoa(kbps) + "k"
+	return []string{
+		"-hide_banner", "-loglevel", "error", "-nostdin",
+		"-fflags", "nobuffer", "-flags", "low_delay",
+		"-hwaccel", "cuda", "-hwaccel_device", "0", "-hwaccel_output_format", "cuda",
+		"-rtsp_transport", "tcp", "-timeout", "10000000",
+		"-probesize", "1000000", "-analyzeduration", "1000000",
+		"-i", input,
+		"-an", "-sn", "-dn",
+		"-vf", fmt.Sprintf("scale_cuda=w='min(%d,iw)':h=-2:format=yuv420p", width),
+		"-c:v", "h264_nvenc",
+		"-preset", "p1", "-tune", "ull", "-profile:v", "baseline",
+		"-rc", "cbr", "-bf", "0", "-g", "50", "-forced-idr", "1",
+		"-b:v", b, "-maxrate", b, "-bufsize", strconv.Itoa(kbps*2) + "k",
+		"-bsf:v", "dump_extra=freq=keyframe,h264_metadata=aud=insert",
+		"-f", "h264", "pipe:1",
+	}
+}
+
 // transcode runs FFmpeg for the camera and writes its H.264 to the relay track until the
 // process ends or the relay is cancelled.
 func (r *relay) transcode(t Target, first *bool) error {
+	enc := strings.TrimSpace(r.m.cfg.TranscodeEncoder)
+	if enc == "" {
+		enc = "h264_nvenc"
+	}
+	log.Printf("[cctv-live] H.265 transcode on %s", enc)
 	input, err := url.Parse(t.URL)
 	if err != nil {
 		return err

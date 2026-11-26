@@ -324,6 +324,26 @@ func (r *CCTVRepo) ListCameras(ctx context.Context, siteID, nvrID int64, status,
 	return out, total, rows.Err()
 }
 
+// CameraIDsByNVR returns the live cameras on one NVR.
+func (r *CCTVRepo) CameraIDsByNVR(ctx context.Context, nvrID int64) ([]int64, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT c.id FROM cctv_cameras c
+		WHERE c.nvr_id = $1 AND c.deleted_at IS NULL`, nvrID)
+	if err != nil {
+		return nil, cctvErr("list cctv_camera ids", err)
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, cctvErr("scan cctv_camera id", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // ListCamerasForSweep returns every live camera (bounded), least recently checked first.
 func (r *CCTVRepo) ListCamerasForSweep(ctx context.Context, limit int) ([]models.CCTVCamera, error) {
 	rows, err := r.pool.Query(ctx, cctvCameraSelect+` WHERE`+cctvCameraLive+

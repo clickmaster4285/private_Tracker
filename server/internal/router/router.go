@@ -44,6 +44,7 @@ func Setup(
 	screenGuardHandler *handlers.ScreenGuardHandler,
 	cctvHandler *handlers.CCTVHandler,
 	controlRoomHandler *handlers.ControlRoomHandler,
+	cameraAttendanceHandler *handlers.CameraAttendanceHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -88,6 +89,15 @@ func Setup(
 		internalFace.POST("/jobs/:jobId/embeddings", faceHandler.WorkerSubmitEmbeddings)
 		internalFace.POST("/jobs/:jobId/samples/:sampleId/result", faceHandler.WorkerSampleResult)
 		internalFace.GET("/samples/:sampleId/image", faceHandler.WorkerSampleImage)
+	}
+
+	// camera_worker internal API (X-Camera-Worker-Key; 503 when CAMERA_WORKER_API_KEY empty).
+	if cameraAttendanceHandler != nil {
+		internalCam := e.Group("/api/v1/internal/camera-worker")
+		internalCam.GET("/config", cameraAttendanceHandler.WorkerConfig)
+		internalCam.GET("/templates", cameraAttendanceHandler.WorkerTemplates)
+		internalCam.POST("/heartbeat", cameraAttendanceHandler.WorkerHeartbeat)
+		internalCam.POST("/detections", cameraAttendanceHandler.WorkerDetection)
 	}
 
 	// ─────────────────────────────
@@ -161,6 +171,10 @@ func Setup(
 	syncAdmit.POST("/devices/self-remove", newSchemaHandler.SelfRemoveAccount)
 
 	syncGroup.GET("/schedules/me", timeAttendanceHandler.GetMySchedule)
+	if cameraAttendanceHandler != nil {
+		// DLP camera gate: internet stays server-only until a camera sees the employee this shift.
+		syncGroup.GET("/camera-attendance/me/gate", cameraAttendanceHandler.MyGate)
+	}
 	if faceHandler != nil {
 		syncGroup.GET("/face-profiles/me", faceHandler.GetMyFaceProfile)
 		syncGroup.GET("/face-profiles/me/embeddings", faceHandler.GetMyEmbeddings)
@@ -459,6 +473,12 @@ func Setup(
 	holidays.PUT("/:id", timeAttendanceHandler.UpdateHoliday)
 	holidays.DELETE("/:id", timeAttendanceHandler.DeleteHoliday)
 
+	if cameraAttendanceHandler != nil {
+		protected.GET("/camera-attendance", cameraAttendanceHandler.ListDay)
+		protected.GET("/camera-attendance/summary", cameraAttendanceHandler.Summary)
+		protected.GET("/camera-attendance/events", cameraAttendanceHandler.ListEvents)
+		protected.GET("/camera-attendance/events/:id/snapshot", cameraAttendanceHandler.Snapshot)
+	}
 	protected.GET("/attendance/today", timeAttendanceHandler.GetToday)
 	protected.GET("/attendance/events", timeAttendanceHandler.GetDayEvents)
 	protected.GET("/attendance/range", timeAttendanceHandler.GetRange)

@@ -18,6 +18,11 @@ internal static class DlpSignals
     private static readonly SemaphoreSlim Enforce = new(0, 1);
     private static readonly SemaphoreSlim TrackerLaunch = new(0, 1);
     private static readonly SemaphoreSlim LogonHours = new(0, 1);
+    private static readonly SemaphoreSlim CameraGate = new(0, 1);
+
+    /// <summary>Re-ask the server whether a camera has seen this PC's employee (detection push).</summary>
+    public static void RequestCameraGate() => Release(CameraGate);
+    public static Task<bool> WaitCameraGateAsync(TimeSpan max, CancellationToken ct) => CameraGate.WaitAsync(max, ct);
 
     /// <summary>Re-download every account's shift and rewrite logon hours now (shift edited on the web).</summary>
     public static void RequestLogonHours() => Release(LogonHours);

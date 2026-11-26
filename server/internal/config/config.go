@@ -52,6 +52,9 @@ type Config struct {
 	// CCTV: server-side RTSP checks for sites → NVRs → cameras.
 	CCTV CCTVConfig
 
+	// CameraAttendance: camera_worker detections → attendance + internet gate on the PC.
+	CameraAttendance CameraAttendanceConfig
+
 	// Face configures biometric enrollment media + FaceWorker shared secret.
 	Face FaceConfig
 
@@ -82,6 +85,28 @@ type FaceConfig struct {
 
 // ScreenGuardConfig: models served at GET /screen-guard/models (the PC runs the flow) and
 // the alert snapshot folder media/screen_guard/{emp}/{yyyy}/{MM}/{dd}/{id}.jpg.
+// CameraAttendanceConfig: the separate camera_worker (GPU) reads every CCTV camera, recognises
+// enrolled faces and reports detections here; a detection inside the employee's current shift
+// window opens that employee's PC internet (DLP camera gate).
+type CameraAttendanceConfig struct {
+	// WorkerAPIKey authenticates /internal/camera-worker/* (empty = worker endpoints disabled).
+	WorkerAPIKey string
+	MediaDir     string
+	// MaxSnapshotBytes caps each detection snapshot JPEG.
+	MaxSnapshotBytes int64
+	// GateEnabled = PCs block the internet (only this server reachable) until the employee is
+	// seen by a camera in the current shift. false = every PC reports the gate open.
+	GateEnabled bool
+	// DedupSec: a detection of the same employee on the same camera within this window is not stored again.
+	DedupSec int
+	// MatchThreshold / Margin / MinFacePx / FrameIntervalMs are handed to the worker in its config.
+	MatchThreshold  float64
+	MatchMargin     float64
+	MinFacePx       int
+	FrameIntervalMs int
+	ConfirmHits     int
+}
+
 type ScreenGuardConfig struct {
 	ModelsDir        string
 	MediaDir         string
@@ -316,6 +341,19 @@ func Load() (*Config, error) {
 			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
 		},
 
+		CameraAttendance: CameraAttendanceConfig{
+			WorkerAPIKey:     strings.TrimSpace(getEnv("CAMERA_WORKER_API_KEY", "")),
+			MediaDir:         strings.TrimSpace(getEnv("CAMERA_ATTENDANCE_MEDIA_DIR", "media/camera_attendance")),
+			MaxSnapshotBytes: getEnvInt64("CAMERA_ATTENDANCE_MAX_SNAPSHOT_BYTES", 2<<20),
+			GateEnabled:      getEnvBool("CAMERA_ATTENDANCE_GATE_ENABLED", true),
+			DedupSec:         getEnvInt("CAMERA_ATTENDANCE_DEDUP_SEC", 60),
+			MatchThreshold:   getEnvFloat("CAMERA_MATCH_THRESHOLD", 0.45),
+			MatchMargin:      getEnvFloat("CAMERA_MATCH_MARGIN", 0.05),
+			MinFacePx:        getEnvInt("CAMERA_MIN_FACE_PX", 40),
+			FrameIntervalMs:  getEnvInt("CAMERA_FRAME_INTERVAL_MS", 500),
+			ConfirmHits:      getEnvInt("CAMERA_CONFIRM_HITS", 2),
+		},
+
 		CCTV: CCTVConfig{
 			CredentialKey:        strings.TrimSpace(getEnv("CCTV_CREDENTIAL_KEY", "")),
 			ProbeTimeoutSec:      getEnvInt("CCTV_PROBE_TIMEOUT_SEC", 5),
@@ -327,7 +365,7 @@ func Load() (*Config, error) {
 			FFmpegPath:           strings.TrimSpace(getEnv("CCTV_FFMPEG_PATH", "")),
 			TranscodeMaxWidth:    getEnvInt("CCTV_TRANSCODE_MAX_WIDTH", 1280),
 			TranscodeKbps:        getEnvInt("CCTV_TRANSCODE_KBPS", 2000),
-			TranscodeEncoder:     strings.TrimSpace(getEnv("CCTV_TRANSCODE_ENCODER", "libx264")),
+			TranscodeEncoder:     strings.TrimSpace(getEnv("CCTV_TRANSCODE_ENCODER", "h264_nvenc")),
 		},
 
 		Screenshots: ScreenshotsConfig{

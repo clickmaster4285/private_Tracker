@@ -39,11 +39,13 @@ export function CctvLiveTile({ camera, iceServers }: { camera: CctvCamera; iceSe
     let sessionId = '';
     let retry: ReturnType<typeof setTimeout> | undefined;
     const pc = new RTCPeerConnection({ iceServers: iceServers as RTCIceServer[] });
-    const fail = (msg: string, again = true) => {
+    const fail = (msg: string, again = true, wait = 15_000) => {
       if (cancelled) return;
       setState('error');
       setError(msg);
-      if (again) retry = setTimeout(() => setAttempt((a) => a + 1), 15_000);
+      if (!again) return;
+      if (retry) clearTimeout(retry);
+      retry = setTimeout(() => setAttempt((a) => a + 1), wait);
     };
 
     pc.addTransceiver('video', { direction: 'recvonly' });
@@ -55,8 +57,16 @@ export function CctvLiveTile({ camera, iceServers }: { camera: CctvCamera; iceSe
     };
     pc.onconnectionstatechange = () => {
       if (cancelled) return;
-      if (pc.connectionState === 'connected') setState('live');
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') fail('Connection lost — retrying…');
+      if (pc.connectionState === 'connected') {
+        if (retry) clearTimeout(retry);
+        setState('live');
+        return;
+      }
+      // The server closes the session when the NVR address or login changes. Reconnect
+      // quickly so the next pull uses the saved host. A failed watch still waits 15s.
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
+        fail('Connection lost — retrying…', true, 1000);
+      }
     };
 
     (async () => {

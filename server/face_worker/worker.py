@@ -93,7 +93,9 @@ def env(name: str, default: str = "") -> str:
 
 
 def resolve_server_url() -> str:
-    explicit = env("ALPHA_SERVER_URL")
+    # FACE_WORKER_API_URL wins: the worker runs beside the API, so call it directly
+    # (http://SERVER_HOST:SERVER_PORT) instead of through the nginx HTTPS front.
+    explicit = env("FACE_WORKER_API_URL") or env("ALPHA_SERVER_URL")
     if explicit:
         return explicit.rstrip("/")
     host = env("SERVER_HOST", "localhost") or "localhost"
@@ -634,6 +636,15 @@ def main() -> int:
             "Accept": "application/json",
         }
     )
+    # TLS: Python requests trusts only certifi, not the Windows store, so an nginx mkcert
+    # certificate fails verification. Point FACE_WORKER_CA_FILE at the root CA (never disable verify).
+    ca_file = env("FACE_WORKER_CA_FILE") or env("REQUESTS_CA_BUNDLE")
+    if ca_file:
+        if Path(ca_file).is_file():
+            HTTP.verify = ca_file
+            print(f"[FaceWorker] TLS CA file = {ca_file}", flush=True)
+        else:
+            print(f"[FaceWorker] WARNING: FACE_WORKER_CA_FILE not found: {ca_file}", flush=True)
 
     dlo, dhi = distance_frac_bounds()
     print(

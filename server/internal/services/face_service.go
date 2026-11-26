@@ -1009,3 +1009,11 @@ func (s *FaceService) ListVerifyEvents(ctx context.Context, f repository.FaceVer
 func (s *FaceService) GetVerifyEvent(ctx context.Context, id string) (*models.FaceVerifyEvent, error) {
 	return s.repo.GetVerifyEvent(ctx, id)
 }
+
+// DecryptEmbedding opens one sealed embedding vector (camera_worker template export).
+func (s *FaceService) DecryptEmbedding(ciphertext, nonce []byte) ([]float32, error) {
+	if len(s.embedKey) == 0 {
+		return nil, fmt.Errorf("embedding encryption key not configured")
+	}
+	return facecrypto.DecryptVector(s.embedKey, ciphertext, nonce)
+}

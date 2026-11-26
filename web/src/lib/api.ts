@@ -2857,3 +2857,91 @@ export const cctvLiveApi = {
     void fetch(url, { method: 'POST', credentials: 'include', keepalive: true }).catch(() => {});
   },
 };
+
+// ──────────────────────────
+// Camera Attendance (camera_worker detections from CCTV)
+// ──────────────────────────
+
+export type CameraAttendanceStatus = 'present' | 'not_seen' | 'no_face' | 'no_shift';
+
+export interface CameraAttendanceRow {
+  employeeId: string;
+  employeeName: string;
+  department: string;
+  status: CameraAttendanceStatus;
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  detections: number;
+  bestScore: number;
+  firstEventId: string;
+  firstCameraName: string;
+  hasSnapshot: boolean;
+  hasFace: boolean;
+  hasShift: boolean;
+}
+
+export interface CameraAttendanceEvent {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  cameraId: number | null;
+  cameraName: string;
+  siteName: string;
+  detectedAt: string;
+  workDate: string;
+  score: number;
+  facePx: number;
+  hasSnapshot: boolean;
+}
+
+export interface CameraWorkerCamera {
+  id: number;
+  name: string;
+  state: 'streaming' | 'connecting' | 'error' | string;
+  fps: number;
+  faces: number;
+  lastFrameAt?: string | null;
+  lastError?: string;
+}
+
+export interface CameraAttendanceSummary {
+  date: string;
+  employees: number;
+  present: number;
+  notSeen: number;
+  noFace: number;
+  detections: number;
+  gateEnabled: boolean;
+  worker: {
+    online: boolean;
+    workerId: string;
+    device: string;
+    templates: number;
+    lastHeartbeatAt: string | null;
+    cameras: CameraWorkerCamera[];
+    streaming: number;
+  };
+}
+
+interface CameraPage<T> {
+  data: T[];
+  total: number;
+  page: number;
+  perPage: number;
+  totalPages: number;
+}
+
+export const cameraAttendanceApi = {
+  day: (params: { date?: string; search?: string; status?: string; page?: number; perPage?: number }) =>
+    request<CameraPage<CameraAttendanceRow> & { date: string }>('/camera-attendance', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  events: (params: { employeeId?: string; date?: string; cameraId?: number; page?: number; perPage?: number }) =>
+    request<CameraPage<CameraAttendanceEvent>>('/camera-attendance/events', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  summary: (date?: string) =>
+    request<CameraAttendanceSummary>('/camera-attendance/summary', { params: { date } }),
+  /** Absolute path for <img src> through the Next rewrite (cookies included). */
+  snapshotSrc: (id: string) => `${API_BASE}/camera-attendance/events/${encodeURIComponent(id)}/snapshot`,
+};

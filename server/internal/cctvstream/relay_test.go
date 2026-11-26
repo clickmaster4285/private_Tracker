@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/textproto"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,6 +157,118 @@ func TestRelayDeliversH264WithParameterSets(t *testing.T) {
 	mgr.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("relay should stop after the last viewer left, %d still running", left)
+	}
+}
+
+func watchCamera(t *testing.T, api *webrtc.API, mgr *Manager, id int64) *webrtc.PeerConnection {
+	t.Helper()
+	browser, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := browser.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := browser.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(browser)
+	if err := browser.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gathered:
+	case <-time.After(3 * time.Second):
+	}
+	_, answer, err := mgr.Watch(context.Background(), id, browser.LocalDescription().SDP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+		t.Fatal(err)
+	}
+	return browser
+}
+
+func waitRelay(t *testing.T, mgr *Manager, id int64) {
+	t.Helper()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		r := mgr.relays[id]
+		mgr.mu.Unlock()
+		if r != nil {
+			select {
+			case <-r.ready:
+				if r.readyErr != nil {
+					t.Fatalf("camera %d relay failed: %v", id, r.readyErr)
+				}
+				return
+			default:
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("camera %d relay did not start", id)
+}
+
+func TestDropRestartsOnNextWatch(t *testing.T) {
+	oldURL := fakeCamera(t, "H264")
+	newURL := fakeCamera(t, "H264")
+	var mu sync.Mutex
+	current := oldURL
+	var resolved []string
+	api := newAPI(t)
+	mgr := NewManager(Config{ProbeTimeout: 2 * time.Second, IdleStop: time.Minute},
+		func(ctx context.Context, id int64) (Target, error) {
+			mu.Lock()
+			u := current
+			resolved = append(resolved, u)
+			mu.Unlock()
+			return Target{URL: u}, nil
+		},
+		func() (*webrtc.PeerConnection, error) { return api.NewPeerConnection(webrtc.Configuration{}) })
+	defer mgr.Shutdown()
+
+	first := watchCamera(t, api, mgr, 1)
+	defer first.Close()
+	waitRelay(t, mgr, 1)
+	other := watchCamera(t, api, mgr, 2)
+	defer other.Close()
+	waitRelay(t, mgr, 2)
+
+	mu.Lock()
+	current = newURL
+	mu.Unlock()
+	mgr.Drop([]int64{1})
+
+	mgr.mu.Lock()
+	_, still1 := mgr.relays[1]
+	_, still2 := mgr.relays[2]
+	mgr.mu.Unlock()
+	if still1 {
+		t.Fatal("dropped camera relay still running")
+	}
+	if !still2 {
+		t.Fatal("unrelated camera relay was dropped")
+	}
+
+	again := watchCamera(t, api, mgr, 1)
+	defer again.Close()
+	waitRelay(t, mgr, 1)
+
+	mu.Lock()
+	last := resolved[len(resolved)-1]
+	mu.Unlock()
+	if last != newURL {
+		t.Fatalf("next watch resolved %s, want the new address", last)
+	}
+	mgr.mu.Lock()
+	_, still2 = mgr.relays[2]
+	mgr.mu.Unlock()
+	if !still2 {
+		t.Fatal("unrelated camera relay stopped after the restart")
 	}
 }
 

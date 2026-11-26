@@ -3,6 +3,93 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-26: **NVR address change restarts live view (server + web).** Saving a new host,
+>   username, or password closed nothing, so an open preview or control-room tile kept the RTSP
+>   pull (and its FFmpeg process) to the old recorder. `UpdateNVR` now drops that NVR's relays
+>   immediately; the tile reconnects within about a second and the next pull reads the saved
+>   address. Restart API.
+>
+> - 2026-11-26: **Server video and face models stay on the NVIDIA GPU.** H.265 live view was
+>   `libx264` (CPU). It is now NVDEC + `h264_nvenc`. Face/camera workers no longer fall back to
+>   the CPU provider, and they no longer size the ONNX thread pool to every core. This host is a
+>   Quadro P4000 (Pascal): FFmpeg 8.1+ Windows builds need driver 610, which Pascal cannot use, so
+>   `CCTV_FFMPEG_PATH` is FFmpeg 7.1.1 (NVENC on the 580 driver). Recognition uses DirectML on that card
+>   (`onnxruntime-directml`); a Turing-or-newer GPU uses `onnxruntime-gpu` instead. Restart API.
+>
+> - 2026-11-26: **Camera Attendance + internet gate until a CCTV camera sees the employee (server +
+> camera_worker + web + DlpService).**
+>
+> **camera_worker (new process).** `server/camera_worker/worker.py` is separate from face_worker and
+> runs on the API host's GPU (`onnxruntime-gpu`, `CAMERA_WORKER_ORT_PROVIDERS`).
+> - Reads **every** CCTV camera with one FFmpeg per camera: GPU decode, `fps=2`, full-res MJPEG pipe.
+>   Raw 4K frames overflowed the pipe and the NVR reset RTSP after ~60 s.
+> - Recognises faces with face_worker's own `embed.py`: SCRFD det_10g at `CAMERA_DET_SIZE` 1280 →
+>   LMEDS align → w600k_r50, against every active Enroll Face template.
+> - A match needs: `CAMERA_MATCH_THRESHOLD` 0.45, `CAMERA_MATCH_MARGIN` 0.05 over the next
+>   employee, face ≥ `CAMERA_MIN_FACE_PX` 40, and `CAMERA_CONFIRM_HITS` 2 hits within 10 s on one
+>   camera.
+> - Snapshot JPEG; FFmpeg errors are scrubbed of RTSP passwords.
+> - `embed.py` gains `FACE_ORT_PROVIDERS` (default CPU = face_worker unchanged).
+>
+> **Server.**
+> - Migration **086** `camera_attendance_events`. `work_date` = the shift work date, so night shifts
+>   are one record.
+> - Internal `X-Camera-Worker-Key` (`CAMERA_WORKER_API_KEY`) routes:
+>   `GET /internal/camera-worker/config` (cameras with login, main preferred over sub),
+>   `/templates` (decrypted embeddings, ETag/304), `POST /detections` (multipart; dedup
+>   `CAMERA_ATTENDANCE_DEDUP_SEC` 60 per employee+camera) and `/heartbeat` (in memory).
+> - DeviceAuth `GET /camera-attendance/me/gate` → `{required, allowed, reason, windowStart/End,
+>   seenAt, cameraName}`. Open = a detection inside the current shift window (`workWindow` /
+>   `workDateFor`, so once per shift). Reasons: `seen` | `not_seen` | `no_face` | `no_shift` |
+>   `disabled`. No manual unlock exists; `CAMERA_ATTENDANCE_GATE_ENABLED=false` is the fleet-wide
+>   kill switch.
+> - A detection pokes only that employee's PC: `ws.Hub.NotifyEmployee` → `policy_changed`.
+> - JWT + server-side `AccessChecker` `camera-attendance`: `GET /camera-attendance` (one row per
+>   employee per work date), `/summary` (counts + worker/camera state), `/events`,
+>   `/events/:id/snapshot`.
+> - RBAC submodule `camera-attendance` under Time & Attendance.
+>
+> **Web.** `/camera-attendance` (sidebar Time & Attendance → Camera Attendance):
+> - Tiles, a worker online/GPU/cameras strip, and a gate banner.
+> - Day list with infinite scroll and URL `preset` / `status` / `employee` filters.
+> - Per-employee detections dialog with snapshots.
+>
+> **DlpService.**
+> - New `CameraGateWorker` polls the gate every 15 s while closed, `ALPHA_DLP_CAMERA_GATE_POLL_SEC`
+>   (60) while open, and at once on `RequestPolicyPull`.
+> - `CameraGateState` is persisted in `dlp\camera_gate.json` and is closed when unknown. It
+>   self-closes at `windowEnd` and on a login change.
+> - While closed, `EnforceWorker` applies `LockdownNetworkEnforcer.Apply(serverOnly: true)`: only
+>   the management server + DHCP/NDP + protective DNS. No allowlist hosts and no update/CRL hosts.
+>   This even overrides lockdown off or an admin pause, and TCP-kills open web sockets.
+> - A 404 from an older API opens the gate, so a PC is never stranded by version skew.
+> - Local switch `ALPHA_DLP_CAMERA_GATE` (true, seeded by `EnvBootstrap`). The tracker needs no
+>   change because it already forwards `policy_changed`.
+>
+> **Verified.**
+> - `go build`/`go vet`; `dotnet build` DlpService 0/0; `dotnet test` 201/201; `npx tsc --noEmit`.
+> - Test API on :8099: 086 applied; config returned 14 lab cameras; templates returned 5
+>   employees / 38 vectors; heartbeat and summary returned 12/14 streaming (18/19 unreachable on
+>   the NVR); key 401.
+> - Offline recognition: an enrolled face shrunk to a CCTV-like ~70 px in 1080p matched at
+>   0.74–0.95.
+> - Reader soak: 10 reachable 4K HEVC cameras for 120 s at ~2 fps each, with one self-healed
+>   reset. With raw frames, every stream had reset at ~60 s. Cost: ~0.3–0.55 core per FFmpeg plus
+>   ~3.8 cores of JPEG decode for 10 cameras.
+> - Sub streams (640×360) gave 8–24 px faces, so the worker uses main.
+> - Not yet verified: a live detection on the lab cameras (no enrolled employee was in view) and
+>   the gate on an installed PC.
+>
+> **Deploy.** Restart API (**086**); `pip install -r server/camera_worker/requirements.txt` +
+> `python worker.py` on the GPU host; rebuild Windows Setup.
+>
+> - 2026-11-26: **face_worker calls the API directly, not via nginx HTTPS (server).** Enrollment jobs
+> stayed pending: `worker.py` used `ALPHA_SERVER_URL=https://192.168.88.35` (nginx, mkcert cert) and
+> Python `requests` (certifi, not the Windows store) failed `CERTIFICATE_VERIFY_FAILED` on `…/lease`.
+> New `FACE_WORKER_API_URL` (wins over `ALPHA_SERVER_URL`; `.env` = `http://192.168.88.35:8000`) and
+> optional `FACE_WORKER_CA_FILE` (or `REQUESTS_CA_BUNDLE`) for an https base. Verify is never off.
+> Restart `python worker.py`; retry stuck enrollments.
+>
 > - 2026-11-25: **CCTV forms simplified + bulk camera add (server + web).** NVR form = site, name, host,
 > username, password, notes. The server always uses RTSP port **554 over TCP**; vendor is no longer typed — on
 > save/Test the server detects the URL style by probing channel 1 (Hikvision → Dahua → Uniview; stops at once on an

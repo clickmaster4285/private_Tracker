@@ -42,7 +42,7 @@ type Config struct {
 	FFmpegPath        string
 	TranscodeMaxWidth int    // downscale wider pictures (0 = 1280)
 	TranscodeKbps     int    // H.264 bitrate (0 = 2000)
-	TranscodeEncoder  string // e.g. libx264 (default), h264_nvenc, h264_qsv
+	TranscodeEncoder  string // h264_nvenc (default), libx264, h264_qsv, h264_amf
 }
 
 // Errors surfaced to the HTTP layer.
@@ -184,6 +184,45 @@ func (m *Manager) Close(sessionID string) {
 	}
 }
 
+// Drop stops the live relays for these cameras at once and closes their viewers.
+// The next Watch resolves the camera again, so a new NVR address is used without
+// waiting out the idle timeout on the old pull.
+func (m *Manager) Drop(cameraIDs []int64) {
+	if len(cameraIDs) == 0 {
+		return
+	}
+	want := make(map[int64]struct{}, len(cameraIDs))
+	for _, id := range cameraIDs {
+		want[id] = struct{}{}
+	}
+	m.mu.Lock()
+	viewers := make([]*viewer, 0, len(m.sessions))
+	for _, v := range m.sessions {
+		if _, ok := want[v.relay.cameraID]; ok {
+			viewers = append(viewers, v)
+		}
+	}
+	relays := make([]*relay, 0, len(want))
+	for id, r := range m.relays {
+		if _, ok := want[id]; !ok {
+			continue
+		}
+		if r.stopTmr != nil {
+			r.stopTmr.Stop()
+			r.stopTmr = nil
+		}
+		delete(m.relays, id)
+		relays = append(relays, r)
+	}
+	m.mu.Unlock()
+	for _, r := range relays {
+		r.cancel()
+	}
+	for _, v := range viewers {
+		m.closeViewer(v)
+	}
+}
+
 // Shutdown stops every relay.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
@@ -269,7 +308,11 @@ func (m *Manager) releaseRelay(r *relay) {
 		}
 	}
 	if failed {
-		delete(m.relays, r.cameraID)
+		// Only this relay. Drop may already have removed it and a new Watch may
+		// have started another pull for the same camera.
+		if m.relays[r.cameraID] == r {
+			delete(m.relays, r.cameraID)
+		}
 		r.cancel()
 		return
 	}

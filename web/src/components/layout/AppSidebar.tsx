@@ -126,6 +126,11 @@ const navSections: NavSection[] = [
             module: "attendance",
           },
           {
+            label: "Camera Attendance",
+            path: "/camera-attendance",
+            module: "camera-attendance",
+          },
+          {
             label: "GPS & Location",
             path: "/gps-location",
             module: "gps-location",

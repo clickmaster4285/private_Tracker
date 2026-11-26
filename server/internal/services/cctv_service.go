@@ -54,9 +54,10 @@ type CCTVConfig struct {
 }
 
 type CCTVService struct {
-	repo *repository.CCTVRepo
-	cfg  CCTVConfig
-	key  []byte
+	repo     *repository.CCTVRepo
+	cfg      CCTVConfig
+	key      []byte
+	dropLive func([]int64) // stops open live relays for these cameras; set once at startup
 }
 
 func NewCCTVService(repo *repository.CCTVRepo, cfg CCTVConfig) (*CCTVService, error) {
@@ -74,6 +75,11 @@ func NewCCTVService(repo *repository.CCTVRepo, cfg CCTVConfig) (*CCTVService, er
 		cfg.SweepLimit = 5000
 	}
 	return &CCTVService{repo: repo, cfg: cfg, key: key}, nil
+}
+
+// SetLiveDrop restarts live view after an NVR address or login change. Called once, before serve.
+func (s *CCTVService) SetLiveDrop(fn func(cameraIDs []int64)) {
+	s.dropLive = fn
 }
 
 // ── Credentials ──────────────────────────────────────────────────────────
@@ -408,8 +414,22 @@ func (s *CCTVService) UpdateNVR(ctx context.Context, id int64, req dto.CCTVNVRRe
 			pass = *req.Password
 		}
 		s.refreshNVR(ctx, id, m.Host, m.Username, pass, before.Vendor)
+		s.dropNVRLive(ctx, id)
 	}
 	return s.getNVR(ctx, id)
+}
+
+// dropNVRLive closes live sessions for this NVR's cameras so the next viewer pulls the new address.
+func (s *CCTVService) dropNVRLive(ctx context.Context, nvrID int64) {
+	if s.dropLive == nil {
+		return
+	}
+	ids, err := s.repo.CameraIDsByNVR(ctx, nvrID)
+	if err != nil {
+		log.Printf("[cctv] NVR %d: list cameras to restart live view: %v", nvrID, err)
+		return
+	}
+	s.dropLive(ids)
 }
 
 // refreshNVR detects the URL style and records the NVR's health after a save.
@@ -796,4 +816,92 @@ func (s *CCTVService) sweepNVR(ctx context.Context, n models.CCTVNVR, cams []mod
 	}
 	_ = s.repo.UpdateNVRProbe(ctx, n.ID, models.CCTVProbeUpdate{Status: status, Error: errText, CheckedAt: now})
 	return len(cams)
+}
+
+// ── Camera attendance (camera_worker) ────────────────────────────────────
+
+// AttendanceCamera is one camera the camera_worker reads, with the NVR login inside the URL.
+type AttendanceCamera struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	SiteName string `json:"siteName"`
+	NVRName  string `json:"nvrName"`
+	Channel  int    `json:"channel"`
+	Stream   string `json:"stream"`
+	// URL carries user:password (server-to-worker only, never shown in the web UI).
+	URL    string `json:"url"`
+	AltURL string `json:"altUrl,omitempty"`
+}
+
+func withCredentials(rawURL, user, pass string) string {
+	if user == "" {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	if pass != "" {
+		u.User = url.UserPassword(user, pass)
+	} else {
+		u.User = url.User(user)
+	}
+	return u.String()
+}
+
+// AttendanceCameras lists every live camera for the camera_worker. When an NVR channel is
+// registered as both main and sub, only one entry is returned (main preferred — more pixels
+// per face); AltURL is the other stream so the worker can fall back.
+func (s *CCTVService) AttendanceCameras(ctx context.Context) ([]AttendanceCamera, error) {
+	cams, err := s.repo.ListCamerasForSweep(ctx, 5000)
+	if err != nil {
+		return nil, err
+	}
+	type key struct {
+		nvr int64
+		ch  int
+	}
+	chosen := map[key]models.CCTVCamera{}
+	order := []key{}
+	for _, c := range cams {
+		k := key{c.NVRID, c.Channel}
+		prev, seen := chosen[k]
+		if !seen {
+			order = append(order, k)
+			chosen[k] = c
+			continue
+		}
+		if prev.Stream != "main" && c.Stream == "main" {
+			chosen[k] = c
+		}
+	}
+	out := make([]AttendanceCamera, 0, len(order))
+	for _, k := range order {
+		c := chosen[k]
+		pass := s.open(c.NVR.PasswordCipher, c.NVR.PasswordNonce)
+		other := "sub"
+		if c.Stream == "sub" {
+			other = "main"
+		}
+		out = append(out, AttendanceCamera{
+			ID:       c.ID,
+			Name:     c.Name,
+			SiteName: c.SiteName,
+			NVRName:  c.NVR.Name,
+			Channel:  c.Channel,
+			Stream:   c.Stream,
+			URL:      withCredentials(cameraURL(c), c.NVR.Username, pass),
+			AltURL:   withCredentials(hostBaseURL(c.NVR.Host)+streamPath(c.NVR.Vendor, c.Channel, other), c.NVR.Username, pass),
+		})
+	}
+	return out, nil
+}
+
+// CameraLabel returns a camera's name and site (ok=false when it does not exist).
+func (s *CCTVService) CameraLabel(ctx context.Context, id int64) (name, site string, ok bool, err error) {
+	c, err := s.repo.GetCamera(ctx, id)
+	if err != nil || c == nil {
+		return "", "", false, err
+	}
+	return c.Name, c.SiteName, true, nil
 }
