@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alpha-ai-tracker/server/internal/cache"
+	"github.com/alpha-ai-tracker/server/internal/cctvstream"
 	"github.com/alpha-ai-tracker/server/internal/config"
 	"github.com/alpha-ai-tracker/server/internal/database"
 	"github.com/alpha-ai-tracker/server/internal/handlers"
@@ -154,6 +157,11 @@ func main() {
 	// Push "policy_changed" over the presence socket on every DLP publish so PCs pull now
 	// instead of waiting for ALPHA_DLP_POLICY_POLL_SEC (was: rules looked "restart-only").
 	dlpService.SetPolicyNotifier(presenceHub.BroadcastPolicyChanged)
+	// Shift edits / reassignments: same push, so trackers re-pull the shift right away and the
+	// face lock / end-of-shift sign-out use the new hours (not the 5-minute schedule timer).
+	shiftService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
+	employeeService.SetShiftChangeNotifier(presenceHub.BroadcastPolicyChanged)
+	timeAttendanceService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
 
 	// Phase 2: when Redis is up, share presence + watch tickets + publisher routing.
 	if redisClient != nil {
@@ -232,6 +240,45 @@ func main() {
 	}
 	screenshotHandler := handlers.NewScreenshotHandler(screenshotService)
 
+	screenGuardService := services.NewScreenGuardService(
+		repository.NewScreenGuardRepo(pool), cfg.ScreenGuard.MediaDir, cfg.ScreenGuard.ModelsDir, cfg.ScreenGuard.MaxSnapshotBytes,
+	)
+	if err := os.MkdirAll(screenGuardService.MediaDir(), 0o755); err != nil {
+		log.Printf("[server] WARNING: could not create screen guard dir %s: %v", screenGuardService.MediaDir(), err)
+	}
+	if models := screenGuardService.Models(); len(models) < 6 {
+		log.Printf("[server] WARNING: screen guard models incomplete in %s (%d found) — PCs cannot start ScreenGuard until they are there", cfg.ScreenGuard.ModelsDir, len(models))
+	} else {
+		log.Printf("[server] screen guard: %d models in %s, snapshots in %s", len(models), cfg.ScreenGuard.ModelsDir, screenGuardService.MediaDir())
+	}
+	screenGuardHandler := handlers.NewScreenGuardHandler(screenGuardService)
+
+	cctvService, err := services.NewCCTVService(repository.NewCCTVRepo(pool), services.CCTVConfig{
+		CredentialKey:    cfg.CCTV.CredentialKey,
+		ProbeTimeout:     time.Duration(cfg.CCTV.ProbeTimeoutSec) * time.Second,
+		ProbeConcurrency: cfg.CCTV.ProbeConcurrency,
+		HealthInterval:   time.Duration(cfg.CCTV.HealthIntervalSec) * time.Second,
+	})
+	if err != nil {
+		log.Fatalf("[server] cctv: %v", err)
+	}
+	cctvHandler := handlers.NewCCTVHandler(cctvService)
+
+	cctvLive := cctvstream.NewManager(cctvstream.Config{
+		MaxRelays:         cfg.CCTV.LiveMaxCameras,
+		MaxViewers:        cfg.CCTV.LiveMaxViewers,
+		ProbeTimeout:      time.Duration(cfg.CCTV.ProbeTimeoutSec) * time.Second,
+		FFmpegPath:        cctvstream.ResolveFFmpeg(cfg.CCTV.FFmpegPath),
+		TranscodeMaxWidth: cfg.CCTV.TranscodeMaxWidth,
+		TranscodeKbps:     cfg.CCTV.TranscodeKbps,
+		TranscodeEncoder:  cfg.CCTV.TranscodeEncoder,
+	}, cctvService.LiveTarget, streamHub.SFU().NewPeerConnection)
+	cctvService.SetLiveDrop(cctvLive.Drop)
+	defer cctvLive.Shutdown()
+	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
+	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
+	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
+
 	faceRepo := repository.NewFaceRepo(pool)
 	faceService := services.NewFaceService(
 		faceRepo, employeeRepo, cfg.Face.Dir, cfg.Face.MaxUploadBytes, cfg.Face.MaxFilesPerJob,
@@ -258,6 +305,22 @@ func main() {
 	} else if cfg.Face.WorkerURL != "" {
 		log.Printf("[server] face_worker push → %s/v1/process", cfg.Face.WorkerURL)
 	}
+
+	cameraAttendanceService := services.NewCameraAttendanceService(
+		repository.NewCameraAttendanceRepo(pool), timeAttendanceRepo, employeeRepo,
+		cctvService, faceService, cfg.CameraAttendance,
+	)
+	// A detection pokes only that employee's PC so its camera gate opens within seconds.
+	cameraAttendanceService.SetNotifier(presenceHub.NotifyEmployee)
+	if err := os.MkdirAll(cameraAttendanceService.MediaDir(), 0o755); err != nil {
+		log.Printf("[server] WARNING: could not create camera attendance dir %s: %v", cameraAttendanceService.MediaDir(), err)
+	}
+	cameraAttendanceHandler := handlers.NewCameraAttendanceHandler(cameraAttendanceService, accessChecker, cfg.CameraAttendance.WorkerAPIKey)
+	if cfg.CameraAttendance.WorkerAPIKey == "" {
+		log.Printf("[server] CAMERA_WORKER_API_KEY empty — camera_worker cannot connect (camera attendance off)")
+	}
+	log.Printf("[server] camera attendance: gate=%v threshold=%.2f media=%s",
+		cfg.CameraAttendance.GateEnabled, cfg.CameraAttendance.MatchThreshold, cameraAttendanceService.MediaDir())
 
 	// ────────────────
 	// Seed RBAC catalog (modules, submodules, system role) — idempotent
@@ -324,6 +387,8 @@ func main() {
 		go sessionLifecycleSweep.Start(sweepCtx)
 	}
 
+	cctvService.StartHealthSweep(sweepCtx)
+
 	log.Printf("[server] scale: syncMaxConcurrent=%d loginRPS=%.1f syncRPS=%.1f liveMaxStreams=%d dbPool=%d",
 		cfg.Scale.SyncMaxConcurrent, cfg.Scale.LoginRPS, cfg.Scale.SyncRPS,
 		cfg.LiveStream.MaxStreams, cfg.Database.MaxOpenConns)
@@ -335,7 +400,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler)
 
 	// ────────────────
 	// Graceful Shutdown
@@ -343,8 +408,10 @@ func main() {
 	go func() {
 		addr := cfg.ServerAddr()
 		log.Printf("[server] listening on http://%s", addr)
-		if err := e.Start(addr); err != nil {
-			log.Printf("[server] server stopped: %v", err)
+		if err := e.Start(addr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Port taken (e.g. an older API still running) or bad address: exit loudly instead of
+			// idling forever while the old process keeps serving stale code.
+			log.Fatalf("[server] cannot listen on %s: %v — is another alpha-ai-server already running? stop it and start again", addr, err)
 		}
 	}()
 

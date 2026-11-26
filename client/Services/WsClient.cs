@@ -65,8 +65,9 @@ public sealed class WsClient : BackgroundService
         var backoffSec = Math.Max(1, _config.WsReconnectBaseSec);
         while (!stoppingToken.IsCancellationRequested)
         {
-            // Soft-lock / update priority: park reconnect so we do not burn CPU/network mid-verify.
-            if (UpdatePriority.ShouldYield || FaceVerifyYield.ShouldYield)
+            // Soft-lock: park reconnect mid-verify. A pending update keeps presence up so the
+            // employee stays "Online" (and live stream reachable) until the install restarts us.
+            if (FaceVerifyYield.ShouldYield)
             {
                 try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
                 catch (OperationCanceledException) { break; }
@@ -198,7 +199,13 @@ public sealed class WsClient : BackgroundService
                         var json = Encoding.UTF8.GetString(buffer, 0, result.Count);
                         _logger.LogDebug("WsClient recv: {Json}", json);
                         if (IsPolicyChanged(json))
+                        {
                             _ = ForwardPolicyChangedAsync();
+                            // The server also sends this after a shift edit / reassignment:
+                            // re-pull the shift now so the face lock and end-of-shift sign-out
+                            // use the new hours immediately.
+                            ScheduleCacheService.Current?.RequestImmediatePull();
+                        }
                     }
                 }
             }

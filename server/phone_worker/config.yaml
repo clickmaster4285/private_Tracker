@@ -1,0 +1,63 @@
+# ScreenGuard Live Inference & Face-Session Configuration
+# All relative paths resolve automatically from the screenguard_handover root folder.
+
+backend: "onnx"                  # "auto" (prefers models/onnx if present + onnxruntime installed), "pt", or "onnx"
+device: "auto"                   # "auto" (cuda:0 if available else cpu), "cuda:0", or "cpu"
+
+models:
+  stage1_pt: "models/stage1_yolo_best.pt"
+  coco_mobile_pt: "models/yolo11x.pt"
+  pose_pt: "models/yolo11n-pose.pt"
+  stage3_pt: "models/stage3_fusion_best.pt"
+  stage1_onnx: "models/onnx/stage1_yolo_best.onnx"
+  coco_mobile_onnx: "models/onnx/yolo11x.onnx"
+  pose_onnx: "models/onnx/yolo11n-pose.onnx"
+  stage3_onnx: "models/onnx/stage3_fusion.onnx"
+  stage3_onnx_config: "models/onnx/stage3_config.json"
+  yunet_onnx: "models/face_detection_yunet_2023mar.onnx"
+  sface_onnx: "models/face_recognition_sface_2021dec.onnx"
+
+camera:
+  index: 0
+  width: 1280
+  height: 720
+  fps: 30
+
+detection:
+  use_coco_fallback: false        # Merge COCO class 67 (cell phone) with Stage 1 phone boxes
+  stage1_conf: 0.20
+  coco_phone_conf: 0.25
+  stage1_imgsz: 640              # Supports 640, 960, 1280
+  pose_imgsz: 480
+  pose_kpt_conf: 0.25
+  crop_expand_ratio: 0.35
+  crop_size: 224
+
+alerts:
+  threshold: 0.50                # Calibrated live threshold floor (overrides 0.20 ckpt floor)
+  streak_on: 3
+  streak_off: 3
+  snapshot_cooldown_s: 3.0
+  save_snapshots: true
+
+face_session:
+  yunet_input_size: [640, 360]
+  yunet_score_thresh: 0.60
+  primary_min_h_frac: 0.14
+  absent_grace_s: 1.5
+  reid_sim_thresh: 0.34
+  embed_every_n_frames: 3
+  max_track_miss: 3
+
+recording:
+  output_dir: "outputs/sessions"
+  record_session: true
+  record_fps: 10.0
+  pre_roll_frames: 15
+  post_roll_frames: 15
+  show_pose_overlay: true
+
+server:
+  host: "127.0.0.1"              # Loopback only (offline single-PC integration)
+  port: 8765
+

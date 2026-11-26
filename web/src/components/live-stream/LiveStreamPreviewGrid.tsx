@@ -75,7 +75,7 @@ export function LiveStreamPreviewGrid({
   const gridClass = liveStreamGridClass(tileCount);
 
   return (
-    <div className={`flex-1 relative bg-muted/30 overflow-hidden grid gap-2 p-2 ${gridClass}`}>
+    <div className={`flex-1 relative bg-muted/30 overflow-hidden grid ${tileCount <= 1 ? 'gap-0 p-0' : 'gap-1 p-1'} ${gridClass}`}>
       {tileCount === 0 && (
         <LiveStreamEmptyPane
           icon={Monitor}

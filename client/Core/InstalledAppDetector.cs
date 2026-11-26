@@ -14,6 +14,12 @@ namespace client.Core;
 /// </summary>
 public partial class InstalledAppDetector : Abstractions.IInstalledAppDetector
 {
+    /// <summary>
+    /// Categories marker for OS-shipped Start Menu apps (target under the Windows dir).
+    /// Lets console built-ins (Command Prompt, PowerShell) stay in installed_applications.
+    /// </summary>
+    public const string WindowsBuiltInCategory = "WindowsBuiltIn";
+
     private readonly HashSet<string> _knownApps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _binaryToDisplayName = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _missingPerms = new();
@@ -462,6 +468,13 @@ public partial class InstalledAppDetector : Abstractions.IInstalledAppDetector
                 @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall");
             ScanRegistryUninstallNode(Microsoft.Win32.Registry.CurrentUser,
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+
+            // 4. Packaged (Store / MSIX) apps — Calculator, Photos, Paint, Settings… have no
+            //    .lnk, so only the package repository + manifest can list them.
+            ScanPackagedApps();
+
+            // 5. Icons for the admin allowlist picker (EXE icon for desktop rows).
+            FillDesktopAppIcons();
         }
         catch (UnauthorizedAccessException) { }
         catch { }
@@ -480,8 +493,14 @@ public partial class InstalledAppDetector : Abstractions.IInstalledAppDetector
     {
         try
         {
-            // Base64-encoded UTF-16LE -EncodedCommand: avoids every quoting/escaping issue
-            // when embedding PowerShell with single/double quotes and tabs.
+            // In-process first. Under DLP lockdown AppLocker allows powershell.exe for SYSTEM
+            // only, so a PowerShell probe from the (user-session) tracker is blocked and the
+            // whole Start Menu inventory silently came back empty — which then marked every
+            // shortcut app as uninstalled. WScript.Shell COM loads in-process: no new exe.
+            var output = ReadStartMenuShortcutsInProcess();
+            if (output == null)
+            {
+            // Fallback: base64-encoded UTF-16LE -EncodedCommand (no quoting issues).
             var script = @"
 $ws = New-Object -ComObject WScript.Shell
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -508,7 +527,8 @@ foreach ($d in $dirs) {
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
-            var output = ProcessFilter.RunProbe(psi, 20000);
+            output = ProcessFilter.RunProbe(psi, 20000);
+            }
             if (output == null) return;
 
             foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
@@ -516,7 +536,8 @@ foreach ($d in $dirs) {
                 var parts = line.Split('\t');
                 if (parts.Length < 2) continue;
                 var lnkName = parts[0].Trim();
-                var target = parts[1].Trim().Trim('"', '\'');
+                // OS shortcuts often carry %windir% / %SystemRoot% — expand before path checks.
+                var target = Environment.ExpandEnvironmentVariables(parts[1].Trim().Trim('"', '\''));
                 if (string.IsNullOrWhiteSpace(lnkName) || string.IsNullOrWhiteSpace(target)) continue;
 
                 // Skip non-application shortcuts: URLs, AppX/Store launchers, installer
@@ -540,11 +561,34 @@ foreach ($d in $dirs) {
                     ExecutableMetadata.IsInstallerFileName(binaryName)) continue;
                 var lnkLower = lnkName.ToLowerInvariant();
                 if (lnkLower == "uninstall" || lnkLower.StartsWith("uninstall ", StringComparison.Ordinal)) continue;
-                // Skip ONLY confirmed console-subsystem targets (node, git-bash, cmd…). An
-                // unreadable/unknown subsystem (0) is kept — err on inclusion for real apps.
+                // Windows built-in apps: a Start Menu shortcut whose target lives under the
+                // Windows directory was placed there by the OS itself (Command Prompt,
+                // Windows PowerShell, Notepad, Task Manager, Paint, Event Viewer…). They are
+                // user-facing apps an admin must be able to allowlist — console or GUI alike.
+                // Structural signal only (Windows dir + Start Menu), no product names.
+                var isWindowsBuiltIn = ExecutableMetadata.IsWindowsSystemTree(target);
+
+                // Skip ONLY confirmed console-subsystem targets outside the Windows dir
+                // (node, git-bash…) — those are packages. An unreadable/unknown subsystem (0)
+                // is kept — err on inclusion for real apps.
                 var subsystem = ExecutableMetadata.GetSubsystem(target);
-                if (subsystem != 0 && subsystem != ExecutableMetadata.SubsystemWindowsGui)
+                if (!isWindowsBuiltIn && subsystem != 0 && subsystem != ExecutableMetadata.SubsystemWindowsGui)
                     continue;
+
+                // Several shortcuts can launch one OS exe (Command Prompt, Anaconda Prompt and
+                // Developer Command Prompt all target cmd.exe). An allow covers the whole exe,
+                // so name the row from the exe's own FileDescription (OS metadata) instead of
+                // whichever shortcut happened to be scanned first.
+                if (isWindowsBuiltIn)
+                {
+                    try
+                    {
+                        var desc = FileVersionInfo.GetVersionInfo(target).FileDescription?.Trim();
+                        if (!string.IsNullOrWhiteSpace(desc))
+                            lnkName = desc;
+                    }
+                    catch { /* keep the shortcut name */ }
+                }
 
                 _knownApps.Add(lnkName);
                 _knownApps.Add(binaryName);
@@ -557,7 +601,8 @@ foreach ($d in $dirs) {
                     AppName = lnkName,
                     BinaryName = binaryName,
                     DesktopId = lnkName, // stable identity; registry rows for the same binary merge onto this name
-                    Categories = isBrowser ? "WebBrowser" : "",
+                    Categories = isBrowser ? "WebBrowser"
+                        : isWindowsBuiltIn ? WindowsBuiltInCategory : "",
                     InstallPath = target,
                     ChangeType = "installed",
                     IsBrowser = isBrowser,
@@ -567,6 +612,66 @@ foreach ($d in $dirs) {
         }
         catch (UnauthorizedAccessException) { }
         catch { }
+    }
+
+    /// <summary>
+    /// Resolve every Start Menu .lnk (user + all users) via the WScript.Shell COM object,
+    /// in-process. Returns "name\ttarget" lines (same shape as the PowerShell probe), or
+    /// null when COM is unavailable so the caller can fall back.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static string? ReadStartMenuShortcutsInProcess()
+    {
+        object? shell = null;
+        try
+        {
+            var type = Type.GetTypeFromProgID("WScript.Shell");
+            if (type == null) return null;
+            shell = Activator.CreateInstance(type);
+            if (shell == null) return null;
+            dynamic ws = shell;
+
+            var dirs = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "Microsoft", "Windows", "Start Menu", "Programs"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "Microsoft", "Windows", "Start Menu", "Programs"),
+            };
+            var sb = new StringBuilder();
+            var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            foreach (var dir in dirs)
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var lnk in Directory.EnumerateFiles(dir, "*.lnk", opts))
+                {
+                    object? sc = null;
+                    try
+                    {
+                        sc = ws.CreateShortcut(lnk);
+                        string? target = ((dynamic)sc).TargetPath as string;
+                        if (!string.IsNullOrWhiteSpace(target))
+                            sb.Append(Path.GetFileNameWithoutExtension(lnk)).Append('\t').Append(target).Append('\n');
+                    }
+                    catch { /* unreadable shortcut */ }
+                    finally
+                    {
+                        if (sc != null && System.Runtime.InteropServices.Marshal.IsComObject(sc))
+                            System.Runtime.InteropServices.Marshal.ReleaseComObject(sc);
+                    }
+                }
+            }
+            return sb.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (shell != null && System.Runtime.InteropServices.Marshal.IsComObject(shell))
+                System.Runtime.InteropServices.Marshal.ReleaseComObject(shell);
+        }
     }
 
     private static string? ExtractBinaryFromShortcutTarget(string target)
@@ -699,6 +804,8 @@ foreach ($d in $dirs) {
                             if (string.IsNullOrEmpty(existing.InstallPath)) existing.InstallPath = installPath;
                             existing.UninstallString = uninstallString;
                             existing.IsBrowser |= isBrowser;
+                            if (string.IsNullOrEmpty(existing.IconPng))
+                                existing.IconPng = WindowsAppIcons.FromExe(exePath);
                             if (isBrowser && !existing.Categories.Contains("WebBrowser", StringComparison.OrdinalIgnoreCase))
                                 existing.Categories = "WebBrowser";
                             continue; // shortcut row already added — no duplicate row
@@ -724,6 +831,7 @@ foreach ($d in $dirs) {
                         UninstallString = uninstallString,
                         ChangeType = "installed",
                         IsBrowser = isBrowser,
+                        IconPng = WindowsAppIcons.FromExe(exePath),
                         DetectedAt = DateTime.UtcNow,
                     });
                 }

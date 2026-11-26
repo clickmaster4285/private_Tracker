@@ -117,6 +117,11 @@ func (r *AntivirusRepo) UpsertStatus(ctx context.Context, s *dto.SyncAntivirusSt
 type AntivirusListFilter struct {
 	Search  string // employee name / id / hostname
 	Health  string // health token, or "stale"
+	// History=true lists every install ever reported. Default (false) shows only the newest
+	// report per PC: a row is hidden once a NEWER row exists from the same computer name
+	// (another employee / a reinstall on that PC) or from the same employee (reinstall,
+	// renamed PC). A PC that simply stopped reporting is still listed.
+	History bool
 	Page    int
 	PerPage int
 }
@@ -124,6 +129,19 @@ type AntivirusListFilter struct {
 func (r *AntivirusRepo) buildWhere(f AntivirusListFilter, withHealth bool) (string, []any) {
 	conds := []string{"1=1"}
 	args := []any{}
+	if !f.History {
+		conds = append(conds, `NOT EXISTS (
+		    SELECT 1 FROM antivirus_status n
+		    LEFT JOIN LATERAL (
+		        SELECT d.device_name FROM employee_devices d
+		        WHERE d.employee_id = n.employee_id AND d.machine_id = n.machine_id AND d.device_name <> ''
+		        ORDER BY d.last_seen_at DESC LIMIT 1
+		    ) hn ON TRUE
+		    WHERE n.id <> a.id
+		      AND (n.synced_at > a.synced_at OR (n.synced_at = a.synced_at AND n.id > a.id))
+		      AND (n.employee_id = a.employee_id
+		           OR (COALESCE(h.device_name,'') <> '' AND LOWER(hn.device_name) = LOWER(h.device_name))))`)
+	}
 	if q := strings.TrimSpace(f.Search); q != "" {
 		args = append(args, "%"+strings.ToLower(q)+"%")
 		n := len(args)

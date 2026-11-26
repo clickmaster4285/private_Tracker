@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { motion } from 'framer-motion';
-import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace } from 'lucide-react';
+import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
@@ -11,6 +11,7 @@ import { employeesApi, departmentsApi, usersApi, shiftsApi, dlpApi, type Employe
 import { removeAccountCommands, protectedUninstallCommands } from '@/lib/client-commands';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { EnrollFaceDialog } from '@/components/employees/EnrollFaceDialog';
+import { GiveExtraTimeDialog } from '@/components/employees/GiveExtraTimeDialog';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import {
   DropdownMenu,
@@ -80,6 +81,8 @@ function UsersListInner() {
   const [showEdit, setShowEdit] = useState<string | null>(null);
   const [showSecret, setShowSecret] = useState<Employee | null>(null);
   const [showEnrollFace, setShowEnrollFace] = useState<Employee | null>(null);
+  const [showExtraTime, setShowExtraTime] = useState<Employee | null>(null);
+  const [showDeleteFace, setShowDeleteFace] = useState<Employee | null>(null);
   const [showRemove, setShowRemove] = useState<Employee | null>(null);
   const [secretValue, setSecretValue] = useState('');
   const [copied, setCopied] = useState(false);
@@ -241,6 +244,22 @@ function UsersListInner() {
     },
     onError: (err: Error) => {
       toast.error('Failed to delete employee', { description: err.message });
+    },
+  });
+
+  const deleteFaceMutation = useMutation({
+    mutationFn: (id: string) => employeesApi.revokeFaceProfile(id),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['employees'] });
+      queryClient.invalidateQueries({ queryKey: ['face-profile'] });
+      queryClient.invalidateQueries({ queryKey: ['face-profile-samples'] });
+      setShowDeleteFace(null);
+      toast.success('Face data deleted', {
+        description: `Removed ${res.deletedImages ?? 0} image${(res.deletedImages ?? 0) === 1 ? '' : 's'} and ${res.deletedEmbeddings ?? 0} embedding${(res.deletedEmbeddings ?? 0) === 1 ? '' : 's'}. Soft-lock clears after the PC syncs.`,
+      });
+    },
+    onError: (err: Error) => {
+      toast.error('Failed to delete face data', { description: err.message });
     },
   });
 
@@ -642,7 +661,23 @@ function UsersListInner() {
                   <td className="px-4 py-3 text-sm text-muted-foreground">{emp.email}</td>
                   <td className="px-4 py-3 text-sm text-foreground">{emp.department}</td>
                   <td className="px-4 py-3 text-sm text-foreground">
-                    {emp.shift || <span className="text-muted-foreground/50 italic">Unassigned</span>}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {emp.shift || <span className="text-muted-foreground/50 italic">Unassigned</span>}
+                      {((emp.extraBeforeToday ?? 0) > 0 || (emp.extraAfterToday ?? 0) > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => setShowExtraTime(emp)}
+                          title="Extra time given for today — click to view or change"
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400 hover:bg-amber-500/20"
+                        >
+                          <Clock className="w-3 h-3" />
+                          {[
+                            (emp.extraBeforeToday ?? 0) > 0 ? `+${emp.extraBeforeToday} min before` : null,
+                            (emp.extraAfterToday ?? 0) > 0 ? `+${emp.extraAfterToday} min after` : null,
+                          ].filter(Boolean).join(' · ')}
+                        </button>
+                      )}
+                    </div>
                   </td>
                   <td className="px-4 py-3 text-sm font-mono text-foreground">
                     {emp.clientVersion || <span className="text-muted-foreground/50 italic">Unknown</span>}
@@ -692,11 +727,21 @@ function UsersListInner() {
                             Device Specs
                           </Link>
                         </DropdownMenuItem>
+                        <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
+                          <Link href={`/live-stream?ids=${encodeURIComponent(emp.employeeId)}`}>
+                            <Video className="w-4 h-4 text-muted-foreground" />
+                            Live Stream / View
+                          </Link>
+                        </DropdownMenuItem>
                         <DropdownMenuItem onSelect={() => handleEdit(emp)} className="cursor-pointer gap-2.5 px-2.5 py-2">
                           <Pencil className="w-4 h-4 text-muted-foreground" />
                           Edit Details
                         </DropdownMenuItem>
-                        {!emp.faceEnrolled && (
+                        <DropdownMenuItem onSelect={() => setShowExtraTime(emp)} className="cursor-pointer gap-2.5 px-2.5 py-2">
+                          <Clock className="w-4 h-4 text-muted-foreground" />
+                          Give Extra Time…
+                        </DropdownMenuItem>
+                        {!emp.faceEnrolled ? (
                           <DropdownMenuItem
                             onSelect={() => setShowEnrollFace(emp)}
                             className="cursor-pointer gap-2.5 px-2.5 py-2"
@@ -704,6 +749,22 @@ function UsersListInner() {
                             <ScanFace className="w-4 h-4 text-muted-foreground" />
                             Enroll Face…
                           </DropdownMenuItem>
+                        ) : (
+                          <>
+                            <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
+                              <Link href={`/employees/face?employeeId=${emp.id}`}>
+                                <ScanFace className="w-4 h-4 text-muted-foreground" />
+                                Face Enrollment
+                              </Link>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onSelect={() => setShowDeleteFace(emp)}
+                              className="cursor-pointer gap-2.5 px-2.5 py-2 text-destructive focus:text-destructive focus:bg-destructive/10"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              Delete Face Images & Embeddings…
+                            </DropdownMenuItem>
+                          </>
                         )}
                         {!emp.hasUserLogin && (
                           <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
@@ -1289,6 +1350,58 @@ function UsersListInner() {
         open={showEnrollFace !== null}
         onOpenChange={(open) => { if (!open) setShowEnrollFace(null); }}
       />
+
+      <GiveExtraTimeDialog
+        employee={showExtraTime}
+        open={showExtraTime !== null}
+        onOpenChange={(open) => { if (!open) setShowExtraTime(null); }}
+      />
+
+      <Dialog
+        open={showDeleteFace !== null}
+        onOpenChange={(open) => {
+          if (!open && !deleteFaceMutation.isPending) setShowDeleteFace(null);
+        }}
+      >
+        <DialogContent className="bg-card sm:max-w-[440px]">
+          <DialogHeader>
+            <DialogTitle className="font-display">Delete face images and embeddings?</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 mt-2">
+            <p className="text-sm text-muted-foreground">
+              This permanently removes enrollment photos and face templates for{' '}
+              <span className="font-medium text-foreground">{showDeleteFace?.name}</span>. Soft-lock
+              will not unlock until you enroll again.
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={deleteFaceMutation.isPending}
+                onClick={() => setShowDeleteFace(null)}
+                className="flex-1 border border-border text-foreground py-2.5 rounded-lg text-sm font-medium hover:bg-muted disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!showDeleteFace || deleteFaceMutation.isPending}
+                onClick={() => {
+                  if (!showDeleteFace) return;
+                  deleteFaceMutation.mutate(showDeleteFace.id);
+                }}
+                className="flex-1 bg-destructive text-destructive-foreground py-2.5 rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {deleteFaceMutation.isPending ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+                Delete images & embeddings
+              </button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={showSecret !== null} onOpenChange={(open) => { if (!open) { setShowSecret(null); setSecretValue(''); setCopied(false); } }}>
         <DialogContent className="bg-card sm:max-w-[460px]">

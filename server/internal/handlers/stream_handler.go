@@ -102,6 +102,7 @@ type LiveStreamEmployee struct {
 	Streaming       bool   `json:"streaming"`
 	StreamAvailable bool   `json:"streamAvailable"`
 	ClientConnected bool   `json:"clientConnected"` // live-stream push signaling socket
+	HasWebcam       bool   `json:"hasWebcam"`
 }
 
 // ListEmployees handles GET /api/v1/live-stream/employees (JWTAuth).
@@ -174,6 +175,13 @@ func (h *StreamHandler) ListEmployees(c echo.Context) error {
 		if onlineOnly && !online {
 			continue
 		}
+		hasWebcam := false
+		for _, m := range snap.Monitors {
+			if strings.EqualFold(m.Name, "Webcam") || strings.Contains(strings.ToLower(m.Name), "camera") {
+				hasWebcam = true
+				break
+			}
+		}
 		row := LiveStreamEmployee{
 			EmployeeID:      e.EmployeeID,
 			Name:            e.Name,
@@ -183,6 +191,7 @@ func (h *StreamHandler) ListEmployees(c echo.Context) error {
 			Streaming:       snap.Streaming,
 			StreamAvailable: snap.StreamAvailable,
 			ClientConnected: snap.ClientConnected,
+			HasWebcam:       hasWebcam,
 		}
 		if limit > 0 && len(out) >= limit {
 			continue
@@ -385,6 +394,9 @@ func (h *StreamHandler) Push(c echo.Context) error {
 				payload := map[string]interface{}{"type": ev.Type}
 				if ev.Type == "select_monitor" {
 					payload["index"] = ev.MonitorIndex
+				}
+				if ev.Type == "net_stats" {
+					payload["lossPct"] = ev.LossPct
 				}
 				if err := write(payload); err != nil {
 					return

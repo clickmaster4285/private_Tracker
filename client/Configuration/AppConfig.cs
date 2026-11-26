@@ -76,6 +76,12 @@ public class AppConfig
     // Idle thresholds (A.4): when does "idle" start, and how often to poll the OS
     // idle source. The away threshold is reserved for A.8's status computation.
     public bool TaEnabled { get; init; } = true;
+    /// <summary>
+    /// How often the tracker re-pulls the employee's shift (ALPHA_TA_SCHEDULE_SYNC_SEC, 60–21600).
+    /// Short by default: the face lock and end-of-shift sign-out act on this cache, so a shift edit
+    /// on the web must reach the PC within minutes, not hours. The request is one small GET.
+    /// </summary>
+    public int ScheduleSyncSec { get; init; } = 300;
     public int IdleThresholdSeconds { get; init; } = 120;   // when does "idle" start
     public int IdleAwayThresholdSeconds { get; init; } = 600; // when does "away" start (A.8)
     public int IdlePollSeconds { get; init; } = 30;         // poll cadence
@@ -102,6 +108,12 @@ public class AppConfig
     /// Never kills shell / DLP / tracker. Default true.
     /// </summary>
     public bool FaceVerifyKillApps { get; init; } = true;
+    /// <summary>Face soft-lock only unlocks inside the employee's shift (ALPHA_FACE_SHIFT_GATE).</summary>
+    public bool FaceShiftGate { get; init; } = true;
+    /// <summary>Minutes before shift start that unlock is allowed (ALPHA_FACE_SHIFT_EARLY_MIN, 0–240).</summary>
+    public int FaceShiftEarlyMinutes { get; init; }
+    /// <summary>Sign the employee out of Windows when their shift ends (ALPHA_SHIFT_END_SIGNOUT).</summary>
+    public bool ShiftEndSignOut { get; init; } = true;
     /// <summary>
     /// ONNX IntraOp threads for soft-lock (default 2). InterOp is always 1.
     /// Caps CPU peg on weak dual/quad-core office PCs.
@@ -142,7 +154,9 @@ public class AppConfig
     /// Seconds between forced VP8 keyframes. Default 1. Do NOT set to 0 —
     /// all-I-frame encode starves the bitrate budget and looks blocky.
     /// </summary>
-    public int StreamKeyframeIntervalSec { get; init; } = 1;
+    public int StreamKeyframeIntervalSec { get; init; } = 3;
+    /// <summary>VP8 encoder threads; 0 = auto (cores - 1, max 4).</summary>
+    public int StreamEncodeThreads { get; init; } = 0;
     /// <summary>
     /// Minimum measured uplink (kbps) required before publishing. Below this
     /// the client skips publish and logs — avoids silent slideshow on thin links.
@@ -158,6 +172,65 @@ public class AppConfig
     /// exercised without NIC throttling. 0 = off. Never leave non-zero in fleet config.enc.
     /// </summary>
     public int StreamDebugSendDelayMs { get; init; } = 0;
+    /// <summary>Default stream capture target: "split" (half screen + half cam), "webcam", or "screen".</summary>
+    public string StreamDefaultSource { get; init; } = "split";
+
+    // ─── Shift Webcam Monitor ───
+    /// <summary>
+    /// When enabled, the employee's webcam stays on during their shift and feeds live view.
+    /// Default ON on Windows; off when ALPHA_WEBCAM_ENABLED=false.
+    /// </summary>
+    public bool WebcamEnabled { get; init; } = true;
+    public int WebcamFps { get; init; } = 15;
+    /// <summary>false (default) = webcam on for the whole shift, off outside it; true = on 24/7 while logged in.</summary>
+    public bool WebcamAlwaysOn { get; init; } = false;
+    /// <summary>Split view: webcam inset width as % of the frame (screen fills the rest).</summary>
+    public int StreamSplitCamPercent { get; init; } = 25;
+
+    // ─── ScreenGuard: phone-capture detection + P01 face session on the shift webcam ───
+    public bool ScreenGuardEnabled { get; init; } = true;
+    /// <summary>Frames analysed per second (CPU budget; the webcam itself runs at ALPHA_WEBCAM_FPS).</summary>
+    public double ScreenGuardFps { get; init; } = 2.0;
+    /// <summary>Also run the big COCO yolo11x phone detector (217 MB, slow on CPU).</summary>
+    public bool ScreenGuardCocoFallback { get; init; } = true;
+    public double ScreenGuardThreshold { get; init; } = 0.50;
+    /// <summary>Phones further than this from the webcam are ignored (cm, from the face size like the face lock). 0 = off.</summary>
+    public double ScreenGuardMaxDistanceCm { get; init; } = 70;
+    /// <summary>People / phones closer than this (cm) are ignored too. 0 = no near limit.</summary>
+    public double ScreenGuardMinDistanceCm { get; init; } = 50;
+    /// <summary>Lock when 2+ faces are within the detection distance at once.</summary>
+    public bool ScreenGuardLockOnMultipleFaces { get; init; } = true;
+    /// <summary>Lock when the face in front is not the logged-in employee (needs the login face templates).</summary>
+    public bool ScreenGuardLockOnUnknownPerson { get; init; } = true;
+    public int ScreenGuardStreakOn { get; init; } = 3;
+    public int ScreenGuardStreakOff { get; init; } = 3;
+    /// <summary>Seconds the phone must stay in capture position before alerting (converted to frames by real speed).</summary>
+    public double ScreenGuardAlertHoldSec { get; init; } = 0;
+    /// <summary>Phone pipeline runs only when the picture changes (16×12 grey cell diff ≥ this) — 0 = every frame.</summary>
+    public double ScreenGuardMotionThreshold { get; init; } = 0;
+    /// <summary>Run the phone pipeline at least this often even when nothing moves.</summary>
+    public double ScreenGuardIdleCaptureSec { get; init; } = 5.0;
+    /// <summary>Max share of time ScreenGuard computes (rest = idle) — keeps CPU for live stream + apps.</summary>
+    public double ScreenGuardMaxCpuDuty { get; init; } = 0.5;
+    public int ScreenGuardOpenCvThreads { get; init; } = 1;
+    /// <summary>On a capture alert lock the screen with a warning; only an admin can unlock (web).</summary>
+    public bool ScreenGuardLockOnAlert { get; init; } = true;
+    public double ScreenGuardSnapshotCooldownSec { get; init; } = 3.0;
+    public double ScreenGuardPrimaryMinHFrac { get; init; } = 0.14;
+    public double ScreenGuardAbsentGraceSec { get; init; } = 1.5;
+    public double ScreenGuardReidThreshold { get; init; } = 0.34;
+    public bool ScreenGuardRecordSession { get; init; }
+    public bool ScreenGuardSaveClips { get; init; } = true;
+    public bool ScreenGuardPoseOverlay { get; init; } = true;
+    public int ScreenGuardOrtThreads { get; init; } = 2;
+    /// <summary>No webcam frame for this long (shift ended / camera off) closes the session.</summary>
+    public int ScreenGuardSessionIdleSec { get; init; } = 60;
+    public int ScreenGuardLocalRetentionDays { get; init; } = 7;
+    public int ScreenGuardSyncPollSec { get; init; } = 15;
+    /// <summary>P01 = the logged-in employee's enrolled login face (face lock templates), not the first face seen.</summary>
+    public bool ScreenGuardUseLoginFace { get; init; } = true;
+    /// <summary>Cosine (buffalo_l 512-D) a webcam face needs vs the login templates to count as P01.</summary>
+    public double ScreenGuardLoginFaceThreshold { get; init; } = 0.45;
 
     // ─── Offline-first screenshots (capture local → sync upload) ───
     public bool ScreenshotEnabled { get; init; } = true;
@@ -218,6 +291,8 @@ public class AppConfig
             UpdateCheckIntervalSec = Math.Max(15, int.TryParse(GetEnv("ALPHA_UPDATE_CHECK_INTERVAL_SEC"), out var updSec) ? updSec : 60),
             UpdateAutoInstall = GetEnv("ALPHA_UPDATE_AUTO_INSTALL") is not ("0" or "false" or "False"),
             TaEnabled = GetEnv("ALPHA_TA_ENABLED") is not ("0" or "false" or "False"),
+            ScheduleSyncSec = int.TryParse(GetEnv("ALPHA_TA_SCHEDULE_SYNC_SEC"), out var schedSec)
+                ? Math.Clamp(schedSec, 60, 21600) : 300,
             IdleThresholdSeconds = Math.Max(10, int.TryParse(GetEnv("ALPHA_IDLE_THRESHOLD_SEC"), out var idleTh) ? idleTh : 120),
             IdleAwayThresholdSeconds = Math.Max(30, int.TryParse(GetEnv("ALPHA_IDLE_AWAY_THRESHOLD_SEC"), out var idleAway) ? idleAway : 600),
             IdlePollSeconds = Math.Max(5, int.TryParse(GetEnv("ALPHA_IDLE_POLL_SEC"), out var idlePoll) ? idlePoll : 30),
@@ -234,6 +309,10 @@ public class AppConfig
                     System.Globalization.CultureInfo.InvariantCulture, out var faceTh) ? faceTh : 0.8,
                 0.05, 0.99)),
             FaceVerifyKillApps = GetEnv("ALPHA_FACE_VERIFY_KILL_APPS") is not ("0" or "false" or "False"),
+            FaceShiftGate = GetEnv("ALPHA_FACE_SHIFT_GATE") is not ("0" or "false" or "False"),
+            ShiftEndSignOut = GetEnv("ALPHA_SHIFT_END_SIGNOUT") is not ("0" or "false" or "False"),
+            FaceShiftEarlyMinutes = int.TryParse(GetEnv("ALPHA_FACE_SHIFT_EARLY_MIN"), out var earlyMin)
+                ? Math.Clamp(earlyMin, 0, 240) : 0,
             FaceOrtThreads = Math.Clamp(
                 int.TryParse(GetEnv("ALPHA_FACE_ORT_THREADS"), out var faceOrtTh) ? faceOrtTh : 2,
                 1, Math.Max(1, Environment.ProcessorCount)),
@@ -253,10 +332,46 @@ public class AppConfig
             StreamFps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_FPS"), out var streamFps) ? streamFps : 12, 1, 30),
             StreamMaxWidth = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MAX_WIDTH"), out var streamW) ? streamW : 1920, 320, 1920),
             StreamMaxBitrateKbps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MAX_BITRATE_KBPS"), out var streamBr) ? streamBr : 12000, 500, 15000),
-            StreamKeyframeIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_KEYFRAME_INTERVAL_SEC"), out var streamKf) ? streamKf : 1, 1, 10),
+            StreamKeyframeIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_KEYFRAME_INTERVAL_SEC"), out var streamKf) ? streamKf : 3, 1, 10),
+            StreamEncodeThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_ENCODE_THREADS"), out var encThreads) ? encThreads : 0, 0, 8),
             StreamMinUplinkKbps = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_MIN_UPLINK_KBPS"), out var streamMinUp) ? streamMinUp : 300, 100, 15000),
             StreamVp8LagFrames = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_VP8_LAG_FRAMES"), out var streamLag) ? streamLag : 0, 0, 5),
             StreamDebugSendDelayMs = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_DEBUG_SEND_DELAY_MS"), out var streamDbgDelay) ? streamDbgDelay : 0, 0, 500),
+            StreamDefaultSource = (GetEnv("ALPHA_STREAM_DEFAULT_SOURCE") ?? "split").Trim().ToLowerInvariant(),
+            WebcamEnabled = GetEnv("ALPHA_WEBCAM_ENABLED") is not ("0" or "false" or "False"),
+            WebcamFps = Math.Clamp(int.TryParse(GetEnv("ALPHA_WEBCAM_FPS"), out var camFps) ? camFps : 15, 5, 30),
+            WebcamAlwaysOn = GetEnv("ALPHA_WEBCAM_ALWAYS_ON") is "1" or "true" or "True",
+            StreamSplitCamPercent = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_SPLIT_CAM_PERCENT"), out var camPct) ? camPct : 25, 10, 50),
+            ScreenGuardEnabled = GetEnv("ALPHA_SCREENGUARD_ENABLED") is not ("0" or "false" or "False"),
+            ScreenGuardFps = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_FPS"), 2.0), 0.2, 10.0),
+            // Handover parity: config.yaml use_coco_fallback: true (COCO phones + pose faces in the geometry).
+            ScreenGuardCocoFallback = GetEnv("ALPHA_SCREENGUARD_COCO_FALLBACK") is "1" or "true" or "True",
+            ScreenGuardThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_THRESHOLD"), 0.50), 0.05, 0.95),
+            ScreenGuardMaxDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_DISTANCE_CM"), 70), 0, 500),
+            ScreenGuardMinDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MIN_DISTANCE_CM"), 50), 0, 500),
+            ScreenGuardLockOnMultipleFaces = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES") is not ("0" or "false" or "False"),
+            ScreenGuardLockOnUnknownPerson = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_UNKNOWN_PERSON") is not ("0" or "false" or "False"),
+            ScreenGuardStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_ON"), out var sgOn) ? sgOn : 3, 1, 20),
+            ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 0), 0, 255),
+            ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),
+            ScreenGuardMaxCpuDuty = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_CPU_DUTY"), 0.5), 0.1, 1.0),
+            ScreenGuardLockOnAlert = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ALERT") is not ("0" or "false" or "False"),
+            ScreenGuardOpenCvThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_OPENCV_THREADS"), out var sgCv) ? sgCv : 1, 1, 8),
+            ScreenGuardAlertHoldSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ALERT_HOLD_SEC"), 0), 0, 30),
+            ScreenGuardStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_OFF"), out var sgOff) ? sgOff : 3, 1, 20),
+            ScreenGuardSnapshotCooldownSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_SNAPSHOT_COOLDOWN_SEC"), 3.0), 0.5, 600),
+            ScreenGuardPrimaryMinHFrac = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PRIMARY_MIN_H_FRAC"), 0.14), 0.02, 0.9),
+            ScreenGuardAbsentGraceSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ABSENT_GRACE_SEC"), 1.5), 0.2, 120),
+            ScreenGuardReidThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_REID_THRESHOLD"), 0.34), 0.1, 0.9),
+            ScreenGuardRecordSession = GetEnv("ALPHA_SCREENGUARD_RECORD_SESSION") is "1" or "true" or "True",
+            ScreenGuardSaveClips = GetEnv("ALPHA_SCREENGUARD_SAVE_CLIPS") is not ("0" or "false" or "False"),
+            ScreenGuardPoseOverlay = GetEnv("ALPHA_SCREENGUARD_POSE_OVERLAY") is not ("0" or "false" or "False"),
+            ScreenGuardOrtThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_ORT_THREADS"), out var sgThr) ? sgThr : 2, 1, 8),
+            ScreenGuardSessionIdleSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SESSION_IDLE_SEC"), out var sgIdle) ? sgIdle : 60, 10, 3600),
+            ScreenGuardLocalRetentionDays = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_LOCAL_RETENTION_DAYS"), out var sgRet) ? sgRet : 7, 1, 365),
+            ScreenGuardSyncPollSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SYNC_POLL_SEC"), out var sgPoll) ? sgPoll : 15, 5, 300),
+            ScreenGuardUseLoginFace = GetEnv("ALPHA_SCREENGUARD_USE_LOGIN_FACE") is not ("0" or "false" or "False"),
+            ScreenGuardLoginFaceThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_LOGIN_FACE_THRESHOLD"), 0.45), 0.2, 0.9),
             ScreenshotEnabled = GetEnv("ALPHA_SCREENSHOT_ENABLED") is not ("0" or "false" or "False"),
             ScreenshotIntervalSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENSHOT_INTERVAL_SEC"), out var ssInt) ? ssInt : 30, 10, 600),
             ScreenshotMaxWidth = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENSHOT_MAX_WIDTH"), out var ssW) ? ssW : 1280, 320, 1920),
@@ -270,6 +385,10 @@ public class AppConfig
             WsReconnectBaseSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_WS_RECONNECT_BASE_SEC"), out var wsRecon) ? wsRecon : 2, 1, 60),
         };
     }
+
+    private static double ParseDouble(string? value, double fallback) =>
+        double.TryParse(value, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : fallback;
 
     private static bool IsEnvTruthy(string? value) =>
         value is not null &&

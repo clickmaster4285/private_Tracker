@@ -2,5 +2,6 @@
 opencv-python-headless>=4.10,<5
 numpy>=1.26,<3
 requests>=2.31,<3
-# Required only when FACE_ADAFACE_ONNX is set (AdaFace IR-50 embeddings).
-onnxruntime>=1.16,<2
+# GPU. Same rule as camera_worker: the CPU package "onnxruntime" must not be installed here.
+# Pascal (Quadro P4000): onnxruntime-directml. Newer NVIDIA: onnxruntime-gpu.
+onnxruntime-directml>=1.17,<2

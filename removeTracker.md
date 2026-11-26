@@ -273,13 +273,13 @@ Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\D
 
 ### How to read results
 
-| Symptom | Likely cause | Action |
-|--------|---------------|--------|
-| Hosts / sites work; apps blocked; Effective AppLocker NotConfigured | AppID stale in-memory policy | Reboot (§C step 5) |
-| Error 1260 on `unins000` / Apps & features | Inno runs from TEMP under Exe Enforce | Clear AppLocker first, then `unins000` from Program Files |
-| `netsh` / `schtasks` / `reg` / `ipconfig` Error 1260 | Same Exe Enforce (SYSTEM-only tools under product lockdown) | Use COM/registry cmdlets (§B); purge + reboot |
-| Effective Exe still `Enabled` after local clear | Domain GPO / other AppLocker source | `gpresult`; remove domain policy |
-| WDAC `SIPolicy.p7b` / CiPolicies present + CI events | Not this product’s AppLocker | Org WDAC — out of Alpha AI Tracker scope |
+| Symptom                                                             | Likely cause                                                | Action                                                      |
+| ------------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------- |
+| Hosts / sites work; apps blocked; Effective AppLocker NotConfigured | AppID stale in-memory policy                                | Reboot (§C step 5)                                         |
+| Error 1260 on `unins000` / Apps & features                        | Inno runs from TEMP under Exe Enforce                       | Clear AppLocker first, then `unins000` from Program Files |
+| `netsh` / `schtasks` / `reg` / `ipconfig` Error 1260        | Same Exe Enforce (SYSTEM-only tools under product lockdown) | Use COM/registry cmdlets (§B); purge + reboot              |
+| Effective Exe still `Enabled` after local clear                   | Domain GPO / other AppLocker source                         | `gpresult`; remove domain policy                          |
+| WDAC `SIPolicy.p7b` / CiPolicies present + CI events              | Not this product’s AppLocker                               | Org WDAC — out of Alpha AI Tracker scope                   |
 
 ---
 

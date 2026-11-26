@@ -1,7 +1,857 @@
 # Alpha AI Tracker — Project Map
 
-> **Last audited:** 2026-11-17
+> **Last audited:** 2026-11-19
 > **Changelog:**
+>
+> - 2026-11-26: **No shift = PC stays locked: "Go to HR and update your shift" (client).** Before,
+>   an employee with no shift was let in on purpose (`no_schedule` → allowed). Now the face lock
+>   (`FaceVerifyController.WaitForShiftWindowAsync`) never unlocks without a shift. A server 404
+>   on `/schedules/me` ("No active schedule assigned") shows "No shift assigned — PC locked / No
+>   shift is assigned to you. Go to HR and update your shift." A shift that can't be loaded at all
+>   after ~60 s shows the same message. It re-checks every 5 s and unlocks once HR assigns a shift
+>   (the `policy_changed` push gets the new shift to the PC within seconds). The post-login policy
+>   screen (`PolicyGate`, now given the employee id) also stays up with that message after blocking
+>   is verified, when the employee has no shift. `ShiftSource.Result.NoShift` = confirmed no shift
+>   (service `ShiftStore` noShift, or the tracker's new `app_status` key `ta_no_shift_employee`).
+>   `ScheduleCacheService` used to ignore 404 and keep the old cached shift; it now writes that
+>   key, and a later successful pull clears it. `ShiftUnlockGate.Evaluate` is unchanged, so
+>   `ShiftEndEnforcer` and the webcam keep their old rules. Switch: `ALPHA_FACE_SHIFT_GATE=false`
+>   turns the whole shift gate off. Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>
+> - 2026-11-26: **Fix: camera gate opened a shared PC for the wrong employee (4.0.2, DlpService).**
+>   PC TEAM (test1 = EMP-10012, test2 = EMP-10013, test4 = EMP-10014): EMP-10014 was never seen
+>   but had internet. `CameraGateWorker` asked the server with `DlpConfig.DeviceToken`, which is the
+>   newest tracker token on the PC (`TrackerTokenProbe.TryReadNewest`) — a coworker who had been
+>   seen. Now the gate asks about the **active console user only** (`ActiveEmployeeProbe`: WTS
+>   active session → ProfileList → that profile's tracker login + its own device token) and an
+>   answer opens only for the employee it was granted to (`CameraGateState.IsOpenFor`). A user switch
+>   closes the gate within ~3 s (local check every 3 s). Nobody active / no tracker login / **404 →
+>   closed** (404 no longer opens). With `ALPHA_DLP_CAMERA_GATE` on, network lockdown is always applied
+>   (`CameraGateState.WantLockdown`): closed = server only, open = allowlist only — published
+>   lockdown off or an admin pause no longer gives full internet. Note: an employee with **no shift**
+>   stays server-only (`no_shift`) even when seen — assign a shift. Tests `CameraGateStateTests`.
+>   Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>> - 2026-11-26: **NVR address change restarts live view (server + web).** Saving a new host,
+>   username, or password closed nothing, so an open preview or control-room tile kept the RTSP
+>   pull (and its FFmpeg process) to the old recorder. `UpdateNVR` now drops that NVR's relays
+>   immediately; the tile reconnects within about a second and the next pull reads the saved
+>   address. Restart API.
+>
+> - 2026-11-26: **Server video and face models stay on the NVIDIA GPU.** H.265 live view was
+>   `libx264` (CPU). It is now NVDEC + `h264_nvenc`. Face/camera workers no longer fall back to
+>   the CPU provider, and they no longer size the ONNX thread pool to every core. This host is a
+>   Quadro P4000 (Pascal): FFmpeg 8.1+ Windows builds need driver 610, which Pascal cannot use, so
+>   `CCTV_FFMPEG_PATH` is FFmpeg 7.1.1 (NVENC on the 580 driver). Recognition uses DirectML on that card
+>   (`onnxruntime-directml`); a Turing-or-newer GPU uses `onnxruntime-gpu` instead. Restart API.
+>
+> - 2026-11-26: **Camera Attendance + internet gate until a CCTV camera sees the employee (server +
+> camera_worker + web + DlpService).**
+>
+> **camera_worker (new process).** `server/camera_worker/worker.py` is separate from face_worker and
+> runs on the API host's GPU (`onnxruntime-gpu`, `CAMERA_WORKER_ORT_PROVIDERS`).
+> - Reads **every** CCTV camera with one FFmpeg per camera: GPU decode, `fps=2`, full-res MJPEG pipe.
+>   Raw 4K frames overflowed the pipe and the NVR reset RTSP after ~60 s.
+> - Recognises faces with face_worker's own `embed.py`: SCRFD det_10g at `CAMERA_DET_SIZE` 1280 →
+>   LMEDS align → w600k_r50, against every active Enroll Face template.
+> - A match needs: `CAMERA_MATCH_THRESHOLD` 0.45, `CAMERA_MATCH_MARGIN` 0.05 over the next
+>   employee, face ≥ `CAMERA_MIN_FACE_PX` 40, and `CAMERA_CONFIRM_HITS` 2 hits within 10 s on one
+>   camera.
+> - Snapshot JPEG; FFmpeg errors are scrubbed of RTSP passwords.
+> - `embed.py` gains `FACE_ORT_PROVIDERS` (default CPU = face_worker unchanged).
+>
+> **Server.**
+> - Migration **086** `camera_attendance_events`. `work_date` = the shift work date, so night shifts
+>   are one record.
+> - Internal `X-Camera-Worker-Key` (`CAMERA_WORKER_API_KEY`) routes:
+>   `GET /internal/camera-worker/config` (cameras with login, main preferred over sub),
+>   `/templates` (decrypted embeddings, ETag/304), `POST /detections` (multipart; dedup
+>   `CAMERA_ATTENDANCE_DEDUP_SEC` 60 per employee+camera) and `/heartbeat` (in memory).
+> - DeviceAuth `GET /camera-attendance/me/gate` → `{required, allowed, reason, windowStart/End,
+>   seenAt, cameraName}`. Open = a detection inside the current shift window (`workWindow` /
+>   `workDateFor`, so once per shift). Reasons: `seen` | `not_seen` | `no_face` | `no_shift` |
+>   `disabled`. No manual unlock exists; `CAMERA_ATTENDANCE_GATE_ENABLED=false` is the fleet-wide
+>   kill switch.
+> - A detection pokes only that employee's PC: `ws.Hub.NotifyEmployee` → `policy_changed`.
+> - JWT + server-side `AccessChecker` `camera-attendance`: `GET /camera-attendance` (one row per
+>   employee per work date), `/summary` (counts + worker/camera state), `/events`,
+>   `/events/:id/snapshot`.
+> - RBAC submodule `camera-attendance` under Time & Attendance.
+>
+> **Web.** `/camera-attendance` (sidebar Time & Attendance → Camera Attendance):
+> - Tiles, a worker online/GPU/cameras strip, and a gate banner.
+> - Day list with infinite scroll and URL `preset` / `status` / `employee` filters.
+> - Per-employee detections dialog with snapshots.
+>
+> **DlpService.**
+> - New `CameraGateWorker` polls the gate every 15 s while closed, `ALPHA_DLP_CAMERA_GATE_POLL_SEC`
+>   (60) while open, and at once on `RequestPolicyPull`.
+> - `CameraGateState` is persisted in `dlp\camera_gate.json` and is closed when unknown. It
+>   self-closes at `windowEnd` and on a login change.
+> - While closed, `EnforceWorker` applies `LockdownNetworkEnforcer.Apply(serverOnly: true)`: only
+>   the management server + DHCP/NDP + protective DNS. No allowlist hosts and no update/CRL hosts.
+>   This even overrides lockdown off or an admin pause, and TCP-kills open web sockets.
+> - A 404 from an older API opens the gate, so a PC is never stranded by version skew.
+> - Local switch `ALPHA_DLP_CAMERA_GATE` (true, seeded by `EnvBootstrap`). The tracker needs no
+>   change because it already forwards `policy_changed`.
+>
+> **Verified.**
+> - `go build`/`go vet`; `dotnet build` DlpService 0/0; `dotnet test` 201/201; `npx tsc --noEmit`.
+> - Test API on :8099: 086 applied; config returned 14 lab cameras; templates returned 5
+>   employees / 38 vectors; heartbeat and summary returned 12/14 streaming (18/19 unreachable on
+>   the NVR); key 401.
+> - Offline recognition: an enrolled face shrunk to a CCTV-like ~70 px in 1080p matched at
+>   0.74–0.95.
+> - Reader soak: 10 reachable 4K HEVC cameras for 120 s at ~2 fps each, with one self-healed
+>   reset. With raw frames, every stream had reset at ~60 s. Cost: ~0.3–0.55 core per FFmpeg plus
+>   ~3.8 cores of JPEG decode for 10 cameras.
+> - Sub streams (640×360) gave 8–24 px faces, so the worker uses main.
+> - Not yet verified: a live detection on the lab cameras (no enrolled employee was in view) and
+>   the gate on an installed PC.
+>
+> **Deploy.** Restart API (**086**); `pip install -r server/camera_worker/requirements.txt` +
+> `python worker.py` on the GPU host; rebuild Windows Setup.
+>
+> - 2026-11-26: **face_worker calls the API directly, not via nginx HTTPS (server).** Enrollment jobs
+> stayed pending: `worker.py` used `ALPHA_SERVER_URL=https://192.168.88.35` (nginx, mkcert cert) and
+> Python `requests` (certifi, not the Windows store) failed `CERTIFICATE_VERIFY_FAILED` on `…/lease`.
+> New `FACE_WORKER_API_URL` (wins over `ALPHA_SERVER_URL`; `.env` = `http://192.168.88.35:8000`) and
+> optional `FACE_WORKER_CA_FILE` (or `REQUESTS_CA_BUNDLE`) for an https base. Verify is never off.
+> Restart `python worker.py`; retry stuck enrollments.
+>
+> - 2026-11-25: **CCTV forms simplified + bulk camera add (server + web).** NVR form = site, name, host,
+> username, password, notes. The server always uses RTSP port **554 over TCP**; vendor is no longer typed — on
+> save/Test the server detects the URL style by probing channel 1 (Hikvision → Dahua → Uniview; stops at once on an
+> unreachable host or rejected login so the NVR account is not locked) and stores it in `cctv_nvrs.vendor`.
+> Camera form: **Bulk** (NVR, stream, channel from–to → cameras named "<NVR> · Ch N", existing channels skipped;
+> new JWT `POST /cctv/cameras/bulk` → `{created, skipped, channels}`) or **Single** (name + channel). Every camera
+> uses its NVR's login and is always checked. Removed: NVR vendor/ports/channel count/transport/enabled/generic
+> path template, camera custom URL/own login/enabled, and Scan channels (`POST /cctv/nvrs/:id/scan`). Migration
+> **085** drops those columns (lab DB had one Hikvision NVR on defaults — nothing lost). Live-checked on the lab
+> NVR: detection, bulk 1–6 (5–6 created, 1–4 skipped), single add, 409 duplicate, live video ~12 fps. Restart API (**085**).
+>
+> - 2026-11-25: **H.265 cameras play in the browser + camera preview on /cctv (server + web).** Lab NVR
+> cameras 6–9 are H.265 on main and sub, so `POST /cctv/cameras/:id/live` returned 502 ("unsupported video codec
+> H265"). The relay now falls back to FFmpeg (`internal/cctvstream/transcode.go`): RTSP/TCP in → H.264 baseline
+> Annex-B (≤ `CCTV_TRANSCODE_MAX_WIDTH` 1280, `CCTV_TRANSCODE_KBPS` 2000, keyframe ~2 s, SPS/PPS repeated, AUDs) →
+> packetized to the same shared WebRTC track; one FFmpeg per watched camera, killed with the relay. Order:
+> H.264 main passthrough → H.264 sub passthrough → FFmpeg on main. `CCTV_FFMPEG_PATH` (empty = PATH, "off" =
+> disabled), `CCTV_TRANSCODE_ENCODER` (libx264 | h264_nvenc | h264_qsv | h264_amf). Live-checked on cameras
+> 6/7/8/9: H.264 delivered, connected, ~12 fps, first picture ~7.7 s (the camera's keyframe interval). Web
+> `/cctv` camera rows gain an eye **Preview** button (dialog with the live tile). FFmpeg must be installed on
+> the API host. Restart API.
+>
+> - 2026-11-25: **Control Room + live CCTV video + login landing fix (server + web).** New full-screen
+> `/control-room` (route group `(control-room)`, no sidebar) showing every online PC (screen + webcam via the
+> existing live-stream tiles) and every enabled CCTV camera, all selected by default; the URL only records what
+> was switched off (`off`, `offcam`), plus `per` (4/9/16/25 tiles per page) and `p`. Entered from a toggle in the
+> centre of the top bar (shows seats taken, e.g. 1/2); the same toggle exits. RBAC submodule `control-room`
+> (Monitoring) — seeded, granted per role on `/roles`; enforced server-side (`AccessChecker`). **Seats:**
+> `CONTROL_ROOM_MAX_VIEWERS` (2), in memory (single API process); JWT `POST /control-room/sessions` (201 /
+> 403 / 409 full), `…/:id/heartbeat` every 5 s (410 `{reason}`: `admin_priority` | `opened_elsewhere` |
+> `expired`), `…/:id/leave` (sendBeacon on tab close), `GET /control-room/status`. An admin entering a full
+> room takes the seat of the non-admin who has watched longest; a user arriving at a full room is refused;
+> seats expire 30 s without a heartbeat; a second tab of the same user replaces the first. **Live cameras:**
+> new `internal/cctvstream` — one RTSP pull per camera (TCP interleaved, `rtspprobe.OpenStream`:
+> DESCRIBE/SETUP/PLAY, keepalive) shared by every viewer, fanned out over WebRTC with the SFU's ICE/NAT
+> config (`SFU.NewPeerConnection`); SPS/PPS from the SDP are injected before keyframes; H.264 only (an H.265
+> main stream falls back to the sub stream); relay stops 15 s after its last viewer. Non-trickle JWT
+> `POST /cctv/cameras/:id/live {sdp}` → `{sessionId, sdp}`, `POST /cctv/live/:sessionId/close`,
+> `GET /cctv/live/config`; needs `control-room` or `cctv`. Caps `CCTV_LIVE_MAX_CAMERAS` (64),
+> `CCTV_LIVE_MAX_VIEWERS_PER_CAMERA` (8). **Login fix:** login always went to `/dashboard`, so roles without
+> Dashboard landed on `/unauthorized`. New `getLandingPath` (AppSidebar.tsx): non-admin with `control-room` →
+> control room; else allowed `?redirect=`; else dashboard; else first allowed sidebar page; else profile. Used by
+> login, `/` and the access-denied button. The system admin still lands on the dashboard. Restart API.
+>
+> - 2026-11-25: **New CCTV module — sites → NVRs → cameras over RTSP from the server (server + web).**
+> Migration **084** `cctv_sites` / `cctv_nvrs` / `cctv_cameras` (soft delete cascades site → NVRs → cameras;
+> unique site name, unique `(nvr, channel, stream)`). NVR vendor templates: Hikvision `/Streaming/Channels/101`,
+> Dahua `/cam/realmonitor?channel=1&subtype=0`, Uniview `/unicast/c1/s0/live`, Generic path template
+> (`{channel}` `{channel2}` `{subtype}` `{streamno}` `{stream}`); a camera may use its own full RTSP URL
+> (user:pass in it is moved into the credentials) and its own login. Passwords AES-GCM sealed
+> (`CCTV_CREDENTIAL_KEY`, else JWT_SECRET), never returned — URLs come back as `user:****@`. New
+> dependency-free `internal/rtspprobe` (OPTIONS + DESCRIBE, Basic/Digest, SDP → codec). JWT `/cctv/*`:
+> summary, sites/nvrs/cameras CRUD, `POST /nvrs/:id/test`, `POST /nvrs/:id/scan` (probes channels 1..N, adds a
+> camera per streaming channel; stops after channel 1 rejects the password so the NVR account is not locked),
+> `POST /cameras/:id/test`. Background sweep every `CCTV_HEALTH_INTERVAL_SEC` (300; 0 = off): NVRs in parallel
+> (`CCTV_PROBE_CONCURRENCY`), each NVR's cameras one at a time, skips the rest once NVR credentials fail.
+> RBAC module `cctv-module` / submodule `cctv`; web `/cctv` (sidebar Monitoring → CCTV). No live video yet
+> (config + health only). Restart API (**084**).
+>
+> - 2026-11-25: **ScreenGuard alerts carry a desktop screenshot next to the camera image (client + server + web).**
+> On CAPTURE_ALERT / PERSON_ALERT the tracker grabs the primary monitor (`ScreenCaptureService.CaptureStill(1600)`,
+> JPEG q75) **before** the lock window is launched, queues it as `pending\<id>.screen.jpg` and uploads it as the
+> multipart part `screen` (best effort — an invalid / oversized screen is dropped, never fails the alert).
+> `ScreenCaptureService` is resolved lazily (it depends on `ScreenGuardService` → DI cycle). Server: migration
+> **083** `screen_guard_events.screen_rel_path/screen_bytes` (`{id}_screen.jpg` in `SCREEN_GUARD_MEDIA_DIR`), events
+> and locks expose `hasScreen`, new JWT `GET /screen-guard/events/:id/screen`. Web `/screen-guard`: alert cards,
+> Locked-PC cards and both dialogs show **Camera | Screen** side by side. Restart API (**083**) before PCs get the
+> build; rebuild Windows Setup.
+>
+> - 2026-11-25: **Windows installer trusts the nginx HTTPS root CA silently (3.0.46, installer).** Client PCs
+> failed login with "The SSL connection could not be established": nginx serves a mkcert certificate and only the
+> dev PC trusted the mkcert CA (the 2.0.3 `InstallOrgTlsCa` step was removed on 2026-11-14). New
+> `publish/ensure-tls-ca.sh` (run by `build-installer.sh`) bakes the **public** `rootCA.pem` into
+> `publish/windows/tls/` — `ALPHA_TLS_CA_FILE` (env / `client/.env`), else `client/certs/rootCA.pem`, else the
+> mkcert CAROOT; refuses any file with a PRIVATE KEY; fails the bake when `ALPHA_SERVER_URL` is `https://` and no CA
+> is found (`ALPHA_TLS_CA_FILE=none` for a publicly trusted cert). Inno `InstallOrgTlsCa` (ssPostInstall, before the
+> DLP service starts) runs `certutil -f -addstore Root {app}\tls\rootCA.pem` (LocalMachine, so tracker + SYSTEM
+> service both trust it): silent on success; on failure writes `{app}\tls\ca_install.log` and shows a MsgBox even
+> under `/VERYSILENT /SUPPRESSMSGBOXES` — except when setup runs as SYSTEM (silent auto-update, session 0), where it
+> only logs. Failure does not abort setup. Installer-Parity: rebuild Windows Setup. PCs that already cannot reach the
+> HTTPS server cannot auto-update to this build — reinstall them once (or run certutil by hand).
+>
+> - 2026-11-24: **ScreenGuard speed-up, no logic change (3.0.45, client).** Person locks waited for the phone models
+> every frame (~4 s/check on the lab PC → ~12–25 s to lock). `ScreenGuardOptions.AsyncCapture` (tracker only): the
+> phone pipeline (`DetectAndClassify`) runs on a background task on a copy of the frame; the face / identity / person
+> rules run on every webcam frame (~0.5 s). Same rules: the capture streak advances once per phone result, the alert
+> snapshot / CAPTURE_ALERT only on a fresh result, the phone check rests capMs × (1/duty − 1) after each run
+> (`MAX_CPU_DUTY`), between results the last phone result is only drawn. Pose now runs next to Stage 1 (separate
+> ORT sessions). CLI stays synchronous (parity: identical faces / phones / outcomes / p); new
+> `ALPHA_SCREENGUARD_CLI_REALTIME=1` (+ `…_CLI_ASYNC=0`) for timing. Dev PC: phone check 5.4 → 4.2 s (pose in
+> parallel); two-face lock 14.3 s → 1.2 s after the 2nd face appears; capture alert still fires (3 phone results).
+>
+> - 2026-11-24: **Fix: ScreenGuard login-face model never downloaded on PCs without the face lock (3.0.44, client).**
+> Lab PC on 3.0.43 logged `identity: none` and never locked for another person: `FaceApiClient.DownloadModelPackageAsync`
+> wrote `face\models\w600k_r50.onnx.tmp` before creating the folder (`DirectoryNotFoundException`, the face lock had
+> never run there to create it), so no recognizer → nobody tracked → no `unknown_person`. Folder is now created first
+> (also `FacePaths.EnsureDirectories()` in ScreenGuard); with the model missing the session retries after 2 min
+> (30 min when only the enrolment is missing). Migration 082 confirmed applied on the API DB.
+>
+> - 2026-11-24: **ScreenGuard tracks only the admin-enrolled employee, shown by name (3.0.43, client + web).**
+> `ScreenGuardService.LoadLoginTemplatesAsync` now gets the employee's admin-enrolled face from the server (DeviceAuth
+> `GET /face-profiles/me/embeddings`, buffalo_l 512-D) and downloads the face lock's `w600k_r50.onnx` from
+> `/face-models/packages/buffalo-l-rec` when missing — the face lock no longer has to be enabled on the PC. Server
+> answer wins (0 embeddings = not enrolled); offline → face lock `biometric.db` → ScreenGuard's DPAPI copy
+> (`screenguardace_<emp>.bin`). With `ALPHA_SCREENGUARD_USE_LOGIN_FACE=true` the first-face fallback is gone
+> (`SgPrimaryFaceTracker.RequireLoginFace`): no face data → nobody is tracked (`identity_source=none`, status
+> "NO FACE DATA"; the session re-fetches every 30 min). The tracked person's label/person_id is the employee's
+> **name** (not "P01"), overlay `Name ~61cm | 00m05s` (no "[PRIMARY]"). Web: "Employee in front / returned / away".
+>
+> - 2026-11-24: **ScreenGuard detection area 50–70 cm (3.0.43, client).** Replaces the 130 cm limit:
+> `ALPHA_SCREENGUARD_MIN_DISTANCE_CM=50` / `ALPHA_SCREENGUARD_MAX_DISTANCE_CM=70` (0 = that end unlimited). Distance uses
+> the face lock's own scale (`SgDistance.FaceFracToCm`: face height ÷ picture height 0.25 = 70 cm, 0.48 = 50 cm,
+> linear between, 1/d outside), always measured on the YuNet box. Outside the area things are **removed, not
+> labelled**: YuNet faces are filtered before the tracker (no box, no presence, no P01, no person alert); in
+> `DetectAndClassify` phones whose holder face (nearest within 4 face-heights, measured with all faces) is outside
+> the area are dropped (with no face near the phone only the far end applies, by phone size), out-of-area faces are
+> dropped from Stage 2/3 and pose skeletons stay only when their head is in a kept face. Every face box on the live
+> view / snapshots shows `~NNcm`. Stats `farIgnored` = phones removed, plus `minDistanceCm`. Lab (same face at 6
+> sizes): 32 / 48 cm removed, 61 / 66 cm kept with its phone, ~80 cm+ removed with its phone.
+>
+> - 2026-11-24: **ScreenGuard person lock: 2+ faces / not the employee (3.0.42, client + server + web).**
+> `SgEngine.CheckPersons` (every frame, face branch): faces within `ALPHA_SCREENGUARD_MAX_DISTANCE_CM` (same face-size
+> distance, YuNet conf ≥ 0.6). **multiple_persons** = 2+ such faces; **unknown_person** = only with login-face
+> identity (`identity_source=login_face`): a near face whose cosine to the employee's login templates is below
+> `LOGIN_FACE_THRESHOLD` while the employee is not in view. `STREAK_ON` frames in a row → new event **PERSON_ALERT**
+> (payload `reason`, `face_count`, annotated JPEG); fires once, re-arms when it clears. The tracker locks on it like a
+> capture (`lock.json` `reason`), lock screen title "MORE THAN ONE PERSON DETECTED" / "UNAUTHORISED PERSON DETECTED".
+> Switches `ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES` / `…_LOCK_ON_UNKNOWN_PERSON` (default true). **Server:**
+> migration **082** adds `PERSON_ALERT` to the event type check and `screen_guard_locks.reason`
+> (capture | multiple_persons | unknown_person); PERSON_ALERT with `payload.lock` creates the lock. **Web:** alerts
+> view includes person alerts (badge = reason), Locked PCs shows the reason. Lab: two-face composite → one
+> PERSON_ALERT on frame 3, none with one face. ⚠️ Restart the API (082) **before** PCs get 3.0.42, otherwise
+> PERSON_ALERT uploads are rejected and those locks never reach the web. unknown_person needs the face lock's
+> `w600k_r50.onnx` + enrolled templates in that Windows profile (lab PC has none → first_face, rule inactive).
+>
+> - 2026-11-24: **ScreenGuard detection distance limit (client).** New `ALPHA_SCREENGUARD_MAX_DISTANCE_CM`
+> (default **130**, 0 = off; `.env` + `.env.example`). Same method as the face lock's 50–70 cm band: the phone's holder
+> is the face nearest the phone (≤ 4 face-heights away) and its distance = 100 cm × 0.175 ÷ (face height ÷ frame
+> height) (0.175 = the face lock's 0.25 ≈ 70 cm); with no face near the phone its long side is used, biased to
+> "near". A phone further than the limit gets outcome `SAFE` / tag `FAR ~153cm` (shown on the live view and
+> snapshots), skips Stage 2/3 and can never alert or lock. Event stats add `farIgnored` + `maxDistanceCm`. Check on
+> the 14 reference images at 130 cm: all 8 close-up captures unchanged; one street photo of a person seen from
+> behind (phone at the ear) went from ear-call safe to `FAR ~153cm`. Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-24: **Unlock screen shows the role, not the admin's name (3.0.42, client).** "Unlocked by the
+> administrator at HH:mm" (bold) replaces "Unlocked by <name>"; the server still records who unlocked. The note label is sized to its wrapped text
+> (TextRenderer.MeasureText) instead of a fixed 300 px, so there is no big gap above / below it. Lab-tested.
+>
+> - 2026-11-24: **Lock screen polish + re-lock from the unlock message (3.0.41, client).** Siren / forced
+> volume removed (`ScreenGuardAlarm` deleted; 3.0.40 shipped it). Warning now "breathes": a 40 ms timer fades the
+> background dark ↔ bright red and the title white ↔ amber with a cosine ease (1.6 s cycle, double-buffered) instead
+> of a hard 400 ms toggle. "Ref:" line removed (time stays bold, no employee id). Unlock message: heading
+> "MESSAGE FROM YOUR ADMINISTRATOR", note in 30 pt bold (24 pt if > 160 chars), no dark box behind it. While the
+> message is shown a 300 ms watch re-locks in place when the tracker writes a new `lock.json` (phone captured
+> again — alerts repeat every snapshot cooldown while the phone stays up), instead of waiting for OK. Lab-tested:
+> lock → pulse (R 96→196→96) → message → re-lock → unlock → exit.
+>
+> - 2026-11-24: **Admin unlock note actually reaches the employee + louder lock screen (3.0.39, web + client + server).**
+> Root cause of "note never shown": `screenGuardApi.unlock` passed `body: JSON.stringify({note})` and `request()`
+> stringifies again, so the API got a JSON string, `c.Bind` failed silently and every `unlock_note` was saved empty
+> (locks 1–5). Web now passes the object (same double-encode fixed in geofence create/update); server `Unlock`
+> returns 400 on a bad body instead of storing ''. Web dialog: "Message to the employee" box (500 chars, counter).
+> Lock screen (`ScreenGuardLockHost`): background flashes dark/bright red and the title white/amber every 400 ms
+> (~1.25 Hz, under 3 Hz); employee id removed; "Locked at HH:mm:ss · date" in bold; new `ScreenGuardAlarm` plays a
+> looping generated siren and forces the default speaker to 100 % / unmuted (Core Audio IAudioEndpointVolume,
+> re-asserted every ~1.2 s), restoring the employee's volume + mute when the lock ends. Lab-tested on the dev PC.
+> Rebuild Windows Setup; restart API for the 400 hardening (optional — the web fix alone saves notes).
+>
+> - 2026-11-24: **ScreenGuard Stage 1 v2 model + COCO fallback off (3.0.36, client + server model).**
+> Lab PC (i5-6500, 3.0.34) measured 2.5 s per phone check and one check every ~5 s (`MAX_CPU_DUTY` 0.5),
+> so a capture locked only after ~15 s; yolo11x (COCO) was ~1.7 s of each check. Server
+> `phone_worker/screenguard/models/onnx/stage1_yolo_best.onnx` is now the export of
+> `stage1_yolo_v2_640_best.pt` (YOLO26x 640, classes face/phone, ONNX `[1,6,8400]` - same decoder; old file kept
+> as `stage1_yolo_v1_best.onnx.bak`). Client: `ALPHA_SCREENGUARD_COCO_FALLBACK` default **false** (`.env` too);
+> yolo11x is loaded only when the fallback is on and a stale copy is deleted; models are re-checked every **1 h**
+> (was 12 h) and a changed file closes the session so the next frame reloads it. 14-image check (COCO off): same
+> faces/phones on all, same outcomes on 13; one phone-at-ear image went SAFE → CAPTURE 0.90 (the taller v2 box
+> misses the ear-call rule). v2 alone is ~2× slower than v1 alone. Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **Admin unlock note shown to the employee (3.0.35, client + server).** DeviceAuth
+> `GET /screen-guard/lock/:eventId` now returns `unlockNote` (+ `unlockedBy` name). On `unlocked` the tracker writes
+> `screenguard\unlock_message.json`, deletes `lock.json` and (re)launches `--screenguard-lock`; the red lock screen
+> turns into a green "This PC has been unlocked — Unlocked by … — Message from your administrator: …" screen with
+> **OK** (auto-close 30 s without a note, 10 min with one); also opens message-only when the lock window was not
+> running. Server self-heal: `GetLockByEvent` creates a missing lock row from a stored `CAPTURE_ALERT` with
+> `payload.lock=true` (alert stored by an older API build). Lab-tested both paths.
+>
+> - 2026-11-23: **ScreenGuard phone detection = exact handover logic (3.0.34, client).** Defaults restored to
+> `config.yaml` / `engine.py`: `ALPHA_SCREENGUARD_COCO_FALLBACK=true` (COCO yolo11x class 67 phones merged at IoU
+> < 0.35 **and** pose head-boxes merged into the face geometry used by Stage 2/3), phone pipeline on every frame
+> (`ALPHA_SCREENGUARD_MOTION_THRESHOLD=0`), alert = `STREAK_ON` (3) consecutive frames ≥ 0.50
+> (`ALPHA_SCREENGUARD_ALERT_HOLD_SEC=0`; >0 re-enables the time-based hold). Parity vs Python ONNX (COCO on, 14 images):
+> 0 field mismatches, outcomes 14/14, Δp 0.000000; alert timing identical ([F,F,T,T]). Kept (no logic change): ORT
+> no-spin, `MAX_CPU_DUTY` rest. Cost: yolo11x (228 MB) downloads to each PC and every frame is slower, so 3 frames
+> take longer on CPU. Lock-on-capture fires on that alert. Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **ScreenGuard lock-on-capture — only an admin can unlock (3.0.32, client + server + web).**
+> The first capture alert while unlocked writes LocalAppData `screenguard\lock.json` (alert id, employee,
+> time) and starts `client.exe --screenguard-lock` (per-session mutex): WinForms topmost borderless window on
+> every monitor ("SCREEN CAPTURE DETECTED … Only an administrator can unlock this PC"), refuses close /
+> Alt+F4, re-activates every 400 ms; works offline. `ScreenGuardService` relaunches the window while the file
+> exists (kill / restart / re-login) and polls DeviceAuth `GET /screen-guard/lock/:eventId` every 5 s
+> (`pending` until the alert uploads, `locked`, `unlocked`); on `unlocked` it deletes the file and the window
+> closes. The alert carries `payload.lock=true`; its upload creates the row in migration **081**
+> `screen_guard_locks` (unique `event_id`). Admin: JWT `GET /screen-guard/locks?status=active|all`,
+> `POST /screen-guard/locks/:id/unlock {note}` (unlocked_by = user). Web `/screen-guard` **Locked PCs** panel
+> (snapshot, time, capture %, Unlock with note; 10 s refresh). Switch `ALPHA_SCREENGUARD_LOCK_ON_ALERT`
+> (default true). Lab-tested window: stays up, refuses close, single instance, closes ≤ 2 s after unlock.
+> Limit: application window like the face soft-lock (not the secure desktop; Ctrl+Alt+Del still exists —
+> the lock returns on sign-in). Restart API (**081**); rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **ScreenGuard P01 = the logged-in employee's login face (3.0.32, client).** P01 is no
+> longer "the first big face": at each session start `ScreenGuardService` reads the employee's enrolled
+> login templates from LocalAppData `faceiometric.db` (`FaceBiometricStore.GetTemplatesAsync`, model
+> `buffalo-l-w600k-r50`, 512-D, DPAPI) and the face branch embeds webcam faces with the face lock's own
+> `face\models\w600k_r50.onnx` (YuNet landmarks → ArcFace 5-point LMEDS align → RGB (x−127.5)/127.5 →
+> L2). Only a face with cosine ≥ `ALPHA_SCREENGUARD_LOGIN_FACE_THRESHOLD` (0.45) to a template is P01
+> (person id = employee id); templates stay fixed (no drift to a coworker). No templates / no model →
+> old first-face SFace behaviour. Status `identity_source` = `login_face` | `first_face`. Check
+> `client.exe --screenguard-identity`: same photo face-lock vs ScreenGuard cosine 0.96–0.975; same
+> person cross-photo 0.63–0.79; different people 0.02–0.08. Switch `ALPHA_SCREENGUARD_USE_LOGIN_FACE`
+> (default true). **Alert hold is time-based:** the Python 3-frame streak assumed GPU speed (≈0.5 s); on a
+> CPU PC (1.5–2 s per analysed frame) it meant holding the phone ~6 s, so real captures never alerted.
+> Frames needed = ceil(`ALPHA_SCREENGUARD_ALERT_HOLD_SEC` (1.0) / max(frame spacing, inference time)),
+> capped at STREAK_ON (3). Every uploaded event now carries `payload.stats` (frames, secPerFrame, inferMs,
+> framesWithPhone, safeDeskRest, safeEarCall, passive, active, alerts, maxCaptureProb, lastPhoneAt,
+> identity) for remote diagnosis. **CPU (lab i5-6500, 4 cores: client.exe 74 % of the CPU, stream fps 9→7):**
+> ORT intra/inter-op spinning off; the Stage 1–3 phone pipeline runs only when the picture changes (max
+> 16×12-cell grey diff ≥ `ALPHA_SCREENGUARD_MOTION_THRESHOLD`=10), while a phone is in view / alerting, or every
+> `ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC`=5; face/presence still every frame; ScreenGuard rests so it computes at
+> most `ALPHA_SCREENGUARD_MAX_CPU_DUTY`=0.5 of the time; OpenCV threads `ALPHA_SCREENGUARD_OPENCV_THREADS`=1.
+> Alert timing uses phone-check frames only. Bench (still scene 20 frames + phone 3): 1781→310 ms/frame,
+> CPU 77.8→29.8 s, phone still caught at once. Stats add `captureRuns`/`captureSkipped`/`phoneCheckMs`.
+> Rebuild Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-23: **ScreenGuard — phone-capture detection + P01 face session on the shift webcam
+> (3.0.31, client + server + web).** The handover pipeline (`server/phone_worker`, Python) is ported
+> to C# and runs on each employee PC (`client/Services/ScreenGuard/`) — no Python on the PC, no
+> frames to the server. It reads the frames `WebcamCaptureService` already captures (no second
+> camera open) at `ALPHA_SCREENGUARD_FPS`: **face branch** YuNet (OpenCvSharp) + SFace (ORT, own
+> alignCrop) locks P01, PRESENT/ABSENT with 1.5 s grace, re-ID cosine ≥ 0.34; **capture branch**
+> Stage 1 YOLO (face+phone) + YOLO pose (+ optional COCO yolo11x) → Stage 2 desk-rest / ear-call
+> rules → Stage 3 fusion (224 crop + 14 body measurements) → p ≥ 0.50 for 3 frames = alert; overlay,
+> rate-limited snapshot, pre/post alert clip, optional session video; session folder
+> (`events.jsonl`, `session_segments.csv`, `alerts_log.csv`, `session_summary.json`) under
+> LocalAppData `AlphaAITracker\screenguard\sessions\` (pruned after 7 days). Session = one webcam
+> run (ends after 60 s without frames / employee change / tracker stop). Parity with the Python ONNX
+> backend on 14 dataset images: identical phones, Stage 2/3 outcomes, p_capture (Δ 0.000000) and
+> PRESENT/ABSENT timeline, with and without COCO. CPU cost: Stage 1 YOLO11m ≈ 0.8–1.5 s/frame
+> (2 ORT threads) — same as Python on CPU. **Sync:** each event is queued in `pending\` and sent via
+> DeviceAuth multipart `POST /screen-guard/events/upload` (event JSON + alert JPEG), deleted only on
+> `accepted`. **Models:** DeviceAuth `GET /screen-guard/models` (manifest) + `/screen-guard/models/:name`
+> from `SCREEN_GUARD_MODELS_DIR` (default `phone_worker/screenguard/models`, git-ignored); the PC
+> re-downloads a file when its size changes. **Server:** migration **080** `screen_guard_events`
+> (client UUID id, idempotent), snapshots in `SCREEN_GUARD_MEDIA_DIR`; JWT `GET /screen-guard/events`
+> (cursor), `/screen-guard/summary`, `/screen-guard/events/:id/snapshot`; RBAC `screen-guard` under
+> Security & DLP. **Web:** `/screen-guard` (tiles, alert snapshot grid + dialog, presence timeline,
+> URL filters, infinite scroll). Headless check: `client.exe --screenguard-analyze <modelsDir>
+> <out.jsonl> <images…>`. Env `ALPHA_SCREENGUARD_*` (client), `SCREEN_GUARD_*` (server). Tests
+> `ScreenGuardFlowTests`. **Live view:** the tracker adds a virtual stream source **"ScreenGuard Detection"**
+> (webcam at stream FPS with the latest detection redrawn: P01 box + front time, phone boxes
+> CAPTURE/PASSIVE/SAFE, pose, PRESENT/ABSENT/ALERT banner, "detection Ns ago"); `/live-stream` tile button
+> **Guard** (`LIVE GUARD` badge); `/screen-guard` → **Watch live detection**. Restart API (**080**); rebuild
+> Windows Setup (re-bake `config.enc`).
+>
+> - 2026-11-21: **Live stream split view — half screen + half webcam (3.0.22, client + web).**
+> One WebRTC track composites primary desktop (left) and webcam (right) via virtual monitor
+> `"Screen + Webcam"`. Default `ALPHA_STREAM_DEFAULT_SOURCE=split`. Watch tile adds **Split** /
+> Cam / Screen toggle (`LIVE SPLIT` badge). Tests cover split monitor selection. Client
+> **VERSION 3.0.22**. Installer-Parity: rebuild Windows Setup (re-bake `config.enc` for default).
+>
+> - 2026-11-21: **Continuous shift webcam capture + Web live view (3.0.19, client + server + web).**
+> Employee webcam remains ON (capturing at ~15 fps, camera hardware sensor and LED active) as long
+> as the employee is logged in according to their shift (evaluated by `ShiftUnlockGate` + `ShiftSource`).
+> Yields immediately when soft-lock runs (`FaceVerifyYield`) so face-unlock has exclusive camera access.
+> Turns OFF when shift ends, employee logs out, or outside shift hours.
+> **Client:** `WebcamCaptureService` (Windows DirectShow `VideoCapture`) publishes latest BGRA frame.
+> `ScreenCaptureService` includes `"Webcam"` as selectable stream target and defaults to webcam when
+> available (`ALPHA_STREAM_DEFAULT_SOURCE=webcam`); `select_monitor` forces a keyframe for seamless switch.
+> **Server:** `LiveStreamEmployee` adds `hasWebcam` flag based on client monitors; tests updated.
+> **Web:** `/live-stream` watch tile gains instant `[📷 Webcam]` / `[🖥️ Screen]` toggle with `LIVE CAM`
+> badge; sidebar displays camera badge for employees with active webcams; Employees list ⋮ menu adds
+> "Live Stream / View". Tests: `WebcamCaptureServiceTests`, `stream_online_test.go`. Client **VERSION 3.0.19**.
+>
+> - 2026-11-21: **Give extra time per employee (3.0.17, server + web + DlpService + client).**
+> Admin can let ONE employee use the PC N minutes before the shift start and/or after the shift
+> end, for a day or a date range (≤ 31 days, ≤ 720 min each side), without touching the shared
+> shift. **Server:** migration **079** `shift_extensions` (soft delete, reason, created_by);
+> JWT `GET /shift-extensions?employeeId=` (current + upcoming), `POST /shift-extensions`,
+> `DELETE /shift-extensions/:id`; each change pushes `policy_changed` so PCs re-pull at once.
+> DeviceAuth `GET /schedules/me` gains `extensions:[{date, beforeMinutes, afterMinutes}]` for
+> yesterday … +8 days (overlapping grants: larger wins per side). **PC:** `ShiftUnlockGate`
+> (face lock + ShiftEndEnforcer) and `LogonHoursPlan` (Windows sign-in hours) widen that work
+> date's window by the extra minutes; the service store / `GetShift` carry it unchanged.
+> Attendance still uses the normal shift (extra time shows as overtime). The tracker's own
+> fallback cache does not hold extensions (service store does). **Web:** Employees → ⋮ →
+> **Give Extra Time…** (`GiveExtraTimeDialog`: +10/+15/+30/custom, before / after / both,
+> From–To, reason, list + remove). The Employees list shows a clickable amber badge in the
+> Shift column ("+15 min after") when the employee has extra time today — projected by the list
+> query as `extraBeforeToday` / `extraAfterToday` (shift-timezone today, one indexed probe per
+> row; Server-Projected Flags Rule). Tests: Go `shift_extension_test.go`, client
+> `ShiftExtraTimeTests`. Client **VERSION 3.0.17**. Restart API (**079**); rebuild Windows Setup.
+>
+> - 2026-11-21: **One service-owned shift store — shift changes survive a server outage / restart
+> (3.0.16, DlpService + client).** With the server down, `LogonHoursWorker` fell back to each
+> profile's tracker `employee_schedule`, which only refreshes while that employee is signed in,
+> and its fresh downloads lived only in memory — after a restart the account, face lock and
+> ShiftEndEnforcer followed the OLD shift. **Design:** new `ShiftStore` (service-only writer,
+> `%ProgramData%\…\dlp\shifts\<emp>.json`: raw `/schedules/me` answer + `fetchedAt`, or
+> "no shift") is filled by every `LogonHoursWorker` download and is its offline fallback (the
+> profile's tracker copy only before the store has anything). New pipe op **`GetShift`**
+> (`{employeeId}` → `{found, noShift, fetchedAt, schedule}`, independent of
+> `ALPHA_DLP_ENABLED`). Client `Core/ShiftSource` asks the service first and falls back to the
+> tracker's own cache (`ShiftScheduleReader`); used by the face lock and `ShiftEndEnforcer`
+> (a service copy downloaded after the tracker started counts as fresh). The service no longer
+> writes into employee databases. Flow unchanged. Tests `ShiftStoreTests`. Client
+> **VERSION 3.0.16**. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Shift changed while the employee is away — checked at every sign-in (3.0.15).**
+> Scenario: morning-shift employee signed out, admin moves them to Night Shift, they come back
+> at 22:00. **DlpService:** `LogonHoursWorker` re-downloads every account's shift each **1 min**
+> (was 5) with that profile's saved device token — nobody needs to be signed in. New
+> `LogonEventWatcher` (3 s poll) wakes it the moment Windows refuses a sign-in for logon hours
+> (Security 4625, SubStatus 0xC000006F → extended shift opens on the next click) or a new user
+> session starts (shortened shift closes; the tracker signs the session out). Max one wake per
+> 10 s. **Client:** the face lock re-checks every 3 s for the first ~30 s after sign-in (fresh
+> shift download in flight), and `ShiftEndEnforcer` never signs out on a stale copy — it waits
+> for a server pull newer than the tracker start (`ta_last_schedule_pull_at`), or 2 min when
+> offline. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Logon hours close at the shift end, not the hour (3.0.14, DlpService).** Lab:
+> Day Shift edited to end 15:39; Windows hours are whole hours, so 15:39–16:00 stayed open and
+> Testing could sign in (the tracker then signed them out). `LogonHoursPlan.Compute` now
+> decides the current hour by "is the shift open right now"; the worker's 60 s pass opens the
+> hour at the shift start and shuts it at the shift end to within ~1 min. Tests
+> `CurrentHour_*`. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Windows logon hours follow each employee's shift (3.0.13, DlpService).** With
+> the face lock off, an employee account could still be opened at any time. New
+> `LogonHoursWorker` (every 60 s, and at once on the shift-change push via `RequestPolicyPull` →
+> `DlpSignals.RequestLogonHours`) walks ProfileList (local S-1-5-21-* accounts), reads which
+> employee is logged into that profile's tracker SQLite, downloads that employee's shift from
+> `GET /schedules/me` with the profile's own device token (cached `employee_schedule` when
+> offline), and writes the account's logon hours (`LogonHoursEnforcer`, NetUserSetInfo 1020).
+> No times are hard-coded: pure `LogonHoursPlan` builds the next 168 h from the shift's start /
+> end / working days / timezone and approved holidays (UTC Sunday-based bits, hour granularity,
+> overnight shifts). Outside the hours Windows refuses the sign-in; ShiftEndEnforcer still signs
+> a running session out at the exact end. Skips local Administrators,
+> `ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS`, and accounts with no tracker login / no shift (prior
+> value restored). Prior hours kept in `dlp\logon_hours.json`; pause / park / protected
+> teardown restore them. Switch `ALPHA_DLP_LOGON_HOURS` (default true). Tests
+> `LogonHoursPlanTests`. Client **VERSION 3.0.13**. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Shift edits reach the PC in minutes (3.0.12, client).** Lab: Day Shift edited
+> to end 10:47 on the web, but the PC kept the 09:00–17:00 copy pulled at 10:45, so nothing
+> locked. `ScheduleCacheService` re-pulls every `ALPHA_TA_SCHEDULE_SYNC_SEC` (default **300 s**,
+> was a fixed 6 h); the face lock and `ShiftEndEnforcer` read that cache. **Instant edits:**
+> server `ShiftService.SetChangeNotifier` / `EmployeeService.SetShiftChangeNotifier` push the
+> existing presence-socket `policy_changed` after a shift create/update or an employee shift
+> change; the tracker's `WsClient` then calls `ScheduleCacheService.Current.RequestImmediatePull()`.
+> `ShiftEndEnforcer` polls every 5 s (was 15 s), so the PC locks and signs out within seconds of
+> the shift end. Restart API (server half); Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Shift handover: instant switch + sign-out at shift end (3.0.10).**
+> **DlpService:** new `SessionSwitchWorker` polls WTS sessions every 2 s; once another user is
+> active, the previous user's disconnected session is signed out immediately
+> (`ALPHA_DLP_SWITCH_IMMEDIATE`, default true; false = old `…_GRACE_SEC` wait), any leftover
+> `client.exe` in that session is ended after 10 s, and `DlpSignals.RequestTrackerLaunch` wakes
+> the watchdog (cooldown skipped) to start the new user's tracker. `SessionGuardEnforcer.Armed`
+> is set by EnforceWorker (switch on, not paused); `DecideLogoffs` with zero grace signs out on
+> first sighting. Exempt users / the active account are never signed out. **Client:** new
+> `ShiftEndEnforcer` (tracker only, not `--gui`): the employee is tracked for the whole shift
+> (locked screen included); the moment the shift ends it locks and force-signs-out the Windows
+> session (`ExitWindowsEx(EWX_LOGOFF|EWX_FORCE)`), so `client.exe` and every app close and the
+> PC returns to the sign-in screen. Signed in outside the shift → face lock refuses and the
+> session is signed out after 60 s. Never without a cached shift, never on a local
+> Administrators member (checked via `NetUserGetLocalGroups`, UAC-safe). Switch
+> `ALPHA_SHIFT_END_SIGNOUT` (default true). Schedule loading shared via `Core/ShiftScheduleReader`.
+> Unsaved documents are lost at sign-out (by design). Tests `ShiftEndEnforcerTests`,
+> `SessionGuardImmediateTests`. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Switch user no longer crashes the tracker (3.0.10, client).** Lab PC: after a
+> Switch user from Amir to Testing, clicking the tracker died with
+> `UnauthorizedAccessException: Access to the path 'Global\AlphaAITracker' is denied` — a
+> `Global\` mutex created in another user's session can't be opened by this user.
+> `SingleInstanceService.TryAcquire` returns `HeldByAnotherUser` instead of throwing; a user
+> launch then shows "Another employee is still signed in … the tracker will start for you by
+> itself" (`Core/NativeMessageBox`) and exits; the DLP service signs the stale session out
+> (120 s) and the watchdog starts this user's tracker (verified on the lab PC: 09:53). The
+> face lock, GUI and clock-warning mutexes are now per sign-in (`PerSessionName` →
+> `Local\` on Windows), so a switched-in user always gets their own face lock instead of
+> none. Tracker mutex stays `Global\` (one tracked employee per PC). Tests
+> `SingleInstanceMutexTests`. Client **VERSION 3.0.10**. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **"Switch user" shown again on shift PCs (3.0.9, DlpService).** With
+> `HideFastUserSwitching=1` a forgotten sign-out left only that user on the lock screen, so the
+> next shift could not sign in without a restart. New `ALPHA_DLP_HIDE_SWITCH_USER` (default
+> **false**, seeded by `EnvBootstrap`): the session guard now restores the pre-guard value and
+> removes a leftover `1` (e.g. from the old ops script), while the disconnected-session
+> sign-out (`ALPHA_DLP_SINGLE_SESSION_GRACE_SEC`, 120 s) still keeps one tracked employee at a
+> time — the previous user is signed out 2 min after someone switches in. `ops/shift-accounts`
+> setup/verify scripts and README updated. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-11-20: **Face lock unlocks only inside the employee's shift (3.0.9, client).** New pure
+> `Core/ShiftUnlockGate` evaluates the locally mirrored `employee_schedule` (weekly pattern +
+> IANA timezone) and `company_holidays`: unlock is allowed from shift start (minus
+> `ALPHA_FACE_SHIFT_EARLY_MIN`, default 0) until shift end; overnight shifts (22:00–06:00) stay
+> open after midnight; days off and holidays stay locked. `FaceVerifyController` checks it
+> before loading face data or the camera; when closed the soft-lock shows "Your shift starts
+> today/tomorrow at HH:MM (in …). This PC unlocks then." and re-checks every 30 s (re-reading
+> the cache). No schedule cached → waits up to ~60 s for the tracker's pull, then does not
+> block (employees without a shift are never locked out). Switch `ALPHA_FACE_SHIFT_GATE`
+> (default true). Shift edits reach a PC on its next schedule pull (login / every 6 h). Tests
+> `ShiftUnlockGateTests`. Client **VERSION 3.0.9**. Installer-Parity: rebuild Windows Setup;
+> code defaults apply without a `config.enc` re-bake (re-bake only to ship non-default values).
+>
+> - 2026-11-19: **Remote admin PowerShell works on locked PCs (3.0.8, DlpService).**
+> `Invoke-Command` / `Enter-PSSession` to a lockdown PC authenticated but failed with WinRM
+> error 1260: remoting starts `%SYSTEM32%\wsmprovhost.exe` as the connecting admin and Exe
+> default-deny blocked it. `AppAllowEnforcer.AdminOnlyBootstrapPaths` adds one path rule for
+> **BUILTIN\Administrators (S-1-5-32-544)** only; AppLocker fingerprint `v10` forces re-apply.
+> Standard users gain nothing (WinRM already requires an admin); powershell.exe / cmd.exe stay
+> LocalSystem-only for interactive use. Test `AppLockerAdminRemotingTests`. Client
+> **VERSION 3.0.8**. Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>
+> - 2026-11-19: **Shared shift PC — three Windows accounts (3.0.7, server + DlpService + client + web).**
+> Runbook + scripts in [`ops/shift-accounts/`](ops/shift-accounts/README.md)
+> (`setup-shift-accounts.ps1`: Standard users Shift-Morning/-Evening/-Night, no AutoAdminLogon,
+> old ShiftLogon tasks removed, Switch user hidden; `verify-shift-setup.ps1`: read-only
+> PASS/FAIL). **Server:** migration **078** `employee_devices.windows_sid/windows_user`;
+> employee login records the Windows account and returns **409** when the same employee is
+> already bound to a different Windows account on the same PC (admin releases via Remove
+> Current Device). Attendance arrival = first `face_verify_events.result='verified'` in the
+> work window when present (`arrivalSource=face_verified`, `verifiedArrivalAt`), else first
+> activity as before. **DlpService:** `SessionGuardEnforcer` sets `HideFastUserSwitching=1`
+> (prior value restored on pause/park/teardown) and signs out another user's session left
+> disconnected > `ALPHA_DLP_SINGLE_SESSION_GRACE_SEC` (120) while a session is active — never
+> the active session, never `ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS`; switch
+> `ALPHA_DLP_SINGLE_SESSION` (default true). **Client:** login sends `windowsSid`/`windowsUser`.
+> **Web:** attendance shows a face icon when arrival is face-verified. Known limit: the face
+> screen is not a credential provider / secure desktop. Client **VERSION 3.0.7**.
+> Installer-Parity: rebuild Windows Setup; restart API for **078**.
+>
+> - 2026-11-19: **Night-shift attendance is one record (server).** `attendanceForDay` counted
+> only calendar-day events, so a 22:00–06:00 shift showed ~2 h on the start date and a
+> separate early-morning visit on the next. New `workWindow`: for a shift that crosses
+> midnight, a work date's events span a 24 h window centred on the shift (half the off-time
+> before start, half after end — 22:00–06:00 → 14:00 to 14:00), so windows still tile with
+> no overlap. `workDateFor` makes `/attendance/today` and the dashboard card pick last
+> night's shift at 03:00. Day shifts and no-schedule employees keep the calendar day.
+> `DaySessionEvents` uses the same window. Restart API; no migration, no client change.
+>
+> - 2026-11-19: **Startup apps: everything off except the product and Defender (3.0.6).**
+> `StartupAppEnforcer` keeps an entry ON only for the product or Microsoft Defender
+> (`System32\SecurityHealthSystray.exe`, `Program Files\Windows Defender`,
+> `ProgramData\Microsoft\Windows Defender\Platform`). Allowlisted apps may run but no longer
+> auto-start (Edge auto-launch was kept on because Edge was allowlisted), and other Windows
+> helpers are off too. New: Store / MSIX startup tasks (Phone Link, Microsoft 365, Teams…)
+> under `HKU\<sid>_Classes\…\AppModel\SystemAppData\<pkg>\<task>\State` are set to 1
+> (DisabledByUser, as Task Manager does), recorded in `startup_disabled.json` (sub
+> `AppTask`) and restored by Clear / pause / teardown. Re-enabled entries are forced off
+> every enforce tick. Client **VERSION 3.0.6**. Installer-Parity: rebuild Windows Setup
+> (no `config.enc` re-bake). Takes effect at the next sign-in.
+>
+> - 2026-11-19: **Antivirus guard CPU spike / Defender self-detection loop (3.0.5).** Lab PC
+> showed MsMpEng up to 255% CPU: DefenderGuard ran `powershell -ExecutionPolicy Bypass
+> -EncodedCommand` (Add-MpPreference exclusions) every 30 s, Defender blocked it as
+> `Trojan:Win32/PowExcEnv.ZB!MTB` (332/day), and the guard treated that event (process =
+> product service) as "Defender hit the product" and re-ran the same PowerShell. Fix:
+> new `DefenderWmi` (System.Management → `root\Microsoft\Windows\Defender`
+> MSFT_MpPreference/MpComputerStatus/MpScan/MpSignature/MpThreat) replaces every recurring
+> PowerShell; `DefenderPlan` holds the same rules as pure, unit-tested functions (only
+> drifted/missing values are written). `CmdLine:_` detections by a product process are
+> `ProductCommand` → audit only, never self-protection. `AvSelfProtection` cooldown 60 min,
+> ×2 per consecutive failure (cap 24 h), persisted in `dlp\av_self_protection.json`; pipe
+> repair keeps its 30 s floor. Profile discovery uses ProfileList (S-1-5-21-* only) — no more
+> `C:\Windows\system32\config\…` exclusions; ASR-only exclusions are now audited and broad
+> paths (drive roots, Windows dir, Users/profile roots, any Temp) are never added or
+> allowlisted. Status sync adds `guardMethod`/`selfProtection*`/`selfCommandDetections24h`
+> and surfaces self-protection failures in `error`. Restore-by-ThreatID and the exploit-
+> protection baseline (skipped when DEP already ON) use `-File`, not `-EncodedCommand`.
+> Tracker inventory: Start Menu read in-process (WScript.Shell COM) because AppLocker blocks
+> user-session powershell under lockdown — Windows built-ins (cmd, PowerShell, Task Manager…)
+> tagged `WindowsBuiltIn`. Client **VERSION 3.0.5**. Installer-Parity: rebuild Windows Setup
+> (no `config.enc` re-bake); restart DLP service.
+>
+> - 2026-11-19: **App allowlist picker lists built-in Windows apps with icons (2.9.9).** The
+> client inventory now includes packaged (Store/MSIX) apps such as Calculator, Photos, Paint,
+> Notepad, Settings, Snipping Tool, Terminal and Store. The source is the per-user AppModel
+> package repository plus each `AppxManifest.xml`: apps with an Executable whose
+> `AppListEntry` is not `none`. Names resolve through `SHLoadIndirectString`. Every Windows app
+> carries a ≤64 KB PNG icon: a packaged app's `targetsize-32` logo, or a desktop EXE icon read
+> via `ExtractIconEx` and `GetDIBits` with an in-process PNG encoder (no System.Drawing, no
+> PowerShell, which is SYSTEM-only under lockdown). Lab PC: 35 packaged apps, 122/131 with icons.
+> Client SQLite `installed_applications.icon_png`, sync field `iconPng`. Server migration
+> **077** adds `icon_png` + `icon_updated_at`, with a PNG signature check and size cap on sync.
+> JWT `GET /monitoring/apps/:id/icon`, list `iconVersion`, and `?os=windows` filter. Web
+> `AppIcon` appears in the `/allowlists/apps` picker (Windows-only) and the allowed-apps table.
+> DlpService sweeper matches published `WindowsApps\Name_<ver>_…_<pub>` paths version-agnostic,
+> so an allowed Store app survives updates. Installer-Parity: restart API (**077**), rebuild
+> Windows Setup; icons appear after each PC's next inventory scan (startup).
+>
+> - 2026-11-19: **Web allowlist hosts reachable over HTTP + custom ports (2.9.9).** An allowed host
+> (e.g. `192.168.88.35`) got a firewall carve-out on **TCP 443 only**, so a plain-HTTP
+> intranet site stayed blocked. `ALLOW-WEB-TCP` now opens **TCP 80 and 443**. A published
+> `host:port` (e.g. `192.168.1.10:3000`) opens exactly that TCP port through a new
+> `AlphaAI-DLP-LOCK-ALLOW-WEBPORT-TCP-<port>` rule. There is still no all-port rule and no
+> UDP web rule. Server: `NormalizeAllowHost` keeps explicit ports on create, update and
+> lockdown PUT, and `ExpandRelatedDomains` no longer expands IP literals into junk such as
+> `88.35` / `www.88.35`. The web Host field explains the `host:port` form.
+> Installer-Parity: restart the API, rebuild Windows Setup, restart the DLP service.
+>
+> - 2026-11-19: **Startup apps OFF by default (2.9.9).** New DlpService `StartupAppEnforcer`
+> turns off every logon auto-start entry: `Run` keys (HKLM, HKLM WOW6432Node, every loaded
+> user hive) and the Startup folders (common and per user). It writes the same
+> `Explorer\StartupApproved` "disabled" flag Task Manager uses, so nothing is deleted. An entry
+> stays on only when its target is this product, a Windows component under `%WINDIR%`
+> (script hosts such as rundll32, cmd, powershell and wscript are judged by what they run),
+> or an app published on **/allowlists/apps**. That allowlist is the admin's allow switch,
+> with no new server, web or migration change. A per-entry marker
+> `dlp\startup_disabled.json` records the prior value, so allow, switch-off, pause, park and
+> teardown (pipe plus tracker `WindowsTeardownCleanup`) restore exactly what was there.
+> Re-enabled entries are switched off again every enforce tick (audit `startup_apps_tamper`).
+> The change applies at the next sign-in. RunOnce, logon scheduled tasks and services are not
+> covered; AppLocker still blocks non-allowlisted EXEs. Local switch
+> `ALPHA_DLP_STARTUP_BLOCK` (default true). It is not a policy-gate layer. Client
+> **VERSION 2.9.9**. Installer-Parity: re-bake `config.enc`, rebuild Windows Setup, restart DLP.
+>
+> - 2026-11-18: **Dev skip for topmost policy gate (2.9.3).** `ALPHA_DLP_POLICY_GATE`
+> (default true) — set `false` in client `.env` to skip the full-screen post-login
+> security policy UI; DLP service enforcement is unchanged. Client **VERSION 2.9.3**.
+> Installer-Parity: re-bake `config.enc` + rebuild Windows Setup when shipping the
+> lab value; local `dotnet run` picks up `.env` without a bake.
+>
+> - 2026-11-18: **ActiveStore gate stuck on lab PCs (2.9.2).** Apply turns Domain/Private/Public
+> firewall profiles **Enabled** before outbound Block (netsh state on + Set-NetFirewallProfile).
+> ActiveStore probe runs via PowerShell `-File` with a marked JSON line; stdout/stderr stay
+> separate so `active_store_query_failed` includes the real reason. UDP-443 punch-through
+> check is limited to `AlphaAI-DLP-LOCK-*` / `ALLOW-DEST-UDP` leftovers — stock Store/shell
+> `UDP Any` allows no longer fail the gate. Client **VERSION 2.9.2**. Installer-Parity:
+> rebuild Windows Setup (no `config.enc` re-bake); restart DLP; Retry the policy gate.
+>
+> - 2026-11-18: **Strict default-deny V2 corrections (2.9.1).** ActiveStore is the only
+> outbound-Block proof (profile must exist, be Enabled, and be Block; local Block with
+> active Allow stays Failed as `active store disagreed`). Explicit outbound UDP 443
+> block `AlphaAI-DLP-LOCK-BLOCK-QUIC` / display name `Block QUIC`; no all-port dest UDP
+> carve-out, and any other UDP 443 allow fails the gate. Management TCP is the server
+> URL port only; web hosts TCP 443; system-update/CRL hosts TCP 80+443. DNS-fail is
+> success only when TCP to the last saved management IP succeeds. Chromium
+> `DnsOverHttpsMode=off` and `QuicAllowed=0` under lockdown (no URLAllowlist). Policy
+> phases add `verifying` and `recovery_required`; `pipe_timeout` is still never
+> Enforcing. AppLocker capability probe uses build, exact KB5024351 packages or a
+> pinned UBR floor, and GP vs MDM vs local — Pro is not hard-coded unsupported.
+> Secure Boot off or unreadable is not signed-policy tamper resistance
+> (`wdac_secure_boot_off`). `client/publish/merge-wdac-recommended-blocks.ps1` pins the
+> Microsoft block-rules page by version and SHA256, merges offline, and writes
+> `recommended-blocks.merged` only after success. Client **VERSION 2.9.1**.
+> Installer-Parity: re-bake `config.enc` with `https://` unchanged, rebuild Windows
+> Setup, restart DLP. Lab evidence is still pending — do not call this complete
+> default-deny until the matrix rows are attached.
+>
+> - 2026-11-18: **Strict default-deny V2 (2.9.0 — P0+P1+P2).** Preserve `https://` in
+> `ALPHA_SERVER_URL` (nginx TLS; no https→http rewrite). PolicyGate: `pipe_timeout` never
+> Enforcing; LongRunning pipe; NamedPipeHost before EnforceWorker; defer AppBlockNotice.
+> Network: Block on all profiles + behavioral egress probe before gate OK. AppLocker:
+> canary fail-closed; msiexec SYSTEM-only; named product binaries; FileHash from published
+> sha256 (fingerprint `v9`). WDAC: org CIP fingerprint only (no SAC/p7b heuristic); Pro +
+> production requires CIP; recovery.auth single-use. Optional WFP stub
+> (`ALPHA_DLP_WFP_APP_AWARE`). Matrix: [`doc/dlp-security-matrix-v2.md`](doc/dlp-security-matrix-v2.md)
+> + `client/publish/dlp-security-matrix-v2.ps1`. Client **VERSION 2.9.0**. Installer-Parity:
+> re-bake `config.enc` with `https://…` + rebuild Windows Setup; place signed
+> `%ProgramData%\…\dlp\wdac\base-policy.cip` on Pro; restart DLP; Retry policy gate.
+>
+> - 2026-11-18: **DeviceAuth 401 spam + AppLocker verify_failed probe (2.7.5).**
+> DlpService `RefreshCredentials` prefers the live tracker SQLite device token over a
+> stale `device.auth` (policy/antivirus 401 while tracker sync still 200). Policy/AV
+> workers refresh credentials after 401. AppLocker verify uses System32 PowerShell and
+> treats Exe Enabled as success when `Test-AppLockerPolicy` throws. Client **VERSION
+> 2.7.5**. Rebuild Windows Setup; restart DLP; Retry the policy gate; ensure tracker is
+> logged in so SQLite has a device token.
+>
+> - 2026-11-18: **Publish `conn busy` + AppLocker gate trust canary (2.7.4).**
+> `ExpandEnabledAllowApps` no longer calls `ResolveCatalogApp` while a tx `rows`
+> cursor is open (pgx `conn busy` on auto-publish / `POST /dlp/rules/publish`).
+> AppLocker verify passes when Exe is Enabled and the deny canary is not Allowed —
+> registry DWORD heal is best-effort (PowerShell + managed write) and no longer
+> blocks the policy gate alone. Client **VERSION 2.7.4**. Restart API for publish
+> fix; rebuild Windows Setup; Retry the policy gate.
+>
+> - 2026-11-18: **AppLocker gate stuck after reinstall — EnforcementMode DWORD race.**
+> Apply order is now Set-AppLockerPolicy → assert Exe/Appx Enabled → AppIDSvc restart
+> once → write `SrpV2\*\EnforcementMode=1` → verify. Writing the DWORD *before* AppID
+> restart let the restart drop it, so the policy screen stayed on “not marked Enforcing
+> in the registry.” Heal rewrite no longer restarts AppID. `WriteEnforcementModeRegistry`
+> returns success/fail (`registry_write_failed`). Gate copy distinguishes
+> `still_notconfigured` / `set_policy_failed` / registry miss. Client **VERSION 2.7.3**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake); restart DLP; Retry
+> the policy gate (reboot once if AppLocker cache is still dirty).
+>
+> - 2026-11-17: **Strict shell-only apps + host-only browsing (2.7.1 / undocumented 2.7.2).**
+> AppLocker verify uses deny canary; shell-only Everyone bootstrap; AppProcessGuard kills
+> non-bootstrap WindowsApps; Bing host expand on allowlist. Client **VERSION 2.7.2**
+> shipped the first registry-heal attempt (DWORD before AppID — superseded by 2.7.3).
+>
+> - 2026-11-17: **Strict shell-only apps + host-only browsing.** AppLocker verify uses
+> fixed deny canary (`C:\AlphaAI-DLP-DenyCanary.exe`) so an allowlisted Task Manager no
+> longer sticks the policy gate on NOT_ENFORCING. Everyone bootstrap is Explorer /
+> Search/Start shell + OS survival + product only; winget / Desktop App Installer are
+> LocalSystem-only (fingerprint `v8`). `AppProcessGuard` kills non-bootstrap WindowsApps
+> (Store / Calculator / Edge packages) unless publish-allowed. Network stays total-
+> outbound Block; allowing Edge does not open the internet. Server auto-expands
+> related hosts on allowlist create/update and at Publish (Bing search CDN pack only —
+> not broad `microsoft.com`). Client **VERSION 2.7.1**. Installer-Parity: rebuild
+> Windows Setup (no `config.enc` re-bake); restart API for Bing expand; restart DLP
+> after install; Retry the policy gate.
+>
+> - 2026-11-17: **Production DLP hardening (fail-closed install + total outbound + WDAC/AppLocker + atomic policy).**
+> Installer migrates stale x86 SCM registrations, requires the LocalSystem Service payload,
+> verifies RUNNING under Program Files, and seeds plain-HTTP `ALPHA_SERVER_URL` (HTTPS bake
+> URLs rewritten). PolicyStore validates + transactionally replaces bundles and keeps
+> `policy.lkg.json`; malformed/hash-mismatch pulls never clear deny. Production profile
+> (`ALPHA_DLP_PRODUCTION_PROFILE`, default true) blocks Clear/pause/lockdown:false/
+> disabled park without a signed expiring `recovery.auth.json`. Network lockdown sets
+> Windows Firewall default outbound **Block** with explicit ALLOW for DHCP/NDP/NTP,
+> protective DNS (`ALPHA_DLP_PROTECTIVE_DNS`), system update hosts, and published
+> destinations; TCP killer closes non-allowlisted outbound sockets. AppLocker rejects
+> user-writable path allows, enforces Script (SYSTEM-only interpreters), and verifies
+> Task Manager is not Allowed (registry alone is insufficient). WDAC signed CIP deploy
+> when present (`%ProgramData%\…\dlp\wdac\`); managed launcher via
+> `client.exe --managed-launch`. Server Publish is transactional + hashed + complete-
+> bundle validated; allowlist mutations auto-publish; DeviceAuth
+> `POST /dlp/policy/ack` + migration **076**. Lab matrix: [`doc/dlp-windows-matrix.md`](doc/dlp-windows-matrix.md).
+> Client **VERSION 2.7.0**. Installer-Parity: re-bake `config.enc` (HTTP URL) + rebuild
+> Windows Setup; restart API for **076**; restart DLP service after install.
+>
+> - 2026-11-17: **Fail-closed blockers no longer wait for DeviceAuth (root cause of open web/apps).**
+> Lab PCs had zero `AlphaAI-DLP-LOCK-*` firewall rules and empty AppLocker enforce because
+> `ApplyLockdown` / `ApplyAppLockdown` required a device token and **Cleared** on
+> `no_device`. Default-deny now applies whenever `ALPHA_DLP_NETWORK_LOCKDOWN` /
+> `ALPHA_DLP_APP_BLOCK` (and delete / file-transfer) are on — missing token never clears.
+> Policy gate arms from local switches, not only credentials. Bootstrap unresolved still
+> leaves deny-all on and does not fail the network layer. `ALPHA_DLP_ENABLED` ship default
+> is true; `ALPHA_SERVER_URL` is seeded into `service.env` from bake/.env when absent.
+> Client **VERSION 2.6.13**. Installer-Parity: rebuild Windows Setup (no `config.enc`
+> re-bake). Restart the service after install.
+>
+> - 2026-11-17: **Production fail-closed lockdown — AppLocker-first UX + CDN TCP kill on apply.**
+> AppProcessGuard no longer toasts Windows / SystemApps / WindowsApps paths (Game Bar,
+> Xbox, LocationNotification, SecurityHealthHost); AppLocker Exe+Appx refuse-at-start
+> stays the primary block. Lockdown `Finish` always TCP-kills non-allowlisted 80/443
+> (including gate Retry when the fingerprint is unchanged). Policy-gate Retry wakes
+> enforce as well as pull. `GetEnforceStatus` failureCode names the layer (network /
+> dns / applocker); AV stays out of the gate; AppIDSvc idle is still not a failure.
+> Client **VERSION 2.6.12**. Installer-Parity: rebuild Windows Setup (no `config.enc`
+> re-bake). Restart the service.
+>
+> - 2026-11-17: **Empty web policy is not a failure while lockdown allow pins are in hosts.**
+> The policy screen showed `web: ... hosts=already_applied; fw=fw_empty` and stayed there.
+> `HasLeftoverOsArtifacts` treated `# AlphaAI-DLP-ALLOW` as a web-block leftover because
+> it contains `# AlphaAI-DLP`. The allow pin is ignored. A real `# AlphaAI-DLP-BEGIN`
+> deny block is still a leftover. Client **VERSION 2.6.11**. Installer-Parity: rebuild
+> Windows Setup (no `config.enc` re-bake). Restart the service.
+>
+> - 2026-11-17: **AppLocker enforce is read from the registry, not from AppIDSvc being Running.**
+> The policy screen stayed on "Application Identity is not enforcing" because the
+> PowerShell probe did not return the old `taskmgr_denied` text, and a Stopped
+> trigger-start service was still treated as failure. Verify now passes when
+> `SrpV2\Exe\EnforcementMode` is 1. The screen names the real miss (no policy,
+> Task Manager still allowed, or mode not Enforcing). Client **VERSION 2.6.10**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake). Restart the service.
+>
+> - 2026-11-17: **AppIDSvc idle is not a failed enforce, and Windows Security is not a blocked app.**
+> Application Identity is trigger-start and sits Stopped until the next process create.
+> The policy screen treated that idle state as `NOT_ENFORCING` and the backup killer then
+> popped "SecurityHealthHost is blocked". Verify now passes when the Exe collection is
+> Enabled and Task Manager is not Allowed. Processes under the Windows directory are not
+> killed or dialoged. powershell, cmd, Settings, and the Windows Security UI still are.
+> Client **VERSION 2.6.9**. Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+> Restart the service.
+>
+> - 2026-11-17: **Tracker package tools are allowed; a manual open is still killed.**
+> `winget list` (package inventory) was default-denied. AppLocker now allows the
+> Desktop App Installer package (`winget.exe`, `WindowsPackageManagerServer.exe`,
+> `AppInstaller.exe`, per-user WindowsApps aliases) plus Chocolatey and `WMIC`.
+> The backup killer keeps any process whose parent chain is `client` or
+> `AlphaAITracker.Service`, and still kills Explorer / Start / Search launches.
+> powershell.exe and cmd.exe stay LocalSystem-only. Client **VERSION 2.6.8**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake). Restart the service.
+>
+> - 2026-11-17: **AppLocker verify no longer sticks on a false NOT_ENFORCING.**
+> `Test-AppLockerPolicy -Filter Denied` returns nothing for an implicit deny, so the
+> policy screen never cleared and the backup killer popped "LocationNotificationWindows
+> is blocked" for a Windows component. Verify now reads `PolicyDecision` plus
+> AppIDSvc running, and `sc.exe` starts AppIDSvc. Windows-directory processes are not
+> killed or dialoged. powershell/cmd opened by hand still are. Client **VERSION 2.6.7**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake). Restart the service.
+>
+> - 2026-11-17: **PowerShell the tracker starts is kept; a manual open is still blocked.**
+> The backup killer treated every user-session `powershell` as a person opening it, so the
+> policy screen showed "powershell is blocked" for the tracker's own helper. Session 0 and
+> any PowerShell whose parent chain is `client` or `AlphaAITracker.Service` stays up and
+> does not raise that dialog. Explorer, Search, Start menu, and Windows Terminal launches
+> are still killed. AppLocker still allows `powershell.exe` only for LocalSystem, so a
+> double-click never starts once enforce is on. Client **VERSION 2.6.6**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>
+> - 2026-11-17: **Policy pipe write no longer hangs.** The tracker was connecting to
+> `AlphaAITracker.Dlp` and then stopping on `WriteAsync` (`write_timeout`), so the
+> policy screen never saw enforce status. The request and reply are now a synchronous
+> pipe exchange, and the service pipe buffer is 64 KB. Authenticated Users may query
+> the service (`LC` only) — `OpenService` was error 5, so the screen could not see
+> that the service was running. They still cannot stop it. Client **VERSION 2.6.5**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake). Restart the service.
+>
+> - 2026-11-17: **Policy screen no longer says the service is stopped when it is running.**
+> The pipe opens before `dlp.db`, so a locked database cannot leave
+> `AlphaAITracker.Service` Running with nothing to connect to. Client pipe
+> rights include Synchronize (access denied looked like "not running"). The
+> window shows the real pipe error and the SCM state. Client **VERSION 2.6.4**.
+> Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake). Restart
+> the service after install.
+>
+> - 2026-11-17: **Face enroll false `worker_error` after success.** Go `NotifyWorker`
+> waited only 5s while buffalo_l ran longer → socket abort → face_worker treated the
+> reply write as failure and marked the job `worker_error` even with profile active +
+> embeddings stored. Fix: notify HTTP timeout **10m**; worker never calls
+> `complete(failed)` on `ConnectionAborted`/`BrokenPipe` after a finished job. Restart
+> API + `python worker.py`.
+>
+> - 2026-11-17: **Client embeddings compare vs server before soft-lock.** Warm-up and
+> soft-lock always pull DeviceAuth embeddings: clear local `biometric.db` when server
+> has none / wrong model; rewrite only on mismatch; skip when already matching; prune
+> orphan sample images. Client **VERSION 2.5.3**. Installer-Parity: rebuild Windows
+> installer (no `config.enc` re-bake).
 >
 > - 2026-11-17: **Face soft-lock smooth preview + CPU budget.** Preview loop ~15 fps
 > (`ALPHA_FACE_PREVIEW_FPS`) is independent of ORT match (`ALPHA_FACE_VERIFY_LOOP_MS=500`,
@@ -15,6 +865,19 @@
 > `ALPHA_FACE_VERIFY_LOOP_MS=500` (~2/sec). Client **VERSION 2.5.1**. Installer-Parity:
 > re-bake `config.enc` + rebuild Windows installer.
 >
+> - 2026-11-16: **Login holds the desktop until blockers are verified.** The tracker
+> shows a topmost policy screen after login and on session restore and does not
+> leave it until network lockdown (80/443 plus public DNS 53/853), the allowlist
+> hosts pin, and AppLocker `verify=enforcing` all succeed. A failed layer stays on
+> that screen with a short fix and Retry; the post-login reboot is queued only
+> after that, and the screen stays up through the restart. If the server name
+> does not resolve, deny-all still applies from the last saved server IPs and the
+> screen keeps the DNS error. When AppLocker cannot enforce, a fast process watch
+> kills the new app and the tracker shows one allowlist dialog. Pipe op
+> `GetEnforceStatus`. Client **VERSION 2.5.2**. Installer-Parity: rebuild Windows
+> Setup (no `config.enc` re-bake).
+>
+
 > - 2026-11-16: **Client startup forces VC++ before anything loads.** New
 > `VcRedistBootstrap`: on every Windows launch (tracker / soft-lock / background) checks
 > `HKLM\…\VC\Runtimes\x64\Installed=1`; if missing, **stops** and runs

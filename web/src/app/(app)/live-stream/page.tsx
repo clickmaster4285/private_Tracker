@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ExternalLink, Loader2 } from 'lucide-react';
+import { ExternalLink, Loader2, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { liveStreamApi, type LiveStreamEmployee } from '@/lib/api';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { LiveStreamEmployeeSidebar } from '@/components/live-stream/LiveStreamEmployeeSidebar';
@@ -29,8 +29,8 @@ export default function LiveStreamPage() {
 
 function LiveStreamInner() {
   const [filters, setFilters] = useUrlQueryState(
-    { ids: {}, q: {} },
-    { ids: '', q: '' },
+    { ids: {}, q: {}, wide: {} },
+    { ids: '', q: '', wide: '' },
     { debounceMs: 0, history: 'replace' },
   );
   const [searchInput, setSearchInput] = useState(filters.q);
@@ -103,9 +103,12 @@ function LiveStreamInner() {
   };
 
   const tileCount = selectedIds.length;
+  // Big view: hide the employee list so the screen uses the whole width (kept in the URL).
+  const wide = filters.wide === '1';
 
   return (
-    <div className="flex gap-4 h-[calc(100vh-8rem)] min-h-[480px] animate-fade-in">
+    <div className={`flex h-[calc(100vh-6rem)] min-h-[480px] animate-fade-in ${wide ? 'gap-0' : 'gap-4'}`}>
+      {!wide && (
       <LiveStreamEmployeeSidebar
         employees={employees}
         selectedIds={selectedIds}
@@ -116,14 +119,26 @@ function LiveStreamInner() {
         isError={isError}
         onToggle={toggleEmployee}
       />
+      )}
 
       <section className="flex-1 bg-card rounded-xl border border-border flex flex-col overflow-hidden min-w-0">
-        <div className="px-4 py-3 border-b border-border flex items-center justify-between gap-3">
-          <p className="text-sm text-muted-foreground">
+        <div className="px-3 py-2 border-b border-border flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={() => setFilters({ wide: wide ? '' : '1' })}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground hover:text-primary hover:bg-muted/60 transition-colors"
+            title={wide ? 'Show the employee list' : 'Hide the employee list for a bigger screen'}
+          >
+            {wide ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+            <span>{wide ? 'Show list' : 'Hide list (bigger view)'}</span>
+          </button>
+          <p className="text-sm text-muted-foreground truncate">
             {tileCount === 0
               ? 'Select employees to open live WebRTC previews'
-              : `Watching ${tileCount} employee${tileCount === 1 ? '' : 's'}`}
+              : `Watching ${tileCount} employee${tileCount === 1 ? '' : 's'} · double-click a screen for full screen`}
           </p>
+          </div>
           <button
             type="button"
             onClick={openTheater}

@@ -29,6 +29,8 @@ public sealed class EnforceWorker : BackgroundService
     private string _lastAppSweepAllowFp = "\0";
     private string? _lastDeleteBlockState;
     private string? _lastFileTransferState;
+    private string? _lastStartupState;
+    private string? _lastSessionGuardState;
     private DateTimeOffset _lastFileTransferTamperAlert = DateTimeOffset.MinValue;
     private static readonly TimeSpan FileTransferTamperAlertEvery = TimeSpan.FromMinutes(10);
     private string _lastPortFingerprint = "\0";
@@ -53,7 +55,15 @@ public sealed class EnforceWorker : BackgroundService
         if (!_cfg.Enabled)
         {
             _logger.LogInformation("EnforceWorker parked (ALPHA_DLP_ENABLED=false)");
-            // Never strand a PC behind lockdown filters left by an earlier enabled run.
+            if (!ProductionFailClosed.AllowFailOpen("dlp_disabled", out var parkDetail))
+            {
+                _logger.LogWarning(
+                    "Production profile blocked park Clear ({Detail}) — keeping deny rules while disabled",
+                    parkDetail);
+                await _store.AuditAsync("park_clear_blocked", parkDetail, stoppingToken);
+                return;
+            }
+            // Lab / recovery: clear leftovers left by an earlier enabled run.
             try
             {
                 var parkClear = await Task.Run(LockdownNetworkEnforcer.Clear, stoppingToken);
@@ -96,6 +106,29 @@ public sealed class EnforceWorker : BackgroundService
             }
             try
             {
+                var suClear = await Task.Run(StartupAppEnforcer.Clear, stoppingToken);
+                if (suClear.Changed)
+                    _logger.LogWarning("Parked: restored startup apps ({Detail})", suClear.Detail);
+                var lhClear = await Task.Run(LogonHoursEnforcer.RestoreAll, stoppingToken);
+                if (lhClear.Changed)
+                    _logger.LogWarning("Parked: restored Windows logon hours ({Detail})", lhClear.Detail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Startup-app restore on park failed");
+            }
+            try
+            {
+                var sgClear = await Task.Run(SessionGuardEnforcer.Clear, stoppingToken);
+                if (sgClear.Changed)
+                    _logger.LogWarning("Parked: restored Switch user ({Detail})", sgClear.Detail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Switch-user restore on park failed");
+            }
+            try
+            {
                 var portClear = await Task.Run(PortDeviceEnforcer.Clear, stoppingToken);
                 if (portClear.Changed)
                     _logger.LogWarning("Parked: cleared port control ({Detail})", portClear.Detail);
@@ -109,9 +142,9 @@ public sealed class EnforceWorker : BackgroundService
 
         await _store.InitializeAsync(stoppingToken);
         _logger.LogInformation(
-            "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft})",
+            "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft}, startupBlock={Su})",
             _cfg.UsbBlock, _cfg.WebBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.DeleteBlock, _cfg.PortBlock,
-            _cfg.FileTransferBlock);
+            _cfg.FileTransferBlock, _cfg.StartupBlock);
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -128,6 +161,7 @@ public sealed class EnforceWorker : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "EnforceWorker tick failed");
+                EnforceStatus.Shared.NoteTickFailed(ex.Message);
             }
 
             try
@@ -149,9 +183,49 @@ public sealed class EnforceWorker : BackgroundService
     /// </summary>
     public Task ForceApplyOnceAsync(CancellationToken ct) => ApplyAsync(ct);
 
+    private static void Report(string id, string code, string detail) =>
+        EnforceStatus.Shared.SetLayer(id, code, detail ?? "");
+
     private async Task ApplyAsync(CancellationToken ct)
     {
         var (version, hash, bundleJson) = await _store.GetAppliedAsync(ct);
+        _cfg.RefreshCredentials();
+        // Fail-closed: local blocker switches arm the policy screen and Apply even
+        // before DeviceAuth. Missing token must never Clear lockdown / AppLocker.
+        var armed = _cfg.NetworkLockdown || _cfg.AppBlock ||
+                    (!string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
+                     !string.IsNullOrWhiteSpace(_cfg.DeviceToken));
+        EnforceStatus.Shared.BeginApply(armed);
+        if (armed)
+            EnforceStatus.Shared.MarkVerifying();
+        try
+        {
+            await ApplyCoreAsync(version, hash, bundleJson, ct);
+        }
+        finally
+        {
+            EnforceStatus.Shared.FinishApply();
+            if (version > 0 && EnforceStatus.Shared.IsEnforcing)
+            {
+                _ = PolicyAckClient.TryAckAsync(_cfg, version, hash, "verified", "enforcing", ct);
+            }
+            else if (version > 0 && armed)
+            {
+                // Gate is stuck — tell the server which layer failed + the fix hint so the
+                // dashboard shows why, instead of leaving verified_at blank with no reason.
+                var (failCode, solution) = EnforceStatus.Shared.FailureSnapshot();
+                var detail = string.IsNullOrWhiteSpace(failCode)
+                    ? "verifying"
+                    : (string.IsNullOrWhiteSpace(solution) ? failCode : failCode + ": " + solution);
+                if (detail.Length > 480)
+                    detail = detail[..480];
+                _ = PolicyAckClient.TryAckAsync(_cfg, version, hash, "failed", detail, ct);
+            }
+        }
+    }
+
+    private async Task ApplyCoreAsync(long version, string hash, string bundleJson, CancellationToken ct)
+    {
         var bundle = PolicyBundleParser.Parse(bundleJson);
         var now = DateTimeOffset.UtcNow;
         var wantUsbBlock = _cfg.UsbBlock && PolicyBundleParser.WantsUsbStorageBlock(bundle);
@@ -184,9 +258,18 @@ public sealed class EnforceWorker : BackgroundService
         await ApplyUsbAsync(bundle, version, wantUsbBlock, ct);
         // Lockdown (allow-world) first; explicit web-block domains below still apply inside it.
         await ApplyLockdownAsync(bundle, ct);
+        // Phase 2 optional WFP app-aware (parked unless ALPHA_DLP_WFP_APP_AWARE=true + driver).
+        var wfp = WfpAppAwareEnforcer.Apply();
+        if (wfp.Detail.Contains("wfp_driver", StringComparison.OrdinalIgnoreCase)
+            || WfpAppAwareEnforcer.Enabled)
+        {
+            await _store.AuditAsync("wfp_status", wfp.Detail, ct);
+        }
         await ApplyAppLockdownAsync(bundle, ct);
         await ApplyDeleteBlockAsync(bundle, ct);
         await ApplyFileTransferAsync(bundle, version, ct);
+        await ApplyStartupAppsAsync(bundle, ct);
+        await ApplySessionGuardAsync(ct);
         await ApplyWebAsync(bundle, version, wantDomains, webFp, ct);
         await ApplyPortControlAsync(bundle, version, ct);
     }
@@ -215,7 +298,10 @@ public sealed class EnforceWorker : BackgroundService
         {
             // Only clear once per empty desired set (fingerprint short-circuit for clear path).
             if (fp == _lastPortFingerprint)
+            {
+                Report("ports", "off", _cfg.PortBlock ? "no_port_rules" : "disabled_local");
                 return;
+            }
             var clear = await Task.Run(PortDeviceEnforcer.Clear, ct);
             if (clear.Changed || clear.Detail.StartsWith("error", StringComparison.Ordinal))
             {
@@ -227,6 +313,11 @@ public sealed class EnforceWorker : BackgroundService
             {
                 _lastPortFingerprint = fp;
                 _portApplyStable = true;
+                Report("ports", "off", clear.Detail ?? "");
+            }
+            else
+            {
+                Report("ports", "failed", clear.Detail ?? "port_clear_failed");
             }
             return;
         }
@@ -235,7 +326,10 @@ public sealed class EnforceWorker : BackgroundService
         // PortGuard has not reported a reblock. Guard still catches re-enables between ticks.
         var needsReconcile = PortDeviceEnforcer.ConsumeNeedsFullReconcile();
         if (fp == _lastPortFingerprint && _portApplyStable && !needsReconcile)
+        {
+            Report("ports", "ok", "stable");
             return;
+        }
 
         var result = await Task.Run(() => PortDeviceEnforcer.Apply(instances, classes, allows), ct);
         await _store.AuditAsync("port_control_apply",
@@ -247,6 +341,7 @@ public sealed class EnforceWorker : BackgroundService
             _logger.LogWarning("Port control needs Administrator / LocalSystem — not applied");
             _lastPortFingerprint = "\0"; // force retry awareness
             _portApplyStable = false;
+            Report("ports", "failed", result.Detail);
             return;
         }
         if (!result.Applied)
@@ -257,10 +352,12 @@ public sealed class EnforceWorker : BackgroundService
             {
                 _logger.LogDebug(
                     "Port control PENDING (waiting for device plug-in): {Detail}", result.Detail);
+                Report("ports", "pending", result.Detail ?? "");
             }
             else
             {
                 _logger.LogWarning("Port control not applied: {Detail}", result.Detail);
+                Report("ports", "failed", result.Detail ?? "");
             }
             return;
         }
@@ -289,6 +386,7 @@ public sealed class EnforceWorker : BackgroundService
         _lastPortFingerprint = fp;
         // Stable only when nothing pending — Guard covers re-enable fights until next wake.
         _portApplyStable = !result.Pending;
+        Report("ports", "ok", result.Detail ?? "");
     }
 
     /// <summary>
@@ -305,18 +403,16 @@ public sealed class EnforceWorker : BackgroundService
             return;
 
         _cfg.RefreshCredentials();
-        var hasCreds = !string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
-                       !string.IsNullOrWhiteSpace(_cfg.DeviceToken);
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var active = _cfg.FileTransferBlock && hasCreds && !paused;
+        // Fail-closed: apply whenever the local switch is on and not paused — no DeviceAuth gate.
+        var active = _cfg.FileTransferBlock && !paused;
         var downloadRule = PolicyBundleParser.BlockingRule(bundle, "file_download");
         var uploadRule = PolicyBundleParser.BlockingRule(bundle, "file_upload");
         var wantDownload = active && downloadRule is not null;
         var wantUpload = active && uploadRule is not null;
         var state = !_cfg.FileTransferBlock ? "disabled_local"
             : paused ? "paused"
-            : !hasCreds ? "no_device"
             : $"dl={(wantDownload ? 1 : 0)},ul={(wantUpload ? 1 : 0)}";
 
         var result = await Task.Run(() => FileTransferEnforcer.Apply(wantDownload, wantUpload), ct);
@@ -324,6 +420,7 @@ public sealed class EnforceWorker : BackgroundService
         {
             await _store.AuditAsync("file_transfer_apply_failed", result.Detail, ct);
             _logger.LogWarning("File-transfer policy apply failed: {Detail}", result.Detail);
+            Report("filetransfer", "failed", result.Detail ?? "");
             return;
         }
 
@@ -355,10 +452,88 @@ public sealed class EnforceWorker : BackgroundService
             }
         }
         _lastFileTransferState = state;
+        Report("filetransfer", "ok", state);
+    }
+
+    /// <summary>
+    /// Startup apps: every Run-key / Startup-folder entry is OFF unless it is this product,
+    /// a Windows component, or published on <c>allow.apps</c> (/allowlists/apps). Independent
+    /// of network lockdown; honours machine pause and ALPHA_DLP_STARTUP_BLOCK. Runs every
+    /// tick so a re-enabled entry is switched off again (audited as tamper).
+    /// </summary>
+    /// <summary>
+    /// Shift-account PCs: one employee Windows session at a time (Switch user hidden, a
+    /// stale disconnected session of another user signed out). Honours machine pause and
+    /// ALPHA_DLP_SINGLE_SESSION. Not a gate layer.
+    /// </summary>
+    private async Task ApplySessionGuardAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
+        var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
+        var active = _cfg.SingleSession && !paused;
+        SessionGuardEnforcer.Armed = active;
+        var state = !_cfg.SingleSession ? "disabled_local" : paused ? "paused" : "on";
+
+        var result = active
+            ? await Task.Run(() => SessionGuardEnforcer.Apply(
+                TimeSpan.FromSeconds(_cfg.SingleSessionGraceSec), _cfg.SingleSessionExemptUsers,
+                _cfg.HideSwitchUser), ct)
+            : await Task.Run(SessionGuardEnforcer.Clear, ct);
+
+        if (result.LoggedOff.Count > 0)
+        {
+            var who = string.Join(", ", result.LoggedOff);
+            _logger.LogWarning("Single-session guard signed out disconnected session(s): {Who}", who);
+            await _store.AuditAsync("session_guard_signout", $"{result.Detail} users=[{who}]", ct);
+        }
+        else if (result.Changed || (!result.Applied && _lastSessionGuardState != "failed"))
+        {
+            await _store.AuditAsync(
+                !result.Applied ? "session_guard_failed" : active ? "session_guard_apply" : "session_guard_clear",
+                $"state={state} {result.Detail}", ct);
+        }
+        _lastSessionGuardState = result.Applied ? state : "failed";
+        Report("session", result.Applied ? (active ? "ok" : "off") : "failed", result.Detail ?? "");
+    }
+
+    private async Task ApplyStartupAppsAsync(PolicyBundle bundle, CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
+        var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
+        var active = _cfg.StartupBlock && !paused;
+        var state = !_cfg.StartupBlock ? "disabled_local" : paused ? "paused" : "on";
+
+        var result = active
+            ? await Task.Run(() => StartupAppEnforcer.Apply(bundle.AllowApps), ct)
+            : await Task.Run(StartupAppEnforcer.Clear, ct);
+
+        if (result.Changed || (!result.Applied && _lastStartupState != "failed"))
+        {
+            var written = string.Join(", ", result.Written.Take(20));
+            await _store.AuditAsync(
+                !result.Applied ? "startup_apps_apply_failed"
+                : active ? "startup_apps_apply" : "startup_apps_clear",
+                $"state={state} {result.Detail} values=[{written}]", ct);
+            _logger.LogInformation(
+                "Startup apps {Action} (state={State}, {Detail})",
+                active ? "ENFORCED" : "RESTORED", state, result.Detail);
+            if (result.Tampered > 0)
+                await _store.AuditAsync("startup_apps_tamper",
+                    $"re-enabled={result.Tampered} values=[{written}]", ct);
+        }
+        _lastStartupState = result.Applied ? state : "failed";
+        // Not a gate layer: a startup entry we cannot write never holds the policy screen.
+        Report("startup", result.Applied ? (active ? "ok" : "off") : "failed", result.Detail ?? "");
     }
 
     /// <summary>
     /// NTFS Deny Delete on Fixed/Removable roots when lockdown is ON (create/edit stay allowed).
+    /// Does not wait for DeviceAuth — fail-closed with network/apps.
     /// </summary>
     private async Task ApplyDeleteBlockAsync(PolicyBundle bundle, CancellationToken ct)
     {
@@ -366,30 +541,32 @@ public sealed class EnforceWorker : BackgroundService
             return;
 
         _cfg.RefreshCredentials();
-        var hasCreds = !string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
-                       !string.IsNullOrWhiteSpace(_cfg.DeviceToken);
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var want = _cfg.DeleteBlock && hasCreds && !paused && bundle.LockdownEnabled;
+        var want = _cfg.DeleteBlock && !paused && bundle.LockdownEnabled;
 
         if (!want)
         {
             var clear = await Task.Run(DeleteBlockAclEnforcer.Clear, ct);
-            var state = !_cfg.DeleteBlock ? "disabled_local" : paused ? "paused" : "off";
-            if (clear.Changed || _lastDeleteBlockState is not (null or "off" or "paused" or "disabled_local"))
+            var state = !_cfg.DeleteBlock ? "disabled_local" : paused ? "paused" : "lockdown_off";
+            if (clear.Changed || _lastDeleteBlockState is not (null or "off" or "paused" or "disabled_local" or "lockdown_off"))
             {
                 await _store.AuditAsync("delete_block_clear", $"state={state} detail={clear.Detail}", ct);
                 _logger.LogInformation("Delete-block ACLs CLEARED (state={State}, detail={Detail})", state, clear.Detail);
             }
             if (clear.Applied)
                 _lastDeleteBlockState = state;
+            Report("delete", state is "disabled_local" or "lockdown_off" ? "off" : "failed", state);
             return;
         }
 
         var result = await Task.Run(
             () => DeleteBlockAclEnforcer.Apply(TimeSpan.FromSeconds(_cfg.DeleteRecheckSec)), ct);
         if (result.Detail.StartsWith("skipped", StringComparison.Ordinal))
+        {
+            Report("delete", "ok", result.Detail);
             return;
+        }
         if (result.Applied)
         {
             if (result.Changed || _lastDeleteBlockState != "on")
@@ -400,17 +577,20 @@ public sealed class EnforceWorker : BackgroundService
                     result.Detail);
             }
             _lastDeleteBlockState = "on";
+            Report("delete", "ok", result.Detail);
         }
         else
         {
             await _store.AuditAsync("delete_block_apply_failed", result.Detail, ct);
             _logger.LogWarning("Delete-block ACL apply failed: {Detail}", result.Detail);
+            Report("delete", "failed", result.Detail);
         }
     }
 
     /// <summary>
     /// AppLocker EXE default-deny when lockdown is ON (same switch as network lockdown).
-    /// Pause / lockdown:false / no DeviceAuth clears the policy.
+    /// Pause / lockdown:false / local switch off clears. Missing DeviceAuth does
+    /// <b>not</b> clear — bootstrap A + published allow.apps stay fail-closed.
     /// </summary>
     private async Task ApplyAppLockdownAsync(PolicyBundle bundle, CancellationToken ct)
     {
@@ -418,56 +598,125 @@ public sealed class EnforceWorker : BackgroundService
             return;
 
         _cfg.RefreshCredentials();
-        var hasCreds = !string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
-                       !string.IsNullOrWhiteSpace(_cfg.DeviceToken);
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var want = _cfg.AppBlock && hasCreds && !paused && bundle.LockdownEnabled;
+        var want = _cfg.AppBlock && !paused && bundle.LockdownEnabled;
 
+        string? blockedOpen = null;
         if (!want)
         {
-            var clear = await Task.Run(AppAllowEnforcer.Clear, ct);
-            var state = !_cfg.AppBlock ? "disabled_local" : paused ? "paused" : "off";
-            if (clear.Changed || _lastAppLockdownState is not (null or "off" or "paused" or "disabled_local"))
+            var openReason = !_cfg.AppBlock ? "disabled_local"
+                : paused ? "paused"
+                : "lockdown_off";
+            if (!ProductionFailClosed.AllowFailOpen(openReason, out var openDetail))
             {
-                await _store.AuditAsync("app_lockdown_clear", $"state={state} detail={clear.Detail}", ct);
-                _logger.LogInformation("AppLocker CLEARED (state={State}, detail={Detail})", state, clear.Detail);
+                await _store.AuditAsync("app_lockdown_clear_blocked", openDetail, ct);
+                _logger.LogWarning(
+                    "Production profile blocked AppLocker Clear ({Detail}) — keeping enforce",
+                    openDetail);
+                blockedOpen = openReason;
+                // Fall through and re-apply bootstrap A + published apps.
             }
-            if (clear.Applied)
-                _lastAppLockdownState = state;
-            return;
+            else
+            {
+                if (openDetail.StartsWith("recovery:", StringComparison.Ordinal))
+                    await _store.AuditAsync("recovery_bypass", openDetail, ct);
+                var clear = await Task.Run(AppAllowEnforcer.Clear, ct);
+                if (clear.Changed || _lastAppLockdownState is not (null or "off" or "paused" or "disabled_local" or "lockdown_off"))
+                {
+                    await _store.AuditAsync("app_lockdown_clear", $"state={openReason} detail={clear.Detail}", ct);
+                    _logger.LogInformation("AppLocker CLEARED (state={State}, detail={Detail})", openReason, clear.Detail);
+                }
+                if (clear.Applied)
+                    _lastAppLockdownState = openReason;
+                EnforceStatus.Shared.SetWatch(false, Array.Empty<AllowAppEntry>());
+                Report("applocker", openReason is "disabled_local" or "lockdown_off" ? "off" : "failed", openReason);
+                return;
+            }
         }
 
         var apps = bundle.AllowApps;
-        var result = await Task.Run(() => AppAllowEnforcer.Apply(apps), ct);
-        if (result.Applied)
+        var (version, hash, _) = await _store.GetAppliedAsync(ct);
+        ManagedLauncherCatalog.Publish(apps, version, hash);
+
+        // Signed WDAC base (when CIP present) + AppLocker interim. WDAC never clears
+        // AppLocker — AppLocker stays the per-user / unsigned-PC layer.
+        var wdac = await Task.Run(() => WdacEnforcer.Apply(apps), ct);
+        if (wdac.Changed || !string.IsNullOrEmpty(wdac.Detail))
         {
-            if (result.Changed || _lastAppLockdownState != "on")
-            {
-                await _store.AuditAsync(
-                    "app_lockdown_apply",
-                    $"apps={apps.Count} detail={result.Detail}",
-                    ct);
-                _logger.LogInformation(
-                    "AppLocker ENFORCED (allowApps={Count}, detail={Detail}) — blocked apps show Windows dialog; kill sweeper is backup only",
-                    apps.Count, result.Detail);
-                if (result.Detail.Contains("NOT_ENFORCING", StringComparison.OrdinalIgnoreCase)
-                    || result.Detail.Contains("verify_failed", StringComparison.OrdinalIgnoreCase))
-                {
-                    _logger.LogWarning(
-                        "AppLocker policy set but verify says not enforcing — check AppIDSvc and Windows edition/updates");
-                }
-            }
-            _lastAppLockdownState = "on";
+            await _store.AuditAsync(
+                wdac.Applied ? "wdac_apply" : "wdac_status",
+                wdac.Detail,
+                ct);
+            if (wdac.Applied)
+                _logger.LogInformation("WDAC ENFORCED ({Detail})", wdac.Detail);
+            else if (DateTimeOffset.UtcNow - _lastAppLockdownWarn > TimeSpan.FromMinutes(10))
+                _logger.LogInformation("WDAC status: {Detail}", wdac.Detail);
         }
-        else if (result.Detail != "stale_generation" &&
-                 DateTimeOffset.UtcNow - _lastAppLockdownWarn > TimeSpan.FromMinutes(2))
+
+        var result = await Task.Run(() => AppAllowEnforcer.Apply(apps), ct);
+        var canaryThrew = result.Detail.Contains("canary_probe_failed", StringComparison.OrdinalIgnoreCase);
+        var canaryDenied = result.Applied
+                           && !canaryThrew
+                           && result.Detail.Contains("verify=enforcing", StringComparison.OrdinalIgnoreCase);
+        var facts = AppControlCapability.Probe();
+        var secureBoot = WdacEnforcer.TryReadSecureBoot();
+        var decision = AppControlCapability.Decide(
+            ProductionFailClosed.Enabled,
+            WdacEnforcer.IsWindowsProSku(),
+            WdacEnforcer.HasOrgCip,
+            secureBoot,
+            WdacEnforcer.OrgCipFingerprintMatches(WdacEnforcer.OrgCipFingerprint()),
+            canaryDenied,
+            canaryThrew,
+            AppControlCapability.Assess(facts),
+            facts.Channel,
+            WdacEnforcer.BlockRulesDetail.Contains("verified", StringComparison.Ordinal),
+            ProductionFailClosed.AcceptAppLockerInterim);
+        var appDetail = decision.AppLockerDetail + ";" + result.Detail + ";" + wdac.Detail;
+        var wdacDetail = decision.WdacDetail + ";" + wdac.Detail;
+        if (result.Detail != "stale_generation")
         {
-            _lastAppLockdownWarn = DateTimeOffset.UtcNow;
-            _logger.LogWarning("AppLocker not applied: {Detail}", result.Detail);
-            await _store.AuditAsync("app_lockdown_apply_failed", result.Detail, ct);
-            // Still mark "on" for process-guard path — fail-closed via kill even if AppLocker fails.
-            _lastAppLockdownState = "on";
+            if (blockedOpen is not null)
+                Report("applocker", "recovery_required", "recovery_required;" + blockedOpen + ";" + appDetail);
+            else
+                Report("applocker", decision.AppLockerCode, appDetail);
+
+            if (blockedOpen is not null && decision.WdacCode is not "recovery_required")
+                Report("wdac", "recovery_required", "recovery_required;" + blockedOpen + ";" + wdacDetail);
+            else
+                Report("wdac", decision.WdacCode, wdacDetail);
+
+            // Watch clears only when the canary or the org CIP (with Secure Boot) proved
+            // a native block. A SAC/p7b heuristic never reaches Decide.
+            EnforceStatus.Shared.SetWatch(decision.ArmWatch, apps);
+            if (decision.OverallEnforcing && blockedOpen is null)
+            {
+                if (result.Changed || wdac.Changed || _lastAppLockdownState != "on")
+                {
+                    await _store.AuditAsync(
+                        "app_lockdown_apply",
+                        $"apps={apps.Count} detail={appDetail}",
+                        ct);
+                    _logger.LogInformation(
+                        "App control ENFORCED (allowApps={Count}, detail={Detail}) — denied launches show native Windows UI",
+                        apps.Count, appDetail);
+                }
+                _lastAppLockdownState = "on";
+            }
+            else
+            {
+                if (DateTimeOffset.UtcNow - _lastAppLockdownWarn > TimeSpan.FromMinutes(2))
+                {
+                    _lastAppLockdownWarn = DateTimeOffset.UtcNow;
+                    _logger.LogWarning("App control not enforcing: {Detail}", appDetail + ";" + wdacDetail);
+                    await _store.AuditAsync("app_lockdown_apply_failed", appDetail + ";" + wdacDetail, ct);
+                }
+                _lastAppLockdownState = blockedOpen is not null || decision.WdacCode == "recovery_required"
+                    ? "recovery_required"
+                    : "failed";
+                _nextAppSweepDue = DateTimeOffset.MinValue;
+            }
         }
 
         // AppLocker does not kill already-running apps. Adaptive sweep: within 5s after a kill
@@ -495,36 +744,76 @@ public sealed class EnforceWorker : BackgroundService
     }
 
     /// <summary>
-    /// Default-deny web after DeviceAuth. ON unless paused or the published bundle sets
-    /// <c>lockdown: false</c>. Publish is only required to expand <c>allow.hosts</c>, not to block.
+    /// Default-deny web (80/443 + DNS 53/853). ON whenever the local switch and
+    /// published lockdown are on — DeviceAuth is <b>not</b> required. Missing token
+    /// must never Clear the firewall (that left every site open). Publish only expands
+    /// <c>allow.hosts</c>. Bootstrap carve-out uses <c>ALPHA_SERVER_URL</c> when present.
     /// </summary>
+    private bool? _lastCameraGateClosed;
+
     private async Task ApplyLockdownAsync(PolicyBundle bundle, CancellationToken ct)
     {
         _cfg.RefreshCredentials();
-        var hasCreds = !string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
-                       !string.IsNullOrWhiteSpace(_cfg.DeviceToken);
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var want = _cfg.NetworkLockdown && hasCreds && !paused && bundle.LockdownEnabled;
+        // Camera attendance gate: until a CCTV camera has seen the employee at the keyboard in
+        // the current shift, only the server is reachable. Once seen, only the allowlist is.
+        // With the gate on, lockdown off / admin pause never open the full internet (there is
+        // no manual unlock — only a camera detection opens it, and only to the allowlist).
+        var cameraGateOn = OperatingSystem.IsWindows() && _cfg.CameraGate;
+        var cameraGateClosed = cameraGateOn && CameraGateState.IsClosed(_cfg);
+        var want = CameraGateState.WantLockdown(cameraGateOn, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
 
+        string? blockedOpen = null;
         if (!want)
         {
-            var clear = await Task.Run(LockdownNetworkEnforcer.Clear, ct);
-            var state = !_cfg.NetworkLockdown ? "disabled_local" : paused ? "paused" : "off";
-            if (clear.Changed || _lastLockdownState is not (null or "off" or "paused" or "disabled_local"))
+            var openReason = !_cfg.NetworkLockdown ? "disabled_local"
+                : paused ? "paused"
+                : "lockdown_off";
+            if (!ProductionFailClosed.AllowFailOpen(openReason, out var openDetail))
             {
-                await _store.AuditAsync("lockdown_clear", $"state={state} detail={clear.Detail}", ct);
-                _logger.LogInformation("Lockdown filters CLEARED (state={State}, detail={Detail})", state, clear.Detail);
+                await _store.AuditAsync("lockdown_clear_blocked", openDetail, ct);
+                _logger.LogWarning(
+                    "Production profile blocked network Clear ({Detail}) — keeping deny rules",
+                    openDetail);
+                blockedOpen = openReason;
+                // Fall through: re-apply deny with empty allow expansion rather than Clear.
             }
-            if (!clear.Detail.StartsWith("lock_clear_failed", StringComparison.Ordinal))
-                _lastLockdownState = state;
-            _lockdownOverflowAudited = false;
-            return;
+            else
+            {
+                if (openDetail.StartsWith("recovery:", StringComparison.Ordinal))
+                    await _store.AuditAsync("recovery_bypass", openDetail, ct);
+                var clear = await Task.Run(LockdownNetworkEnforcer.Clear, ct);
+                if (clear.Changed || _lastLockdownState is not (null or "off" or "paused" or "disabled_local" or "lockdown_off"))
+                {
+                    await _store.AuditAsync("lockdown_clear", $"state={openReason} detail={clear.Detail}", ct);
+                    _logger.LogInformation("Lockdown filters CLEARED (state={State}, detail={Detail})", openReason, clear.Detail);
+                }
+                if (!clear.Detail.StartsWith("lock_clear_failed", StringComparison.Ordinal))
+                    _lastLockdownState = openReason;
+                _lockdownOverflowAudited = false;
+                var code = openReason is "disabled_local" or "lockdown_off" ? "off" : "failed";
+                Report("network", code, openReason);
+                Report("dns", code, openReason);
+                return;
+            }
         }
 
-        var hosts = bundle.PlatformAllowHosts.Concat(bundle.AllowHosts).ToList();
+        var hosts = cameraGateClosed
+            ? new List<string>()
+            : bundle.PlatformAllowHosts.Concat(bundle.AllowHosts).ToList();
         var serverUrl = _cfg.ServerUrl;
-        var result = await Task.Run(() => LockdownNetworkEnforcer.Apply(hosts, serverUrl), ct);
+        var result = await Task.Run(
+            () => LockdownNetworkEnforcer.Apply(hosts, serverUrl, serverOnly: cameraGateClosed), ct);
+        if (cameraGateClosed != _lastCameraGateClosed)
+        {
+            _lastCameraGateClosed = cameraGateClosed;
+            var g = CameraGateState.Current;
+            _logger.LogWarning(
+                "Network: camera gate {State} (reason={Reason}, granted={Granted}, active={Active}) — {What} ({Detail})",
+                cameraGateClosed ? "CLOSED" : "OPEN", g.Reason, g.EmployeeId, CameraGateState.ActiveEmployeeId,
+                cameraGateClosed ? "server only" : "normal lockdown allowlist", result.Detail);
+        }
 
         if (result.Overflow && !_lockdownOverflowAudited)
         {
@@ -542,8 +831,31 @@ public sealed class EnforceWorker : BackgroundService
             _lockdownOverflowAudited = false;
         }
 
-        if (result.Applied)
+        if (result.Detail == "stale_generation")
+            return;
+
+        // Ready only when ActiveStore, QUIC, and the management TCP probe all passed.
+        // Rules sitting on disk are not enough: a failed egress probe stays Failed.
+        // bootstrap_unresolved is still Applied when the last saved management IP connected.
+        var networkReady = result.Applied;
+        var hd = result.HostsDetail ?? "";
+        var hostsReady = networkReady &&
+                         (string.IsNullOrEmpty(hd) ||
+                          hd.StartsWith("hosts_allow", StringComparison.OrdinalIgnoreCase));
+
+        if (networkReady)
         {
+            if (blockedOpen is not null)
+            {
+                Report("network", "recovery_required", "recovery_required;" + blockedOpen + ";" + result.Detail);
+                Report("dns", "recovery_required", "recovery_required;" + blockedOpen);
+            }
+            else
+            {
+                Report("network", "ok", result.Detail);
+                Report("dns", hostsReady ? "ok" : "failed",
+                    string.IsNullOrEmpty(result.HostsDetail) ? result.Detail : result.HostsDetail);
+            }
             if (result.Changed || _lastLockdownState != "on")
             {
                 await _store.AuditAsync(
@@ -558,8 +870,11 @@ public sealed class EnforceWorker : BackgroundService
             return;
         }
 
-        // Not applied (bootstrap unresolved / access denied / netsh error / stale gen): never
-        // strand the PC — existing rules are left as-is, retry next tick; log at most every 2 min.
+        Report("network", "failed", result.Detail);
+        Report("dns", "failed", string.IsNullOrEmpty(result.HostsDetail) ? result.Detail : result.HostsDetail);
+
+        // Not applied (bootstrap unresolved / access denied / netsh error): rules from a
+        // cached server IP may still be up. Retry next tick; log at most every 2 min.
         if (result.Detail != "stale_generation" &&
             DateTimeOffset.UtcNow - _lastLockdownWarn > TimeSpan.FromMinutes(2))
         {
@@ -578,11 +893,15 @@ public sealed class EnforceWorker : BackgroundService
         if (!wantUsbBlock && _lastUsbBlock != true && (_cfg.UsbBlock || _lastUsbBlock == false))
         {
             _lastUsbBlock = false;
+            Report("usb", "off", _cfg.UsbBlock ? "no_usb_rule" : "disabled_local");
             return;
         }
 
         if (_lastUsbBlock == wantUsbBlock)
+        {
+            Report("usb", wantUsbBlock ? "ok" : "off", wantUsbBlock ? "usbstor_block" : "usbstor_allow");
             return;
+        }
 
         var result = UsbStorEnforcer.Apply(wantUsbBlock);
         await _store.AuditAsync(
@@ -600,6 +919,7 @@ public sealed class EnforceWorker : BackgroundService
                     $"Right-click {ServiceIdentity.ServiceName}.exe → Run as administrator, or install as a Windows Service.");
             }
 
+            Report("usb", "failed", result.Detail ?? "access_denied_need_admin");
             if (!_accessDeniedAlertQueued && wantUsbBlock)
             {
                 _accessDeniedAlertQueued = true;
@@ -624,6 +944,7 @@ public sealed class EnforceWorker : BackgroundService
 
         _lastUsbBlock = wantUsbBlock;
         _accessDeniedAlertQueued = false;
+        Report("usb", "ok", result.Detail ?? "");
         _logger.LogInformation(
             "USBSTOR {State} (changed={Changed}, detail={Detail})",
             wantUsbBlock ? "BLOCK" : "ALLOW", result.Changed, result.Detail);
@@ -657,11 +978,17 @@ public sealed class EnforceWorker : BackgroundService
         CancellationToken ct)
     {
         _cfg.RefreshCredentials();
-        var hasCreds = !string.IsNullOrWhiteSpace(_cfg.ServerUrl) &&
-                       !string.IsNullOrWhiteSpace(_cfg.DeviceToken);
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var lockdownOn = _cfg.NetworkLockdown && hasCreds && !paused && bundle.LockdownEnabled;
+        // DeviceAuth is not required — fail-closed with network lockdown.
+        var lockdownOn = CameraGateState.WantLockdown(
+            OperatingSystem.IsWindows() && _cfg.CameraGate, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
+        if (!lockdownOn && !ProductionFailClosed.AllowFailOpen(
+                !_cfg.NetworkLockdown ? "disabled_local" : paused ? "paused" : "lockdown_off",
+                out _))
+        {
+            lockdownOn = true;
+        }
         var lockdownAllow = lockdownOn
             ? BuildLockdownBrowserAllowHosts(bundle, wantDomains, _cfg.ServerUrl)
             : null;
@@ -678,6 +1005,7 @@ public sealed class EnforceWorker : BackgroundService
         {
             _lastWebFingerprint = "";
             _webBlock.Set(version, Array.Empty<string>(), DomainBlockEnforcer.CurrentGeneration);
+            Report("web", "ok", "no_domains");
             return;
         }
 
@@ -696,6 +1024,7 @@ public sealed class EnforceWorker : BackgroundService
                 }
             }
             _webBlock.Set(version, wantDomains, DomainBlockEnforcer.CurrentGeneration);
+            Report("web", "ok", wantDomains.Count == 0 ? "clear" : "block");
             return;
         }
 
@@ -752,6 +1081,7 @@ public sealed class EnforceWorker : BackgroundService
                     ct);
             }
             // Do NOT advance fingerprint — retry next tick (PIN leftovers / URLBlocklist).
+            Report("web", "failed", result.Detail ?? "");
             return;
         }
 
@@ -765,12 +1095,14 @@ public sealed class EnforceWorker : BackgroundService
                 wantDomains.Count == 0 ? "web_domain_clear_incomplete" : "web_domain_reconcile_incomplete",
                 result.Detail ?? "",
                 ct);
+            Report("web", "failed", result.Detail ?? "incomplete");
             return;
         }
 
         _lastWebFingerprint = combinedFp;
         _webAccessDeniedAlertQueued = false;
         _webBlock.Set(version, wantDomains, DomainBlockEnforcer.CurrentGeneration);
+        Report("web", "ok", result.Detail ?? "");
         _logger.LogInformation(
             "Web domains {State} (count={Count}, lockdownAllow={Allow}, changed={Changed}, gen={Gen}, detail={Detail})",
             wantDomains.Count > 0 ? "BLOCK" : (lockdownOn ? "LOCKDOWN" : "CLEAR"),

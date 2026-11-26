@@ -1,6 +1,6 @@
 'use client';
 
-import { Loader2, Monitor, Search, Wifi, WifiOff, Circle, PanelLeftClose } from 'lucide-react';
+import { Loader2, Monitor, Search, Wifi, WifiOff, Circle, PanelLeftClose, Camera } from 'lucide-react';
 import type { LiveStreamEmployee } from '@/lib/api';
 
 export function LiveStreamEmployeeSidebar({
@@ -161,6 +161,11 @@ function EmployeeRow({
             <WifiOff className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
           )}
           <span className="text-sm font-medium text-foreground truncate flex-1">{emp.name}</span>
+          {emp.hasWebcam && (
+            <span title="Webcam active">
+              <Camera className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+            </span>
+          )}
           {emp.streaming && (
             <Circle className="w-2 h-2 fill-red-500 text-red-500 shrink-0" />
           )}
@@ -170,6 +175,7 @@ function EmployeeRow({
           {' · '}
           {emp.wsConnected ? 'WS connected' : 'WS off'}
           {emp.clientConnected ? ' · Stream ready' : ''}
+          {emp.hasWebcam ? ' · Webcam' : ''}
           {emp.online && !emp.streamAvailable && emp.clientConnected
             ? ' · Capture unavailable'
             : ''}

@@ -1,6 +1,7 @@
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using OpenCvSharp;
+using client.Core;
 
 namespace client.Services.FaceVerify;
 
@@ -51,6 +52,8 @@ public sealed class FaceRecognitionEngine : IDisposable
     private const float DistanceMaxFrac = 0.48f;
 
     private VideoCapture? _cam;
+    private WebcamSharedMemoryReader? _shmReader;
+    private bool _useSharedMemory;
     private InferenceSession? _det;
     private InferenceSession? _rec;
     private string _detInput = "input.1";
@@ -70,7 +73,7 @@ public sealed class FaceRecognitionEngine : IDisposable
     private Mat? _latestBgr;
 
     public bool IsReady =>
-        _cam != null && _cam.IsOpened() && _rec != null && _det != null && _templates.Count > 0;
+        (_useSharedMemory || (_cam != null && _cam.IsOpened())) && _rec != null && _det != null && _templates.Count > 0;
 
     public bool ModelsReady => _rec != null && _det != null;
 
@@ -90,15 +93,72 @@ public sealed class FaceRecognitionEngine : IDisposable
         LoadModels();
 
         _cam?.Dispose();
-        _cam = new VideoCapture(0, VideoCaptureAPIs.DSHOW);
-        if (!_cam.IsOpened())
+        _cam = null;
+        _shmReader?.Dispose();
+        _shmReader = null;
+        _useSharedMemory = false;
+
+        // Preferred: read the tracker's frames from shared memory (camera already running, no
+        // second open). The tracker may still be starting / reopening the camera right after
+        // sign-in, so give it a few seconds before falling back.
+        if (WebcamSharedMemoryReader.WaitForProducer(SharedFrameWaitMs))
         {
-            _cam.Dispose();
-            _cam = new VideoCapture(0);
+            _shmReader = new WebcamSharedMemoryReader();
+            _useSharedMemory = true;
+            _lastSharedFrameAt = Environment.TickCount64;
+            Console.Error.WriteLine("[face] Using the tracker's shared webcam frames");
         }
-        if (_cam == null || !_cam.IsOpened())
-            throw new InvalidOperationException("Could not open webcam.");
+        else
+        {
+            OpenCameraDirect();
+        }
+    }
+
+    /// <summary>How long to wait for the tracker's shared frames before opening the camera ourselves.</summary>
+    private const int SharedFrameWaitMs = 4000;
+    /// <summary>No new shared frame for this long → switch to the camera directly.</summary>
+    private const int SharedFrameLostMs = 3000;
+    private long _lastSharedFrameAt;
+    private long _handoffRefreshedAt;
+
+    /// <summary>
+    /// Fallback: ask the tracker to release the camera (it closes it within ~1 s), then open it here.
+    /// </summary>
+    private void OpenCameraDirect()
+    {
+        _shmReader?.Dispose();
+        _shmReader = null;
+        _useSharedMemory = false;
+
+        FaceCameraHandoff.Request();
+        _handoffRefreshedAt = Environment.TickCount64;
+        Exception? last = null;
+        var deadline = Environment.TickCount64 + 5000;
+        while (true)
+        {
+            try
+            {
+                _cam?.Dispose();
+                _cam = new VideoCapture(0, VideoCaptureAPIs.DSHOW);
+                if (!_cam.IsOpened())
+                {
+                    _cam.Dispose();
+                    _cam = new VideoCapture(0);
+                }
+                if (_cam.IsOpened())
+                    break;
+            }
+            catch (Exception ex) { last = ex; }
+            if (Environment.TickCount64 >= deadline)
+            {
+                _cam?.Dispose();
+                _cam = null;
+                throw new InvalidOperationException("Could not open webcam.", last);
+            }
+            Thread.Sleep(300); // tracker is still releasing it
+        }
         TryBoostCameraLowLight(_cam);
+        Console.Error.WriteLine("[face] Opened the webcam directly (shared frames unavailable)");
     }
 
     /// <summary>Load SCRFD + buffalo_l recognition without opening the webcam.</summary>
@@ -222,6 +282,37 @@ public sealed class FaceRecognitionEngine : IDisposable
     public bool TryGrabPreview(out Mat? previewBgr)
     {
         previewBgr = null;
+
+        if (_useSharedMemory && _shmReader != null)
+        {
+            if (_shmReader.TryReadLatest(out var frameBgr) && frameBgr != null)
+            {
+                _lastSharedFrameAt = Environment.TickCount64;
+                lock (_frameGate)
+                {
+                    _latestBgr?.Dispose();
+                    _latestBgr = frameBgr; // already our own copy
+                    previewBgr = _latestBgr.Clone();
+                }
+                return true;
+            }
+            // Tracker stopped publishing (restart, camera unplugged/reopened): recover on our own.
+            if (Environment.TickCount64 - _lastSharedFrameAt > SharedFrameLostMs)
+            {
+                Console.Error.WriteLine("[face] Shared webcam frames stopped — switching to the camera directly");
+                try { OpenCameraDirect(); }
+                catch (Exception ex) { Console.Error.WriteLine($"[face] Direct camera failed: {ex.Message}"); }
+            }
+            return false;
+        }
+
+        // Direct mode: keep the hand-off request fresh so the tracker does not reopen the camera.
+        if (Environment.TickCount64 - _handoffRefreshedAt > 60_000)
+        {
+            FaceCameraHandoff.Request();
+            _handoffRefreshedAt = Environment.TickCount64;
+        }
+
         if (_cam == null || !_cam.IsOpened())
             return false;
         try
@@ -831,7 +922,12 @@ public sealed class FaceRecognitionEngine : IDisposable
             _latestBgr?.Dispose();
             _latestBgr = null;
         }
+        _shmReader?.Dispose();
+        _shmReader = null;
+        var hadCamera = _cam != null;
         _cam?.Dispose();
+        _cam = null;
+        if (hadCamera) FaceCameraHandoff.Clear(); // give the camera back to the tracker
         _det?.Dispose();
         _rec?.Dispose();
     }

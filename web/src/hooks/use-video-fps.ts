@@ -26,26 +26,28 @@ export function useVideoFps(
     framesRef.current = 0;
     windowStartRef.current = performance.now();
 
-    const report = (now: number) => {
+    // Report on a fixed 1 s clock, not on frame arrival: the old frame-driven report
+    // averaged a stall into one window and rounded it to "0", then jumped back.
+    const timer = window.setInterval(() => {
+      const now = performance.now();
       const elapsed = now - windowStartRef.current;
-      if (elapsed >= 1000) {
-        setFps(Math.round((framesRef.current * 1000) / elapsed));
-        framesRef.current = 0;
-        windowStartRef.current = now;
-      }
-    };
+      if (elapsed <= 0) return;
+      setFps(Math.round((framesRef.current * 1000) / elapsed));
+      framesRef.current = 0;
+      windowStartRef.current = now;
+    }, 1000);
 
     const video = videoRef.current;
     if (video && typeof video.requestVideoFrameCallback === 'function') {
-      const onFrame = (now: number) => {
+      const onFrame = () => {
         if (cancelled) return;
         framesRef.current += 1;
-        report(now);
         handle = video.requestVideoFrameCallback(onFrame);
       };
       handle = video.requestVideoFrameCallback(onFrame);
       return () => {
         cancelled = true;
+        window.clearInterval(timer);
         if (typeof video.cancelVideoFrameCallback === 'function') {
           video.cancelVideoFrameCallback(handle);
         }
@@ -60,13 +62,13 @@ export function useVideoFps(
       if (v && !v.paused && v.currentTime !== lastTime) {
         lastTime = v.currentTime;
         framesRef.current += 1;
-        report(performance.now());
       }
       rafFallback = requestAnimationFrame(tick);
     };
     rafFallback = requestAnimationFrame(tick);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
       cancelAnimationFrame(rafFallback);
     };
   }, [active, videoRef]);

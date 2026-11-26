@@ -46,6 +46,15 @@ type Config struct {
 	// Screenshots configures offline-first WebP storage (no retention purge yet).
 	Screenshots ScreenshotsConfig
 
+	// ScreenGuard: ONNX models served to PCs + alert snapshot storage.
+	ScreenGuard ScreenGuardConfig
+
+	// CCTV: server-side RTSP checks for sites → NVRs → cameras.
+	CCTV CCTVConfig
+
+	// CameraAttendance: camera_worker detections → attendance + internet gate on the PC.
+	CameraAttendance CameraAttendanceConfig
+
 	// Face configures biometric enrollment media + FaceWorker shared secret.
 	Face FaceConfig
 
@@ -74,12 +83,61 @@ type FaceConfig struct {
 	BuffaloRecPackagePath string
 }
 
+// ScreenGuardConfig: models served at GET /screen-guard/models (the PC runs the flow) and
+// the alert snapshot folder media/screen_guard/{emp}/{yyyy}/{MM}/{dd}/{id}.jpg.
+// CameraAttendanceConfig: the separate camera_worker (GPU) reads every CCTV camera, recognises
+// enrolled faces and reports detections here; a detection inside the employee's current shift
+// window opens that employee's PC internet (DLP camera gate).
+type CameraAttendanceConfig struct {
+	// WorkerAPIKey authenticates /internal/camera-worker/* (empty = worker endpoints disabled).
+	WorkerAPIKey string
+	MediaDir     string
+	// MaxSnapshotBytes caps each detection snapshot JPEG.
+	MaxSnapshotBytes int64
+	// GateEnabled = PCs block the internet (only this server reachable) until the employee is
+	// seen by a camera in the current shift. false = every PC reports the gate open.
+	GateEnabled bool
+	// DedupSec: a detection of the same employee on the same camera within this window is not stored again.
+	DedupSec int
+	// MatchThreshold / Margin / MinFacePx / FrameIntervalMs are handed to the worker in its config.
+	MatchThreshold  float64
+	MatchMargin     float64
+	MinFacePx       int
+	FrameIntervalMs int
+	ConfirmHits     int
+}
+
+type ScreenGuardConfig struct {
+	ModelsDir        string
+	MediaDir         string
+	MaxSnapshotBytes int64
+}
+
+// CCTVConfig tunes the server's own RTSP probes (connection test, channel scan, health sweep).
+type CCTVConfig struct {
+	CredentialKey     string // CCTV_CREDENTIAL_KEY, else JWT_SECRET (AES-GCM for stored passwords)
+	ProbeTimeoutSec   int
+	ProbeConcurrency  int
+	HealthIntervalSec int // 0 = no background sweep
+
+	// Live camera relay (RTSP → WebRTC) for the control room.
+	LiveMaxCameras       int // cameras pulled at once
+	LiveMaxViewers       int // viewers per camera
+	ControlRoomMaxViewer int // people inside the control room at once
+
+	// H.265 → H.264 conversion for the browser (FFmpeg). Path "" = ffmpeg on PATH, "off" = none.
+	FFmpegPath        string
+	TranscodeMaxWidth int
+	TranscodeKbps     int
+	TranscodeEncoder  string
+}
+
 // ScreenshotsConfig points at media/screenshots/{emp}/{yyyy}/{MM}/{dd}/….
 type ScreenshotsConfig struct {
-	Dir              string
-	MaxUploadBytes   int64
-	UploadRPS        float64
-	UploadBurst      int
+	Dir            string
+	MaxUploadBytes int64
+	UploadRPS      float64
+	UploadBurst    int
 }
 
 // ScaleConfig controls rate limits, sync admission, Asynq workers, and Redis cache TTLs.
@@ -277,18 +335,51 @@ func Load() (*Config, error) {
 			DownloadRetryAfterSec:  getEnvInt("RELEASE_DOWNLOAD_RETRY_AFTER_SEC", 60),
 		},
 
+		ScreenGuard: ScreenGuardConfig{
+			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "phone_worker/screenguard/models")),
+			MediaDir:         strings.TrimSpace(getEnv("SCREEN_GUARD_MEDIA_DIR", "media/screen_guard")),
+			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
+		},
+
+		CameraAttendance: CameraAttendanceConfig{
+			WorkerAPIKey:     strings.TrimSpace(getEnv("CAMERA_WORKER_API_KEY", "")),
+			MediaDir:         strings.TrimSpace(getEnv("CAMERA_ATTENDANCE_MEDIA_DIR", "media/camera_attendance")),
+			MaxSnapshotBytes: getEnvInt64("CAMERA_ATTENDANCE_MAX_SNAPSHOT_BYTES", 2<<20),
+			GateEnabled:      getEnvBool("CAMERA_ATTENDANCE_GATE_ENABLED", true),
+			DedupSec:         getEnvInt("CAMERA_ATTENDANCE_DEDUP_SEC", 60),
+			MatchThreshold:   getEnvFloat("CAMERA_MATCH_THRESHOLD", 0.45),
+			MatchMargin:      getEnvFloat("CAMERA_MATCH_MARGIN", 0.05),
+			MinFacePx:        getEnvInt("CAMERA_MIN_FACE_PX", 40),
+			FrameIntervalMs:  getEnvInt("CAMERA_FRAME_INTERVAL_MS", 500),
+			ConfirmHits:      getEnvInt("CAMERA_CONFIRM_HITS", 2),
+		},
+
+		CCTV: CCTVConfig{
+			CredentialKey:        strings.TrimSpace(getEnv("CCTV_CREDENTIAL_KEY", "")),
+			ProbeTimeoutSec:      getEnvInt("CCTV_PROBE_TIMEOUT_SEC", 5),
+			ProbeConcurrency:     getEnvInt("CCTV_PROBE_CONCURRENCY", 8),
+			HealthIntervalSec:    getEnvInt("CCTV_HEALTH_INTERVAL_SEC", 300),
+			LiveMaxCameras:       getEnvInt("CCTV_LIVE_MAX_CAMERAS", 64),
+			LiveMaxViewers:       getEnvInt("CCTV_LIVE_MAX_VIEWERS_PER_CAMERA", 8),
+			ControlRoomMaxViewer: getEnvInt("CONTROL_ROOM_MAX_VIEWERS", 2),
+			FFmpegPath:           strings.TrimSpace(getEnv("CCTV_FFMPEG_PATH", "")),
+			TranscodeMaxWidth:    getEnvInt("CCTV_TRANSCODE_MAX_WIDTH", 1280),
+			TranscodeKbps:        getEnvInt("CCTV_TRANSCODE_KBPS", 2000),
+			TranscodeEncoder:     strings.TrimSpace(getEnv("CCTV_TRANSCODE_ENCODER", "h264_nvenc")),
+		},
+
 		Screenshots: ScreenshotsConfig{
 			Dir:            strings.TrimSpace(getEnv("SCREENSHOTS_DIR", "media/screenshots")),
 			MaxUploadBytes: getEnvInt64("SCREENSHOTS_MAX_UPLOAD_BYTES", 2<<20),
 		},
 
 		Face: FaceConfig{
-			Dir:                strings.TrimSpace(getEnv("FACE_MEDIA_DIR", "media/faces")),
-			MaxUploadBytes:     getEnvInt64("FACE_MAX_UPLOAD_BYTES", 3<<20),
-			MaxFilesPerJob:     getEnvInt("FACE_MAX_FILES_PER_JOB", 16),
-			WorkerAPIKey:       strings.TrimSpace(getEnv("FACE_WORKER_API_KEY", "")),
-			WorkerURL:          strings.TrimRight(strings.TrimSpace(getEnv("FACE_WORKER_URL", "http://127.0.0.1:8010")), "/"),
-			EmbeddingKeySecret: strings.TrimSpace(getEnv("FACE_EMBEDDING_KEY", "")),
+			Dir:                   strings.TrimSpace(getEnv("FACE_MEDIA_DIR", "media/faces")),
+			MaxUploadBytes:        getEnvInt64("FACE_MAX_UPLOAD_BYTES", 3<<20),
+			MaxFilesPerJob:        getEnvInt("FACE_MAX_FILES_PER_JOB", 16),
+			WorkerAPIKey:          strings.TrimSpace(getEnv("FACE_WORKER_API_KEY", "")),
+			WorkerURL:             strings.TrimRight(strings.TrimSpace(getEnv("FACE_WORKER_URL", "http://127.0.0.1:8010")), "/"),
+			EmbeddingKeySecret:    strings.TrimSpace(getEnv("FACE_EMBEDDING_KEY", "")),
 			ModelsDir:             strings.TrimSpace(getEnv("FACE_MODELS_DIR", "face_worker/models")),
 			BuffaloDetPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_DET_ONNX", "face_worker/models/det_10g.onnx")),
 			BuffaloRecPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_REC_ONNX", "face_worker/models/w600k_r50.onnx")),
@@ -327,6 +418,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.JWT.Secret == "" {
 		return nil, fmt.Errorf("JWT_SECRET is required")
+	}
+	if cfg.CCTV.CredentialKey == "" {
+		cfg.CCTV.CredentialKey = cfg.JWT.Secret
 	}
 	if cfg.Face.EmbeddingKeySecret == "" {
 		cfg.Face.EmbeddingKeySecret = cfg.JWT.Secret

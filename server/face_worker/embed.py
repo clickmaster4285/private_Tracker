@@ -49,19 +49,85 @@ def ort_thread_count() -> int:
     return max(1, os.cpu_count() or 4)
 
 
+# GPU providers, in preference order. CPU is never added beside these: ONNX Runtime
+# would otherwise swallow a CUDA/DirectML load failure and run the whole model on the CPU.
+GPU_PROVIDERS = ("CUDAExecutionProvider", "DmlExecutionProvider")
+
+
+def wanted_ort_providers() -> list[str]:
+    # CUDA first (newer NVIDIA + CUDA toolkit). DirectML second (Windows NVIDIA/AMD/Intel,
+    # including Quadro P4000, which current CUDA 12/13 builds do not support).
+    raw = env("FACE_ORT_PROVIDERS", "CUDAExecutionProvider,DmlExecutionProvider")
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
 def make_ort_session(onnx_path: Path):
     import onnxruntime as ort
 
+    wanted = wanted_ort_providers()
+    available = list(ort.get_available_providers())
+    gpu_wanted = [p for p in wanted if p in GPU_PROVIDERS]
+    cpu_only = not gpu_wanted and wanted == ["CPUExecutionProvider"]
+
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    threads = ort_thread_count()
-    opts.intra_op_num_threads = threads
-    opts.inter_op_num_threads = threads
-    return ort.InferenceSession(
-        str(onnx_path),
-        sess_options=opts,
-        providers=["CPUExecutionProvider"],
-    )
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+
+    if cpu_only:
+        threads = ort_thread_count()
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        providers: list[Any] = ["CPUExecutionProvider"]
+        provider_name = "CPUExecutionProvider"
+    else:
+        if not gpu_wanted:
+            gpu_wanted = list(GPU_PROVIDERS)
+        chosen = next((p for p in gpu_wanted if p in available), "")
+        if not chosen:
+            raise RuntimeError(
+                "No GPU execution provider is installed, so the model was not started. "
+                f"onnxruntime sees only {available}. "
+                "Quit the CPU package (pip uninstall onnxruntime). "
+                "Quadro P4000 / other Pascal cards: pip install onnxruntime-directml "
+                "(current onnxruntime-gpu needs CUDA 12 or 13 and has no Pascal kernels). "
+                "A Turing-or-newer NVIDIA card: pip install onnxruntime-gpu, with the matching CUDA and cuDNN."
+            )
+        # One CPU thread, and no spin. The old default (one thread per core, spinning)
+        # pegs the CPU even while the GPU is doing the math.
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        device = env("FACE_ORT_DEVICE_ID", "0") or "0"
+        if chosen == "CUDAExecutionProvider":
+            provider_opts = {
+                "device_id": device,
+                "arena_extend_strategy": "kNextPowerOfTwo",
+                "cudnn_conv_algo_search": "HEURISTIC",
+                "do_copy_in_default_stream": "1",
+            }
+        else:
+            provider_opts = {"device_id": device}
+        providers = [(chosen, provider_opts)]
+        provider_name = chosen
+
+    try:
+        sess = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=opts,
+            providers=providers,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"GPU session failed for {onnx_path.name} ({provider_name}): {exc}. "
+            "The model was not moved to the CPU."
+        ) from exc
+    active = sess.get_providers()
+    if provider_name not in active:
+        raise RuntimeError(
+            f"{onnx_path.name} loaded on {active}, not {provider_name}. Refusing to run on the CPU."
+        )
+    return sess
 
 
 def _candidate_paths(raw: str, filename: str) -> list[Path]:

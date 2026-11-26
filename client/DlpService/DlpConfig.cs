@@ -54,6 +54,41 @@ public sealed class DlpConfig
     /// </summary>
     public bool FileTransferBlock { get; init; } = true;
     /// <summary>
+    /// Startup apps (Run keys + Startup folders) default OFF; only product, Windows
+    /// components and published allow.apps stay on. false = restore what we turned off.
+    /// </summary>
+    public bool StartupBlock { get; private set; } = true;
+    /// <summary>
+    /// Shift-account PCs: hide "Switch user" and sign out another user's session left
+    /// disconnected longer than <see cref="SingleSessionGraceSec"/> while someone works.
+    /// </summary>
+    public bool SingleSession { get; private set; } = true;
+    public int SingleSessionGraceSec { get; private set; } = 120;
+    /// <summary>
+    /// Hide "Switch user" (HideFastUserSwitching=1). Default false: Switch user stays available and
+    /// the guard signs the previous user out after the grace period instead.
+    /// </summary>
+    public bool HideSwitchUser { get; private set; }
+    /// <summary>
+    /// Sign the previous user out as soon as another user is active (checked every 2 s) and start
+    /// the new user's tracker right away. false = wait SingleSessionGraceSec.
+    /// </summary>
+    public bool SwitchImmediate { get; private set; } = true;
+    /// <summary>
+    /// Windows logon hours per employee account = that employee's shift (ALPHA_DLP_LOGON_HOURS).
+    /// Outside the shift Windows refuses the sign-in, face lock on or off.
+    /// </summary>
+    public bool LogonHours { get; private set; } = true;
+    /// <summary>
+    /// Camera attendance gate (ALPHA_DLP_CAMERA_GATE): internet limited to the server until a
+    /// CCTV camera recognises the employee in the current shift (see CameraGateWorker).
+    /// </summary>
+    public bool CameraGate { get; private set; } = true;
+    /// <summary>Re-check interval while the camera gate is open (seconds; closed = 15 s).</summary>
+    public int CameraGatePollSec { get; private set; } = 60;
+    /// <summary>Accounts never signed out by the single-session guard (IT / admin), <c>;</c>-separated.</summary>
+    public IReadOnlyList<string> SingleSessionExemptUsers { get; private set; } = [];
+    /// <summary>
     /// After tracker login (credentials appear mid-run): pre-kill non-allowlisted apps,
     /// force-apply blockers, then reboot once. Off = no reboot (still polls policy).
     /// </summary>
@@ -128,8 +163,10 @@ public sealed class DlpConfig
 
         var cfg = new DlpConfig
         {
-            Enabled = GetBool("ALPHA_DLP_ENABLED", false),
-            ServerUrl = (Environment.GetEnvironmentVariable("ALPHA_SERVER_URL") ?? "").TrimEnd('/'),
+            // Fail-closed ship default: blockers arm unless explicitly disabled.
+            Enabled = GetBool("ALPHA_DLP_ENABLED", true),
+            ServerUrl = ServerUrlNormalizer.Normalize(
+                Environment.GetEnvironmentVariable("ALPHA_SERVER_URL")),
             DeviceToken = Environment.GetEnvironmentVariable("ALPHA_DEVICE_TOKEN") ?? "",
             DataDir = Environment.GetEnvironmentVariable("ALPHA_DLP_DATA_DIR") is { Length: > 0 } d
                 ? d
@@ -149,6 +186,16 @@ public sealed class DlpConfig
             PortBlock = GetBool("ALPHA_DLP_PORT_BLOCK", true),
             DeleteBlock = GetBool("ALPHA_DLP_DELETE_BLOCK", true),
             FileTransferBlock = GetBool("ALPHA_DLP_FILE_TRANSFER_BLOCK", true),
+            StartupBlock = GetBool("ALPHA_DLP_STARTUP_BLOCK", true),
+            SingleSession = GetBool("ALPHA_DLP_SINGLE_SESSION", true),
+            SingleSessionGraceSec = Math.Clamp(GetInt("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", 120), 30, 3600),
+            HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false),
+            SwitchImmediate = GetBool("ALPHA_DLP_SWITCH_IMMEDIATE", true),
+            LogonHours = GetBool("ALPHA_DLP_LOGON_HOURS", true),
+            CameraGate = GetBool("ALPHA_DLP_CAMERA_GATE", true),
+            CameraGatePollSec = Math.Clamp(GetInt("ALPHA_DLP_CAMERA_GATE_POLL_SEC", 60), 15, 3600),
+            SingleSessionExemptUsers = (Environment.GetEnvironmentVariable("ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS") ?? "")
+                .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
             LoginReboot = GetBool("ALPHA_DLP_LOGIN_REBOOT", true),
             LoginRebootDelaySec = Math.Clamp(GetInt("ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC", 5), 5, 120),
             MaxLocalAlerts = GetInt("ALPHA_DLP_MAX_LOCAL_ALERTS", 50_000),
@@ -182,25 +229,41 @@ public sealed class DlpConfig
     }
 
     /// <summary>
-    /// Re-read device.auth / env so workers can start after a post-boot tracker login.
-    /// Never clears a non-empty value already held unless the file has a newer token.
+    /// Re-read device.auth / tracker SQLite / env so workers pick up a post-boot login.
+    /// Tracker SQLite is preferred when present — a stale <c>device.auth</c> after reinstall
+    /// was causing 401 on policy pull and antivirus sync while the tracker itself synced OK.
     /// </summary>
     public void RefreshCredentials()
     {
         if (DeviceCredentialStore.TryLoad(out var fileUrl, out var fileTok))
         {
-            if (!string.IsNullOrWhiteSpace(fileUrl))
-                ServerUrl = fileUrl;
+            var normalizedFile = ServerUrlNormalizer.Normalize(fileUrl);
+            if (!string.IsNullOrWhiteSpace(normalizedFile))
+                ServerUrl = normalizedFile;
             if (!string.IsNullOrWhiteSpace(fileTok))
                 DeviceToken = fileTok;
         }
 
-        var envUrl = (Environment.GetEnvironmentVariable("ALPHA_SERVER_URL") ?? "").TrimEnd('/');
+        // Prefer the live tracker DB token when it differs or file was empty.
+        if (TrackerTokenProbe.TryReadNewest(out var dbTok, out _))
+        {
+            if (string.IsNullOrWhiteSpace(DeviceToken) ||
+                !string.Equals(DeviceToken, dbTok, StringComparison.Ordinal))
+                DeviceToken = dbTok;
+        }
+
+        var envUrl = ServerUrlNormalizer.Normalize(
+            Environment.GetEnvironmentVariable("ALPHA_SERVER_URL"));
         var envTok = Environment.GetEnvironmentVariable("ALPHA_DEVICE_TOKEN") ?? "";
-        if (string.IsNullOrWhiteSpace(ServerUrl) && !string.IsNullOrWhiteSpace(envUrl))
+        if (!string.IsNullOrWhiteSpace(envUrl) &&
+            (string.IsNullOrWhiteSpace(ServerUrl) || ServerUrlNormalizer.NeedsRewrite(ServerUrl)))
             ServerUrl = envUrl;
         if (string.IsNullOrWhiteSpace(DeviceToken) && !string.IsNullOrWhiteSpace(envTok))
             DeviceToken = envTok;
+
+        ServerUrl = ServerUrlNormalizer.Normalize(ServerUrl);
+        if (!string.IsNullOrWhiteSpace(DeviceToken))
+            Environment.SetEnvironmentVariable("ALPHA_DEVICE_TOKEN", DeviceToken);
     }
 
     /// <summary>
@@ -214,6 +277,16 @@ public sealed class DlpConfig
         NetworkLockdown = GetBool("ALPHA_DLP_NETWORK_LOCKDOWN", true);
         AppBlock = GetBool("ALPHA_DLP_APP_BLOCK", true);
         PortBlock = GetBool("ALPHA_DLP_PORT_BLOCK", true);
+        StartupBlock = GetBool("ALPHA_DLP_STARTUP_BLOCK", true);
+        SingleSession = GetBool("ALPHA_DLP_SINGLE_SESSION", true);
+        SingleSessionGraceSec = Math.Clamp(GetInt("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", 120), 30, 3600);
+        HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false);
+        SwitchImmediate = GetBool("ALPHA_DLP_SWITCH_IMMEDIATE", true);
+        LogonHours = GetBool("ALPHA_DLP_LOGON_HOURS", true);
+        CameraGate = GetBool("ALPHA_DLP_CAMERA_GATE", true);
+        CameraGatePollSec = Math.Clamp(GetInt("ALPHA_DLP_CAMERA_GATE_POLL_SEC", CameraGatePollSec), 15, 3600);
+        SingleSessionExemptUsers = (Environment.GetEnvironmentVariable("ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS") ?? "")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var poll = GetInt("ALPHA_DLP_POLICY_POLL_SEC", PolicyPollSec);
         if (poll > 0) PolicyPollSec = poll;
         var enforce = GetInt("ALPHA_DLP_ENFORCE_TICK_SEC", EnforceTickSec);

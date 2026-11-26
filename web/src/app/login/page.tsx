@@ -6,6 +6,7 @@ import { motion } from 'framer-motion';
 import { Eye, EyeOff, Shield, LogIn, Activity, Users, BarChart3, Lock, Zap, Globe } from 'lucide-react';
 import { APP_NAME, APP_SHORT_NAME } from '@/config';
 import { useAuth } from '@/lib/auth';
+import { getLandingPath } from '@/components/layout/AppSidebar';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
@@ -30,21 +31,22 @@ const stats = [
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { login, isAuthenticated, isLoading: authLoading } = useAuth();
+  const { login, isAuthenticated, isLoading: authLoading, user } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  const redirectTo = searchParams.get('redirect') || '/dashboard';
+  const redirectTo = searchParams.get('redirect');
 
-  // If already authenticated, redirect
+  // Signed in (now or already): go to the first page this user's role may open —
+  // never a fixed /dashboard, which sent roles without Dashboard to /unauthorized.
   useEffect(() => {
-    if (!authLoading && isAuthenticated) {
-      router.replace('/dashboard');
+    if (!authLoading && isAuthenticated && user) {
+      router.replace(getLandingPath(user, redirectTo));
     }
-  }, [authLoading, isAuthenticated, router]);
+  }, [authLoading, isAuthenticated, user, redirectTo, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -57,7 +59,7 @@ function LoginForm() {
         toast.success('Welcome back!', {
           description: 'You have been logged in successfully.',
         });
-        router.replace(redirectTo);
+        // The effect above navigates once the signed-in user (with permissions) is in state.
       } else {
         setError(result.error || 'Login failed');
         toast.error('Login failed', {

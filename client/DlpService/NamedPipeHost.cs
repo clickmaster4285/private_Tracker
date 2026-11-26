@@ -12,7 +12,7 @@ namespace AlphaAITracker.Service;
 /// <summary>
 /// IPC host: Windows named pipe (\\.\pipe\&lt;WINDOWS_DLP_PIPE_NAME&gt;) or Linux
 /// Unix socket (<c>/var/lib/&lt;pkg&gt;/dlp/dlp.sock</c>).
-/// Ops: GetPolicyVersion, Health, AuthorizeTeardown, ApplyTeardownGate,
+/// Ops: GetPolicyVersion, GetEnforceStatus, Health, AuthorizeTeardown, ApplyTeardownGate,
 /// GetUpdateStatus, RequestUpdateCheck, RequestPolicyPull, EnsureAvSelfProtection.
 /// Always listens so update/teardown IPC works even when
 /// <c>ALPHA_DLP_ENABLED=false</c> (DLP-only ops then return <c>dlp_disabled</c>).
@@ -65,8 +65,11 @@ public sealed class NamedPipeHost : BackgroundService
             return;
         }
 
+        // Listen before the database opens. A locked dlp.db used to keep this
+        // process Running in Services while the pipe did not exist, and the
+        // tracker reported "service is not running."
         if (_cfg.Enabled)
-            await _store.InitializeAsync(stoppingToken);
+            _ = InitializeStoreInBackground(stoppingToken);
         else
             _logger.LogInformation(
                 "NamedPipeHost listening for update IPC (ALPHA_DLP_ENABLED=false)");
@@ -85,7 +88,9 @@ public sealed class NamedPipeHost : BackgroundService
                 // LocalSystem default pipe ACL denies interactive users — CLI
                 // AuthorizeTeardown / ApplyTeardownGate would get Access Denied.
                 var server = CreatePipeServer(_cfg.PipeName, maxConcurrent);
-                _ = Task.Run(async () =>
+                // LongRunning: AppLocker PowerShell must not starve the shared pool used by
+                // GetEnforceStatus while Set-AppLockerPolicy runs on EnforceWorker.
+                _ = Task.Factory.StartNew(async () =>
                 {
                     try
                     {
@@ -105,7 +110,7 @@ public sealed class NamedPipeHost : BackgroundService
                         try { await server.DisposeAsync(); } catch { /* ignore */ }
                         try { slot.Release(); } catch { /* ignore */ }
                     }
-                }, CancellationToken.None);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -113,9 +118,44 @@ public sealed class NamedPipeHost : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "Named pipe accept loop error");
+                _logger.LogWarning(ex, "Named pipe accept loop error on {Pipe}", _cfg.PipeName);
                 try { slot.Release(); } catch { /* ignore */ }
                 try { await Task.Delay(500, stoppingToken); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    private async Task InitializeStoreInBackground(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var openBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                openBudget.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    await _store.InitializeAsync(openBudget.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Policy store did not open within 15s; pipe stays up");
+                    EnforceStatus.Shared.NoteStoreFailed("dlp.db did not open within 15 seconds");
+                    await _store.InitializeAsync(ct);
+                }
+                _logger.LogInformation("Policy store ready");
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Policy store init failed; pipe stays open and will retry");
+                EnforceStatus.Shared.NoteStoreFailed(ex.Message);
+                try { await Task.Delay(TimeSpan.FromSeconds(2), ct); }
+                catch (OperationCanceledException) { return; }
             }
         }
     }
@@ -139,19 +179,30 @@ public sealed class NamedPipeHost : BackgroundService
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
+        // Synchronize is required. Without it CreateFile on the pipe returns
+        // access denied even though the service process is running.
+        var clientRights = PipeAccessRights.ReadWrite
+            | PipeAccessRights.CreateNewInstance
+            | PipeAccessRights.Synchronize;
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-            PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
+            clientRights,
+            AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            clientRights,
             AccessControlType.Allow));
 
+        // A full request line must fit without the server already reading.
+        // A zero buffer makes the client's write wait forever (write_timeout).
         return NamedPipeServerStreamAcl.Create(
             pipeName,
             PipeDirection.InOut,
             maxNumberOfServerInstances: maxInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous,
-            inBufferSize: 0,
-            outBufferSize: 0,
+            inBufferSize: 64 * 1024,
+            outBufferSize: 64 * 1024,
             security);
     }
 
@@ -244,16 +295,13 @@ public sealed class NamedPipeHost : BackgroundService
 
     private async Task HandleClientAsync(NamedPipeServerStream server, CancellationToken ct)
     {
-        using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
-        await using var writer = new StreamWriter(server, Encoding.UTF8, leaveOpen: true) { AutoFlush = true };
-
         // Bound read so an abandoned client cannot hold a pipe instance forever.
         using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         readCts.CancelAfter(TimeSpan.FromSeconds(20));
         string? line;
         try
         {
-            line = await reader.ReadLineAsync(readCts.Token);
+            line = await ReadPipeLineAsync(server, readCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -262,7 +310,36 @@ public sealed class NamedPipeHost : BackgroundService
         if (string.IsNullOrWhiteSpace(line)) return;
 
         var response = await DispatchLineAsync(line, server, ct);
-        await writer.WriteLineAsync(response.AsMemory(), ct);
+        var bytes = Encoding.UTF8.GetBytes(response + "\n");
+        try
+        {
+            // Synchronous write fills the outbound buffer. WriteAsync here deadlocks
+            // with the tracker's read the same way the client write used to.
+            server.Write(bytes, 0, bytes.Length);
+            server.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            /* client gave up */
+        }
+    }
+
+    private static async Task<string?> ReadPipeLineAsync(NamedPipeServerStream server, CancellationToken ct)
+    {
+        var buffer = new byte[1];
+        var sb = new StringBuilder(256);
+        while (sb.Length < 64_000)
+        {
+            var n = await server.ReadAsync(buffer.AsMemory(0, 1), ct);
+            if (n <= 0)
+                return sb.Length > 0 ? sb.ToString() : null;
+            var ch = (char)buffer[0];
+            if (ch == '\n')
+                return sb.ToString().TrimEnd('\r');
+            if (ch != '\r')
+                sb.Append(ch);
+        }
+        return sb.ToString();
     }
 
     private async Task<string> DispatchLineAsync(
@@ -281,6 +358,9 @@ public sealed class NamedPipeHost : BackgroundService
                 // blocks loading the product's own natives (onnxruntime.dll).
                 "EnsureAvSelfProtection" => await EnsureAvSelfProtectionJson(ct),
                 "GetPolicyVersion" => await RequireDlp(() => GetPolicyVersionJson(ct)),
+                "GetEnforceStatus" => RequireDlpSync(GetEnforceStatusJson),
+                // Shift store (independent of ALPHA_DLP_ENABLED): face lock + end-of-shift check.
+                "GetShift" => GetShiftJson(doc.RootElement),
                 "Health" => await HealthJson(ct),
                 "GetWebBlockStatus" => await RequireDlp(() => GetWebBlockStatusJson(ct)),
                 // Teardown unlock must work even when ALPHA_DLP_ENABLED=false (pipe still
@@ -297,10 +377,19 @@ public sealed class NamedPipeHost : BackgroundService
         }
     }
 
-    /// <summary>Server pushed "policy_changed" (via the tracker's WebSocket) — pull now.</summary>
+    /// <summary>
+    /// Server pushed "policy_changed", or the policy-gate Retry button. Pull now and
+    /// wake Enforce so blockers re-apply (TCP-kill CDN sockets) even when the
+    /// published version is unchanged.
+    /// </summary>
     private static string RequestPolicyPullJson()
     {
         DlpSignals.RequestPull();
+        DlpSignals.RequestEnforce();
+        // The server pushes policy_changed to one PC when a camera sees its employee.
+        DlpSignals.RequestCameraGate();
+        // The server sends the same push after a shift edit / reassignment.
+        DlpSignals.RequestLogonHours();
         return JsonSerializer.Serialize(new { ok = true, queued = true });
     }
 
@@ -308,7 +397,7 @@ public sealed class NamedPipeHost : BackgroundService
     {
         if (!_cfg.AvEnforce)
             return JsonSerializer.Serialize(new { ok = false, error = "av_enforce_disabled" });
-        var r = await AvSelfProtection.RunAsync(force: false, ct);
+        var r = await AvSelfProtection.RunAsync(AvSelfProtection.Trigger.Pipe, ct);
         if (r.Added.Count > 0 || r.Restored.Count > 0)
         {
             _logger.LogWarning("Pipe EnsureAvSelfProtection: added={Added} restored={Restored}",
@@ -338,12 +427,44 @@ public sealed class NamedPipeHost : BackgroundService
         return await action();
     }
 
+    /// <summary>
+    /// <c>{op:"GetShift", employeeId}</c> → the service's stored shift for that employee:
+    /// <c>{ok, found, noShift, fetchedAt, schedule}</c> (schedule = the server's
+    /// /schedules/me object). Shift times only — nothing sensitive.
+    /// </summary>
+    private static string GetShiftJson(JsonElement root)
+    {
+        var employeeId = root.TryGetProperty("employeeId", out var e) && e.ValueKind == JsonValueKind.String
+            ? e.GetString() ?? "" : "";
+        var entry = ShiftStore.Load(employeeId);
+        if (entry == null)
+            return JsonSerializer.Serialize(new { ok = true, found = false });
+        JsonElement? schedule = null;
+        if (!entry.NoShift && !string.IsNullOrWhiteSpace(entry.ScheduleJson))
+        {
+            try { using var d = JsonDocument.Parse(entry.ScheduleJson); schedule = d.RootElement.Clone(); }
+            catch { /* corrupt → treated as not found below */ }
+            if (schedule == null)
+                return JsonSerializer.Serialize(new { ok = true, found = false });
+        }
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            found = true,
+            noShift = entry.NoShift,
+            fetchedAt = entry.FetchedAt,
+            schedule,
+        });
+    }
+
     private string RequireDlpSync(Func<string> action)
     {
         if (!_cfg.Enabled)
             return JsonSerializer.Serialize(new { ok = false, error = "dlp_disabled" });
         return action();
     }
+
+    private static string GetEnforceStatusJson() => EnforceStatus.Shared.ToJson();
 
     private async Task<string> GetPolicyVersionJson(CancellationToken ct)
     {
@@ -375,6 +496,8 @@ public sealed class NamedPipeHost : BackgroundService
             appBlock = _cfg.AppBlock,
             deleteBlock = _cfg.DeleteBlock,
             fileTransferBlock = _cfg.FileTransferBlock,
+            startupBlock = _cfg.StartupBlock,
+            singleSession = _cfg.SingleSession,
             loginReboot = _cfg.LoginReboot,
             avEnforce = _cfg.AvEnforce,
             update = _updateState.Snapshot(),
@@ -524,6 +647,18 @@ public sealed class NamedPipeHost : BackgroundService
                     _logger.LogWarning(
                         "Teardown cleared file-transfer browser policies (changed={Changed}, detail={Detail})",
                         ft.Changed, ft.Detail);
+                    var su = StartupAppEnforcer.Clear();
+                    _logger.LogWarning(
+                        "Teardown restored startup apps (changed={Changed}, detail={Detail})",
+                        su.Changed, su.Detail);
+                    var sg = SessionGuardEnforcer.Clear();
+                    _logger.LogWarning(
+                        "Teardown restored Switch user (changed={Changed}, detail={Detail})",
+                        sg.Changed, sg.Detail);
+                    var lh = LogonHoursEnforcer.RestoreAll();
+                    _logger.LogWarning(
+                        "Teardown restored Windows logon hours (changed={Changed}, detail={Detail})",
+                        lh.Changed, lh.Detail);
                     ServiceAclHardener.TryApplyOpen(_logger);
                 }
 

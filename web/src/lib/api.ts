@@ -322,6 +322,9 @@ export interface Employee {
   hasUserLogin: boolean;
   /** True when an active face profile exists (enrollment complete). */
   faceEnrolled?: boolean;
+  /** Extra minutes granted for today ("Give extra time"), list endpoint only. */
+  extraBeforeToday?: number;
+  extraAfterToday?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -460,7 +463,13 @@ export const employeesApi = {
     request<FaceProfile>('/employees/' + id + '/face-profile'),
 
   revokeFaceProfile: (id: string) =>
-    request<{ revoked: boolean }>('/employees/' + id + '/face-profile', { method: 'DELETE' }),
+    request<{
+      revoked: boolean;
+      deletedEmbeddings: number;
+      deletedImages: number;
+      deletedJobs?: number;
+      deletedProfiles?: number;
+    }>('/employees/' + id + '/face-profile', { method: 'DELETE' }),
 
   /** Same-origin image path for an enrollment sample (cookies via rewrite). */
   faceSampleImagePath: (employeeId: string, sampleId: string) =>
@@ -981,6 +990,8 @@ export interface MonitoredApp {
   typeColor: string;
   categoryId?: number;
   categoryName: string;
+  /** > 0 when the server holds an icon (unix seconds of last change — cache-buster). */
+  iconVersion?: number;
 }
 
 export interface MonitoredSite {
@@ -1057,9 +1068,15 @@ export const monitoringApi = {
   apps: {
     list: (params?: {
       search?: string; typeId?: number; categoryId?: number; unclassified?: boolean;
+      /** 'windows' hides Linux/macOS catalog rows. */
+      os?: 'windows';
       page?: number; perPage?: number;
     }) =>
       request<MonitoredAppListResponse>('/monitoring/apps', { params: params as Record<string, string | number | boolean | undefined> }),
+
+    /** PNG icon URL for a catalog app (cookie-authenticated; same-site proxy). */
+    iconSrc: (id: string, version?: number) =>
+      `${API_BASE}/monitoring/apps/${encodeURIComponent(id)}/icon${version ? `?v=${version}` : ''}`,
 
     classify: (id: string, data: ClassificationPayload) =>
       request<{ message: string }>('/monitoring/apps/' + id, { method: 'PATCH', body: data }),
@@ -1246,6 +1263,9 @@ export interface AttendanceRecord {
   offShiftSeconds: number;
   status: AttendanceStatus;
   lateMinutes: number;
+  /** "face_verified" when firstActiveAt is the first successful face verification. */
+  arrivalSource?: 'face_verified' | 'activity';
+  verifiedArrivalAt?: string | null;
 }
 
 export interface AttendanceRangeResponse {
@@ -1322,6 +1342,40 @@ export interface DaySessionEventsResponse {
   data: SessionEventRow[];
   total: number;
 }
+
+// ── Give extra time (per employee, minutes before shift start / after shift end) ──
+export interface ShiftExtension {
+  id: number;
+  employeeId: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  beforeMinutes: number;
+  afterMinutes: number;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ShiftExtensionInput {
+  employeeId: string;
+  startDate: string;
+  endDate?: string;
+  beforeMinutes: number;
+  afterMinutes: number;
+  reason?: string;
+}
+
+export const shiftExtensionsApi = {
+  /** Current + upcoming grants for one employee (EMP-… business id). */
+  list: (employeeId: string) =>
+    request<{ data: ShiftExtension[] }>('/shift-extensions', { params: { employeeId } }),
+
+  create: (data: ShiftExtensionInput) =>
+    request<ShiftExtension>('/shift-extensions', { method: 'POST', body: data }),
+
+  delete: (id: number) =>
+    request<{ message: string }>(`/shift-extensions/${id}`, { method: 'DELETE' }),
+};
 
 export const holidaysApi = {
   list: () => request<HolidayListResponse>('/holidays'),
@@ -1408,7 +1462,7 @@ export const geofenceApi = {
   }) =>
     request<GeofenceZone>('/geofence-zones', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body,
     }),
   update: (
     id: number,
@@ -1422,7 +1476,7 @@ export const geofenceApi = {
   ) =>
     request<GeofenceZone>(`/geofence-zones/${id}`, {
       method: 'PUT',
-      body: JSON.stringify(body),
+      body,
     }),
   delete: (id: number) =>
     request<{ message: string }>(`/geofence-zones/${id}`, { method: 'DELETE' }),
@@ -1531,6 +1585,8 @@ export interface LiveStreamEmployee {
   streamAvailable: boolean;
   /** Live-stream WebRTC push signaling socket. */
   clientConnected: boolean;
+  /** Whether the desktop client has an active or detected webcam available. */
+  hasWebcam?: boolean;
 }
 
 export interface IceServerConfig {
@@ -1596,6 +1652,116 @@ export const screenshotsApi = {
   /** Absolute path for <img src> through the Next rewrite (cookies included). */
   imageSrc: (id: string) => `${API_BASE}/screenshots/${encodeURIComponent(id)}/image`,
 };
+
+// ──────────────────────────
+// ScreenGuard (phone-capture detection + P01 face session)
+// ──────────────────────────
+
+export type ScreenGuardEventType =
+  | 'SESSION_START'
+  | 'PERSON_ENTER'
+  | 'PERSON_ABSENT'
+  | 'PERSON_RETURN'
+  | 'CAPTURE_ALERT'
+  | 'PERSON_ALERT'
+  | 'SESSION_END';
+
+export interface ScreenGuardEvent {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  machineId: string;
+  sessionId: string;
+  eventType: ScreenGuardEventType;
+  personId: string;
+  occurredAt: string;
+  frontS: number | null;
+  presentTotalS: number;
+  absentTotalS: number;
+  captureProb: number | null;
+  payload: Record<string, unknown>;
+  snapshotBytes: number;
+  hasSnapshot: boolean;
+  /** Desktop screenshot taken at the moment of the alert (before the lock screen). */
+  screenBytes: number;
+  hasScreen: boolean;
+  syncedAt: string;
+}
+
+export interface ScreenGuardSummary {
+  alerts: number;
+  sessions: number;
+  employees: number;
+  presentTotalS: number;
+  absentTotalS: number;
+  lastAlertAt: string | null;
+  maxCaptureProb: number;
+}
+
+export interface ScreenGuardFilter {
+  employeeId?: string;
+  /** Comma list of event types (e.g. CAPTURE_ALERT). */
+  type?: string;
+  /** YYYY-MM-DD or RFC3339. */
+  from?: string;
+  to?: string;
+}
+
+export const screenGuardApi = {
+  list: (params: ScreenGuardFilter & { cursor?: string; limit?: number }) =>
+    request<{ data: ScreenGuardEvent[]; nextCursor: string; hasMore: boolean }>('/screen-guard/events', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  summary: (params: ScreenGuardFilter) =>
+    request<ScreenGuardSummary>('/screen-guard/summary', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  /** Absolute path for <img src> through the Next rewrite (cookies included). */
+  snapshotSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/snapshot`,
+  /** Desktop screenshot captured with the alert. */
+  screenSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/screen`,
+  /** Blocked screens (status=active: still locked; all: full history, newest first, cursor paged). */
+  locks: (params: {
+    status?: 'active' | 'all';
+    employeeId?: string;
+    from?: string;
+    to?: string;
+    cursor?: string;
+    limit?: number;
+  }) =>
+    request<{ data: ScreenGuardLock[]; nextCursor?: string; hasMore?: boolean }>('/screen-guard/locks', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  /** Admin unlock of every still-locked PC (optionally one employee's) with one message. */
+  unlockAll: (note?: string, employeeId?: string) =>
+    request<{ unlocked: number }>('/screen-guard/locks/unlock-all', {
+      method: 'POST',
+      body: { note: note ?? '', employeeId: employeeId ?? '' },
+    }),
+  /** Admin unlock: the PC removes its lock screen within a few seconds. */
+  unlock: (id: number, note?: string) =>
+    request<{ unlocked: boolean; id: number }>(`/screen-guard/locks/${id}/unlock`, {
+      method: 'POST',
+      body: { note: note ?? '' },
+    }),
+};
+
+export interface ScreenGuardLock {
+  id: number;
+  eventId: string;
+  employeeId: string;
+  employeeName: string;
+  machineId: string;
+  lockedAt: string;
+  captureProb: number | null;
+  unlockedAt: string | null;
+  unlockedBy: string;
+  unlockNote: string;
+  hasSnapshot: boolean;
+  hasScreen: boolean;
+  /** Why the PC locked: capture | multiple_persons | unknown_person. */
+  reason: string;
+}
 
 // ──────────────────────────
 // Dashboard summary (home)
@@ -2445,7 +2611,8 @@ export interface AntivirusCommandListResponse {
 }
 
 export const antivirusApi = {
-  listStatus: (params?: { search?: string; health?: string; page?: number; perPage?: number }) =>
+  /** history=1 lists every old install too (default: newest report per PC only). */
+  listStatus: (params?: { search?: string; health?: string; history?: string; page?: number; perPage?: number }) =>
     request<AntivirusStatusListResponse>('/antivirus/status', {
       params: params as Record<string, string | number | undefined>,
     }),
@@ -2465,3 +2632,316 @@ export const antivirusApi = {
     }),
 };
 export { ApiError };
+
+// ──────────────────────────
+// CCTV API — sites → NVRs → cameras (the server probes each stream over RTSP)
+// ──────────────────────────
+
+/** URL style the server detected for the NVR. */
+export type CctvVendor = 'hikvision' | 'dahua' | 'uniview';
+export type CctvStatus = 'unknown' | 'online' | 'offline' | 'auth_failed' | 'not_found' | 'error';
+
+export interface CctvSite {
+  id: number;
+  name: string;
+  address: string;
+  timezone: string;
+  notes: string;
+  nvrCount: number;
+  cameraCount: number;
+  onlineCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvNvr {
+  id: number;
+  siteId: number;
+  siteName: string;
+  name: string;
+  vendor: CctvVendor;
+  host: string;
+  username: string;
+  hasPassword: boolean;
+  status: CctvStatus;
+  lastCheckedAt: string | null;
+  lastError: string;
+  notes: string;
+  cameraCount: number;
+  onlineCount: number;
+  sampleRtspUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvCamera {
+  id: number;
+  nvrId: number;
+  nvrName: string;
+  siteId: number;
+  siteName: string;
+  name: string;
+  channel: number;
+  stream: 'main' | 'sub';
+  rtspUrl: string;
+  status: CctvStatus;
+  codec: string;
+  audioCodec: string;
+  lastLatencyMs: number | null;
+  lastCheckedAt: string | null;
+  lastError: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CctvTestResult {
+  status: CctvStatus;
+  statusCode?: number;
+  codec?: string;
+  audioCodec?: string;
+  latencyMs: number;
+  error?: string;
+  rtspUrl: string;
+  checkedAt: string;
+}
+
+export interface CctvBulkResult {
+  created: number;
+  /** Channels that already had a camera on that stream. */
+  skipped: number;
+  channels: number[];
+}
+
+export interface CctvSummary {
+  sites: number;
+  nvrs: number;
+  cameras: number;
+  online: number;
+  offline: number;
+  authFailed: number;
+  unknown: number;
+}
+
+export interface CctvSitePayload {
+  name: string;
+  address?: string;
+  timezone?: string;
+  notes?: string;
+}
+
+/** password: omit to keep the stored one, '' to clear it. The server always uses RTSP port 554 over TCP. */
+export interface CctvNvrPayload {
+  siteId: number;
+  name: string;
+  host: string;
+  username?: string;
+  password?: string;
+  notes?: string;
+}
+
+export interface CctvCameraPayload {
+  nvrId: number;
+  name: string;
+  channel: number;
+  stream: 'main' | 'sub';
+  notes?: string;
+}
+
+export interface CctvBulkCameraPayload {
+  nvrId: number;
+  channelFrom: number;
+  channelTo: number;
+  stream: 'main' | 'sub';
+}
+
+export const cctvApi = {
+  summary: () => request<CctvSummary>('/cctv/summary'),
+
+  listSites: () => request<{ sites: CctvSite[]; total: number }>('/cctv/sites'),
+  createSite: (body: CctvSitePayload) => request<CctvSite>('/cctv/sites', { method: 'POST', body }),
+  updateSite: (id: number, body: CctvSitePayload) => request<CctvSite>(`/cctv/sites/${id}`, { method: 'PUT', body }),
+  deleteSite: (id: number) => request<{ message: string }>(`/cctv/sites/${id}`, { method: 'DELETE' }),
+
+  listNvrs: (siteId?: number) =>
+    request<{ nvrs: CctvNvr[]; total: number }>('/cctv/nvrs', { params: { siteId } }),
+  createNvr: (body: CctvNvrPayload) => request<CctvNvr>('/cctv/nvrs', { method: 'POST', body }),
+  updateNvr: (id: number, body: CctvNvrPayload) => request<CctvNvr>(`/cctv/nvrs/${id}`, { method: 'PUT', body }),
+  deleteNvr: (id: number) => request<{ message: string }>(`/cctv/nvrs/${id}`, { method: 'DELETE' }),
+  testNvr: (id: number) => request<CctvTestResult>(`/cctv/nvrs/${id}/test`, { method: 'POST', body: {} }),
+
+  listCameras: (params: { siteId?: number; nvrId?: number; status?: string; search?: string; page?: number; perPage?: number }) =>
+    request<{ data: CctvCamera[]; total: number; page: number; perPage: number; totalPages: number }>('/cctv/cameras', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  createCamera: (body: CctvCameraPayload) => request<CctvCamera>('/cctv/cameras', { method: 'POST', body }),
+  /** One camera per channel in [channelFrom, channelTo]; existing channels are skipped. */
+  createCamerasBulk: (body: CctvBulkCameraPayload) =>
+    request<CctvBulkResult>('/cctv/cameras/bulk', { method: 'POST', body }),
+  updateCamera: (id: number, body: CctvCameraPayload) =>
+    request<CctvCamera>(`/cctv/cameras/${id}`, { method: 'PUT', body }),
+  deleteCamera: (id: number) => request<{ message: string }>(`/cctv/cameras/${id}`, { method: 'DELETE' }),
+  testCamera: (id: number) => request<CctvTestResult>(`/cctv/cameras/${id}/test`, { method: 'POST', body: {} }),
+};
+
+// ──────────────────────────
+// Control room (max-viewer seats) + live CCTV camera video
+// ──────────────────────────
+
+export interface ControlRoomViewer {
+  userId: string;
+  name: string;
+  isAdmin: boolean;
+  joinedAt: string;
+}
+
+export interface ControlRoomState {
+  viewers: ControlRoomViewer[];
+  maxViewers: number;
+}
+
+/** 409 body when the room is full. */
+export class ControlRoomFullError extends Error {
+  constructor(public state: ControlRoomState, message: string) {
+    super(message);
+  }
+}
+
+/** 410 body: the seat was taken by an admin, opened in another tab, or expired. */
+export class ControlRoomKickedError extends Error {
+  constructor(public reason: 'admin_priority' | 'opened_elsewhere' | 'expired' | string) {
+    super(reason);
+  }
+}
+
+async function controlRoomPost<T>(path: string): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 409) throw new ControlRoomFullError(body as ControlRoomState, body.message || 'Control room is full');
+  if (res.status === 410) throw new ControlRoomKickedError(body.reason || 'expired');
+  if (res.status === 401) {
+    // Let the shared helper refresh the session and retry once.
+    return request<T>(path, { method: 'POST', body: {} });
+  }
+  if (!res.ok) throw new ApiError(body.message || `Request failed with status ${res.status}`, res.status, body.detail);
+  return body as T;
+}
+
+export const controlRoomApi = {
+  status: () => request<ControlRoomState>('/control-room/status'),
+  join: () =>
+    controlRoomPost<ControlRoomState & { sessionId: string; iceServers?: IceServerConfig[] }>('/control-room/sessions'),
+  heartbeat: (sessionId: string) =>
+    controlRoomPost<ControlRoomState>(`/control-room/sessions/${encodeURIComponent(sessionId)}/heartbeat`),
+  /** Fire-and-forget; survives page unload. */
+  leave: (sessionId: string) => {
+    const url = `${API_BASE}/control-room/sessions/${encodeURIComponent(sessionId)}/leave`;
+    if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(url)) return;
+    void fetch(url, { method: 'POST', credentials: 'include', keepalive: true }).catch(() => {});
+  },
+};
+
+export const cctvLiveApi = {
+  config: () => request<{ iceServers: IceServerConfig[] }>('/cctv/live/config'),
+  /** Non-trickle WebRTC: send the complete offer, get the complete answer. */
+  watch: (cameraId: number, sdp: string) =>
+    request<{ sessionId: string; sdp: string }>(`/cctv/cameras/${cameraId}/live`, { method: 'POST', body: { sdp } }),
+  close: (sessionId: string) => {
+    const url = `${API_BASE}/cctv/live/${encodeURIComponent(sessionId)}/close`;
+    if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(url)) return;
+    void fetch(url, { method: 'POST', credentials: 'include', keepalive: true }).catch(() => {});
+  },
+};
+
+// ──────────────────────────
+// Camera Attendance (camera_worker detections from CCTV)
+// ──────────────────────────
+
+export type CameraAttendanceStatus = 'present' | 'not_seen' | 'no_face' | 'no_shift';
+
+export interface CameraAttendanceRow {
+  employeeId: string;
+  employeeName: string;
+  department: string;
+  status: CameraAttendanceStatus;
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  detections: number;
+  bestScore: number;
+  firstEventId: string;
+  firstCameraName: string;
+  hasSnapshot: boolean;
+  hasFace: boolean;
+  hasShift: boolean;
+}
+
+export interface CameraAttendanceEvent {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  cameraId: number | null;
+  cameraName: string;
+  siteName: string;
+  detectedAt: string;
+  workDate: string;
+  score: number;
+  facePx: number;
+  hasSnapshot: boolean;
+}
+
+export interface CameraWorkerCamera {
+  id: number;
+  name: string;
+  state: 'streaming' | 'connecting' | 'error' | string;
+  fps: number;
+  faces: number;
+  lastFrameAt?: string | null;
+  lastError?: string;
+}
+
+export interface CameraAttendanceSummary {
+  date: string;
+  employees: number;
+  present: number;
+  notSeen: number;
+  noFace: number;
+  detections: number;
+  gateEnabled: boolean;
+  worker: {
+    online: boolean;
+    workerId: string;
+    device: string;
+    templates: number;
+    lastHeartbeatAt: string | null;
+    cameras: CameraWorkerCamera[];
+    streaming: number;
+  };
+}
+
+interface CameraPage<T> {
+  data: T[];
+  total: number;
+  page: number;
+  perPage: number;
+  totalPages: number;
+}
+
+export const cameraAttendanceApi = {
+  day: (params: { date?: string; search?: string; status?: string; page?: number; perPage?: number }) =>
+    request<CameraPage<CameraAttendanceRow> & { date: string }>('/camera-attendance', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  events: (params: { employeeId?: string; date?: string; cameraId?: number; page?: number; perPage?: number }) =>
+    request<CameraPage<CameraAttendanceEvent>>('/camera-attendance/events', {
+      params: params as Record<string, string | number | boolean | undefined>,
+    }),
+  summary: (date?: string) =>
+    request<CameraAttendanceSummary>('/camera-attendance/summary', { params: { date } }),
+  /** Absolute path for <img src> through the Next rewrite (cookies included). */
+  snapshotSrc: (id: string) => `${API_BASE}/camera-attendance/events/${encodeURIComponent(id)}/snapshot`,
+};

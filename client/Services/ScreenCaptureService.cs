@@ -26,7 +26,21 @@ public sealed class ScreenFrame
     public int Width { get; init; }
     public int Height { get; init; }
     public long TimestampMs { get; init; }
+    public FrameBufferPool? Pool { get; init; }
+    private int _released;
+
+    /// <summary>Release or recycle resources associated with this frame.</summary>
+    public void Release()
+    {
+        if (Pool is not null && Interlocked.Exchange(ref _released, 1) == 0)
+        {
+            Pool.Return(Bgra);
+        }
+    }
 }
+
+/// <summary>Aggregated capture time statistics across an evaluation window.</summary>
+public readonly record struct CaptureStats(double AvgMs, int Count, int MaxMs);
 
 /// <summary>
 /// Captures a selected monitor to BGRA while streaming is active.
@@ -51,7 +65,7 @@ public sealed class ScreenCaptureService : BackgroundService
     private List<StreamMonitorInfo> _monitors = new();
     private List<Rectangle> _boundsByIndex = new();
     private Rectangle _captureBounds = Rectangle.Empty;
-    private int _selectedIndex;
+    private int _selectedIndex = -1;
 
     private volatile bool _streamActive;
     private bool _loggedUnavailable;
@@ -60,16 +74,31 @@ public sealed class ScreenCaptureService : BackgroundService
     private volatile int _maxWidthOverride;
     private Bitmap? _srcBitmap;
     private Bitmap? _scaledBitmap;
+    private Bitmap? _splitBitmap;
     private byte[]? _bgraScratch;
     private long _framesProduced;
     private int _consecutiveCaptureFails;
     private string? _lastCaptureError;
     private LinuxScreenCapturer? _linuxCapturer;
+    private readonly WebcamCaptureService? _webcam;
+    private int _webcamMonitorIndex = -1;
+    /// <summary>Virtual target: left = primary screen, right = webcam (one WebRTC track).</summary>
+    private int _splitMonitorIndex = -1;
+    /// <summary>Virtual target: webcam with the live ScreenGuard detection drawn on it.</summary>
+    private int _guardMonitorIndex = -1;
+    private readonly client.Services.ScreenGuard.ScreenGuardService? _screenGuard;
+    private int _primaryScreenIndex;
 
-    public ScreenCaptureService(AppConfig config, ILogger<ScreenCaptureService> logger)
+    public ScreenCaptureService(
+        AppConfig config,
+        ILogger<ScreenCaptureService> logger,
+        WebcamCaptureService? webcam = null,
+        client.Services.ScreenGuard.ScreenGuardService? screenGuard = null)
     {
         _config = config;
         _logger = logger;
+        _webcam = webcam;
+        _screenGuard = screenGuard;
         StreamAvailable = OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
         if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
             RefreshMonitors();
@@ -102,7 +131,6 @@ public sealed class ScreenCaptureService : BackgroundService
         try
         {
             var capped = Math.Clamp(maxWidth <= 0 ? _config.StreamMaxWidth : maxWidth, 320, 1920);
-            _maxWidthOverride = capped;
 
             if (OperatingSystem.IsWindows())
             {
@@ -110,18 +138,17 @@ public sealed class ScreenCaptureService : BackgroundService
                 {
                     RefreshMonitorsUnlocked();
                     if (_monitors.Count == 0) return null;
-                    // Prefer primary monitor for periodic screenshots.
-                    var primary = _monitors.FindIndex(m => m.IsPrimary);
-                    if (primary >= 0)
-                    {
-                        _selectedIndex = primary;
-                        ApplySelectedBoundsUnlocked();
-                    }
                 }
-                return CaptureFrame();
+                // Primary monitor for periodic screenshots — passed in, so the admin's live
+                // choice (Split / Cam / a screen) is never touched.
+                int primary;
+                lock (_monitorGate) primary = Math.Max(0, _monitors.FindIndex(m => m.IsPrimary));
+                // Own display + own width: the live stream's source and size are untouched.
+                return CaptureFrame(primary, capped);
             }
 
             // Linux: reuse a short-lived portal capturer when live stream is idle.
+            _maxWidthOverride = capped;
             _linuxCapturer ??= new LinuxScreenCapturer(_config, _logger);
             lock (_monitorGate)
             {
@@ -222,8 +249,72 @@ public sealed class ScreenCaptureService : BackgroundService
         // downscales the latest BGRA frame when EffectiveMaxWidth shrinks.
     }
 
+    private int _targetFps;
+    private volatile int _lastCaptureMs;
+    private readonly object _statsGate = new();
+    private long _statsSumMs;
+    private int _statsCount;
+    private int _statsMaxMs;
+
+    /// <summary>Last screen capture + composition time (ms): PC-load signal for the stream.</summary>
+    public int LastCaptureMs => _lastCaptureMs;
+
+    /// <summary>Takes and resets capture timing statistics collected since the last call.</summary>
+    public CaptureStats TakeCaptureStats()
+    {
+        lock (_statsGate)
+        {
+            var count = _statsCount;
+            if (count == 0)
+                return new CaptureStats(0, 0, 0);
+
+            var avg = _statsSumMs / (double)count;
+            var max = _statsMaxMs;
+            _statsSumMs = 0;
+            _statsCount = 0;
+            _statsMaxMs = 0;
+            return new CaptureStats(avg, count, max);
+        }
+    }
+
+    /// <summary>Frame rate chosen by the stream's PC-performance controller (at most ALPHA_STREAM_FPS).</summary>
+    public void SetTargetFps(int fps) =>
+        Volatile.Write(ref _targetFps, Math.Clamp(fps, 1, Math.Clamp(_config.StreamFps, 1, 30)));
+
     public int EffectiveMaxWidth =>
         _maxWidthOverride > 0 ? _maxWidthOverride : Math.Max(320, _config.StreamMaxWidth);
+
+    /// <summary>LocalAppData …/stream/last_source: "split" | "webcam" | "screen:N".</summary>
+    private static string LastSourcePath() => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "AlphaAITracker", "stream", "last_source");
+
+    private void SaveLastSourceUnlocked()
+    {
+        try
+        {
+            var value = _selectedIndex == _guardMonitorIndex && _guardMonitorIndex >= 0 ? "guard"
+                : _selectedIndex == _splitMonitorIndex && _splitMonitorIndex >= 0 ? "split"
+                : _selectedIndex == _webcamMonitorIndex && _webcamMonitorIndex >= 0 ? "webcam"
+                : $"screen:{_selectedIndex}";
+            var path = LastSourcePath();
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, value);
+        }
+        catch { /* best effort */ }
+    }
+
+    private static string? LoadLastSource()
+    {
+        try
+        {
+            var path = LastSourcePath();
+            if (!File.Exists(path)) return null;
+            var v = File.ReadAllText(path).Trim().ToLowerInvariant();
+            return v.Length == 0 ? null : v;
+        }
+        catch { return null; }
+    }
 
     public int SetSelectedMonitor(int index)
     {
@@ -238,6 +329,7 @@ public sealed class ScreenCaptureService : BackgroundService
             if (index < 0 || index >= _monitors.Count)
                 return _selectedIndex;
             _selectedIndex = index;
+            SaveLastSourceUnlocked(); // survives the tracker restart after an update
             ApplySelectedBoundsUnlocked();
             _linuxCapturer?.SetSelectedMonitor(_selectedIndex);
             // Wayland portal sessions bind the PipeWire node at Start — restart capture
@@ -320,19 +412,21 @@ public sealed class ScreenCaptureService : BackgroundService
         var fps = Math.Clamp(_config.StreamFps, 1, 30);
         var interval = TimeSpan.FromMilliseconds(1000.0 / fps);
         var adaptiveFps = fps;
+        _targetFps = fps;
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield || !_streamActive)
+            // Update download does not pause the live picture (only soft-lock does).
+            if (client.Core.FaceVerifyYield.ShouldYield || !_streamActive)
             {
-                if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield)
+                if (client.Core.FaceVerifyYield.ShouldYield)
                     _streamActive = false;
                 adaptiveFps = fps;
                 interval = TimeSpan.FromMilliseconds(1000.0 / adaptiveFps);
                 try
                 {
                     Task.Delay(
-                            client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield ? 1000 : 200,
+                            client.Core.FaceVerifyYield.ShouldYield ? 1000 : 200,
                             stoppingToken)
                         .GetAwaiter().GetResult();
                 }
@@ -391,19 +485,22 @@ public sealed class ScreenCaptureService : BackgroundService
             }
 
             sw.Stop();
-            // Don't tank quality by dropping to 5 fps under brief load — keep ≥8.
-            // Network-driven adaptive FPS is applied by LiveStreamClient via SetMaxWidthOverride
-            // and encoder Fps — this path only reacts to capture CPU cost.
-            var budget = interval.TotalMilliseconds * 0.9;
-            if (sw.ElapsedMilliseconds > budget && adaptiveFps > 8)
+            // Capture cost feeds LiveStreamClient's PC-performance controller, which owns the
+            // frame rate (SetTargetFps). One controller only: the old local throttle here
+            // fought the stream's own adaptive logic and made FPS see-saw.
+            var captureMs = (int)sw.ElapsedMilliseconds;
+            _lastCaptureMs = captureMs;
+            lock (_statsGate)
             {
-                adaptiveFps = Math.Max(8, adaptiveFps - 2);
-                interval = TimeSpan.FromMilliseconds(1000.0 / adaptiveFps);
-                _logger.LogDebug("Screen capture adaptive throttle → {Fps} fps", adaptiveFps);
+                _statsSumMs += captureMs;
+                _statsCount++;
+                if (captureMs > _statsMaxMs)
+                    _statsMaxMs = captureMs;
             }
-            else if (sw.ElapsedMilliseconds < budget * 0.5 && adaptiveFps < fps)
+            var target = Math.Clamp(Volatile.Read(ref _targetFps), 1, fps);
+            if (target != adaptiveFps)
             {
-                adaptiveFps = Math.Min(fps, adaptiveFps + 1);
+                adaptiveFps = target;
                 interval = TimeSpan.FromMilliseconds(1000.0 / adaptiveFps);
             }
 
@@ -504,8 +601,86 @@ public sealed class ScreenCaptureService : BackgroundService
 
         _boundsByIndex = list.Select(m => m.Bounds).ToList();
 
+        _primaryScreenIndex = 0;
+        for (var i = 0; i < _monitors.Count; i++)
+        {
+            if (_monitors[i].IsPrimary)
+            {
+                _primaryScreenIndex = i;
+                break;
+            }
+        }
+
+        _webcamMonitorIndex = -1;
+        _splitMonitorIndex = -1;
+        _guardMonitorIndex = -1;
+        if (OperatingSystem.IsWindows() && _config.WebcamEnabled && (_webcam == null || _webcam.IsAvailable || _webcam.IsActive || OperatingSystem.IsWindows()))
+        {
+            var webIdx = _monitors.Count;
+            _webcamMonitorIndex = webIdx;
+            var camW = _webcam?.FrameWidth > 0 ? _webcam.FrameWidth : 640;
+            var camH = _webcam?.FrameHeight > 0 ? _webcam.FrameHeight : 480;
+            _monitors.Add(new StreamMonitorInfo
+            {
+                Index = webIdx,
+                Name = "Webcam",
+                Width = camW,
+                Height = camH,
+                IsPrimary = false,
+            });
+            _boundsByIndex.Add(new Rectangle(0, 0, camW, camH));
+
+            // Side-by-side composite published as one VP8 track (admin sees half screen / half cam).
+            var splitIdx = _monitors.Count;
+            _splitMonitorIndex = splitIdx;
+            var splitW = Math.Max(640, EffectiveMaxWidth) & ~1;
+            var splitH = Math.Max(360, (splitW * 9 / 16)) & ~1;
+            _monitors.Add(new StreamMonitorInfo
+            {
+                Index = splitIdx,
+                Name = "Screen + Webcam",
+                Width = splitW,
+                Height = splitH,
+                IsPrimary = false,
+            });
+            _boundsByIndex.Add(new Rectangle(0, 0, splitW, splitH));
+
+            // Live ScreenGuard view: webcam + latest detection overlay (boxes, P01, alert banner).
+            if (_screenGuard is not null && _config.ScreenGuardEnabled)
+            {
+                var guardIdx = _monitors.Count;
+                _guardMonitorIndex = guardIdx;
+                _monitors.Add(new StreamMonitorInfo
+                {
+                    Index = guardIdx,
+                    Name = "ScreenGuard Detection",
+                    Width = camW,
+                    Height = camH,
+                    IsPrimary = false,
+                });
+                _boundsByIndex.Add(new Rectangle(0, 0, camW, camH));
+            }
+        }
+
         if (_selectedIndex < 0 || _selectedIndex >= _monitors.Count)
-            _selectedIndex = 0;
+        {
+            // The admin's last choice (Split / Cam / a screen) wins over the configured default,
+            // so a restart (e.g. after an update) comes back on the same view.
+            var src = LoadLastSource() ?? _config.StreamDefaultSource;
+            if (src.StartsWith("screen:", StringComparison.Ordinal)
+                && int.TryParse(src.AsSpan(7), out var screenIdx)
+                && screenIdx >= 0 && screenIdx < _monitors.Count
+                && screenIdx != _webcamMonitorIndex && screenIdx != _splitMonitorIndex && screenIdx != _guardMonitorIndex)
+                _selectedIndex = screenIdx;
+            else if (_splitMonitorIndex >= 0 && (src == "split" || src == "dual" || src == "both"))
+                _selectedIndex = _splitMonitorIndex;
+            else if (_guardMonitorIndex >= 0 && src == "guard")
+                _selectedIndex = _guardMonitorIndex;
+            else if (_webcamMonitorIndex >= 0 && src == "webcam")
+                _selectedIndex = _webcamMonitorIndex;
+            else
+                _selectedIndex = _primaryScreenIndex;
+        }
         ApplySelectedBoundsUnlocked();
 #pragma warning restore CA1416
     }
@@ -576,10 +751,78 @@ public sealed class ScreenCaptureService : BackgroundService
         _captureBounds = _boundsByIndex[_selectedIndex];
     }
 
-    private ScreenFrame? CaptureFrame()
+    /// <param name="forceIndex">Capture this display instead of the live-stream selection
+    /// (periodic screenshots). Never changes <see cref="_selectedIndex"/>.</param>
+    private readonly object _captureGate = new();
+
+    /// <summary>Stream and screenshot captures share GDI surfaces: never run both at once.</summary>
+    internal ScreenFrame? CaptureFrame(int? forceIndex = null, int? maxWidth = null)
+    {
+        lock (_captureGate)
+            return CaptureFrameCore(forceIndex, maxWidth);
+    }
+
+    private ScreenFrame? CaptureFrameCore(int? forceIndex, int? maxWidth)
     {
         if (!OperatingSystem.IsWindows())
             return null;
+        var maxWidthNow = maxWidth ?? EffectiveMaxWidth;
+
+        bool wantSplit;
+        Rectangle primaryBounds;
+        int splitOutW;
+        int splitOutH;
+        lock (_monitorGate)
+        {
+            var sel = forceIndex ?? _selectedIndex;
+            if (_guardMonitorIndex >= 0 && sel == _guardMonitorIndex)
+            {
+                var guardFrame = _screenGuard?.GetLiveFrame();
+                if (guardFrame != null)
+                    return guardFrame;
+                return CreateCameraOfflinePlaceholder(maxWidthNow);
+            }
+            if (_webcamMonitorIndex >= 0 && sel == _webcamMonitorIndex)
+            {
+                var camFrame = _webcam?.GetLatestFrame(maxWidthNow);
+                if (camFrame != null)
+                    return camFrame;
+                return CreateCameraOfflinePlaceholder(maxWidthNow);
+            }
+
+            wantSplit = _splitMonitorIndex >= 0 && sel == _splitMonitorIndex;
+            if (wantSplit)
+            {
+                if (_boundsByIndex.Count == 0 || _captureBounds.IsEmpty)
+                    RefreshMonitorsUnlocked();
+                var pIdx = Math.Clamp(_primaryScreenIndex, 0, Math.Max(0, _boundsByIndex.Count - 1));
+                // Prefer real display bounds (not the webcam/split virtual rects).
+                primaryBounds = Rectangle.Empty;
+                for (var i = 0; i < _monitors.Count && i < _boundsByIndex.Count; i++)
+                {
+                    if (i == _webcamMonitorIndex || i == _splitMonitorIndex || i == _guardMonitorIndex)
+                        continue;
+                    if (_monitors[i].IsPrimary || primaryBounds.IsEmpty)
+                        primaryBounds = _boundsByIndex[i];
+                    if (_monitors[i].IsPrimary)
+                        break;
+                }
+                if (primaryBounds.IsEmpty && pIdx < _boundsByIndex.Count)
+                    primaryBounds = _boundsByIndex[pIdx];
+
+                var splitMaxW = maxWidthNow & ~1;
+                splitOutW = Math.Max(640, splitMaxW);
+                splitOutH = Math.Max(360, (splitOutW * 9 / 16)) & ~1;
+            }
+            else
+            {
+                primaryBounds = Rectangle.Empty;
+                splitOutW = splitOutH = 0;
+            }
+        }
+
+        if (wantSplit)
+            return CaptureSplitFrame(primaryBounds, splitOutW, splitOutH);
 
 #pragma warning disable CA1416
         Rectangle bounds;
@@ -587,7 +830,9 @@ public sealed class ScreenCaptureService : BackgroundService
         {
             if (_captureBounds.IsEmpty)
                 RefreshMonitorsUnlocked();
-            bounds = _captureBounds;
+            bounds = forceIndex is int fi && fi >= 0 && fi < _boundsByIndex.Count
+                ? _boundsByIndex[fi]
+                : _captureBounds;
         }
         if (bounds.Width <= 0 || bounds.Height <= 0)
             return null;
@@ -615,7 +860,7 @@ public sealed class ScreenCaptureService : BackgroundService
             throw;
         }
 
-        var maxW = EffectiveMaxWidth;
+        var maxW = maxWidthNow;
         Bitmap toCopy = _srcBitmap;
         if (_srcBitmap.Width > maxW)
         {
@@ -628,9 +873,7 @@ public sealed class ScreenCaptureService : BackgroundService
                 _scaledBitmap = new Bitmap(newW, newH, PixelFormat.Format32bppArgb);
             }
             using var g = Graphics.FromImage(_scaledBitmap);
-            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+            UseFastScaling(g);
             g.DrawImage(_srcBitmap, 0, 0, _scaledBitmap.Width, _scaledBitmap.Height);
             toCopy = _scaledBitmap;
         }
@@ -678,14 +921,212 @@ public sealed class ScreenCaptureService : BackgroundService
 #pragma warning restore CA1416
     }
 
+    /// <summary>
+    /// Picture-in-picture: primary desktop fills the frame, webcam small in the bottom-right (one WebRTC track).
+    /// </summary>
+    private ScreenFrame? CaptureSplitFrame(Rectangle screenBounds, int outW, int outH)
+    {
+#pragma warning disable CA1416
+        if (screenBounds.Width <= 0 || screenBounds.Height <= 0 || outW < 4 || outH < 2)
+            return null;
+
+        outW &= ~1;
+        outH &= ~1;
+
+        if (_srcBitmap is null || _srcBitmap.Width != screenBounds.Width || _srcBitmap.Height != screenBounds.Height)
+        {
+            _srcBitmap?.Dispose();
+            _srcBitmap = new Bitmap(screenBounds.Width, screenBounds.Height, PixelFormat.Format32bppArgb);
+        }
+
+        try
+        {
+            if (!TryCaptureToBitmap(_srcBitmap, screenBounds))
+            {
+                using var gCap = Graphics.FromImage(_srcBitmap);
+                gCap.CopyFromScreen(screenBounds.Left, screenBounds.Top, 0, 0, _srcBitmap.Size, CopyPixelOperation.SourceCopy);
+            }
+        }
+        catch (Exception)
+        {
+            DisposeCaptureBitmaps();
+            throw;
+        }
+
+        if (_splitBitmap is null || _splitBitmap.Width != outW || _splitBitmap.Height != outH)
+        {
+            _splitBitmap?.Dispose();
+            _splitBitmap = new Bitmap(outW, outH, PixelFormat.Format32bppArgb);
+        }
+
+        using (var g = Graphics.FromImage(_splitBitmap))
+        {
+            g.Clear(Color.Black);
+            UseFastScaling(g);
+
+            // Screen uses the whole frame (big and readable); webcam is a small inset.
+            DrawLetterboxed(g, _srcBitmap, new Rectangle(0, 0, outW, outH));
+
+            var cam = _webcam?.GetLatestFrame(0);
+            if (cam != null && cam.Width > 0 && cam.Height > 0 && cam.Bgra.Length >= cam.Width * cam.Height * 4)
+            {
+                using var camBmp = BgraToBitmap(cam);
+                var pct = Math.Clamp(_config.StreamSplitCamPercent, 10, 50);
+                var camW = Math.Max(64, outW * pct / 100);
+                var camH = Math.Max(48, (int)Math.Round(camW * cam.Height / (double)cam.Width));
+                var margin = Math.Max(4, outW / 100);
+                var box = new Rectangle(outW - camW - margin, outH - camH - margin, camW, camH);
+                using (var border = new Pen(Color.White, Math.Max(2, outW / 640)))
+                {
+                    g.FillRectangle(Brushes.Black, box);
+                    DrawLetterboxed(g, camBmp, box);
+                    g.DrawRectangle(border, box);
+                }
+            }
+        }
+
+        return BitmapToScreenFrame(_splitBitmap);
+#pragma warning restore CA1416
+    }
+
+    /// <summary>
+    /// Bilinear instead of high-quality bicubic: several times cheaper per frame on office
+    /// CPUs, and VP8 compression hides the difference. Text stays readable.
+    /// </summary>
+    private static void UseFastScaling(Graphics g)
+    {
+#pragma warning disable CA1416
+        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+        g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighSpeed;
+#pragma warning restore CA1416
+    }
+
+    private static void DrawLetterboxed(Graphics g, Image src, Rectangle dest)
+    {
+#pragma warning disable CA1416
+        if (src.Width <= 0 || src.Height <= 0 || dest.Width <= 0 || dest.Height <= 0)
+            return;
+        var scale = Math.Min(dest.Width / (double)src.Width, dest.Height / (double)src.Height);
+        var dw = Math.Max(1, (int)Math.Round(src.Width * scale));
+        var dh = Math.Max(1, (int)Math.Round(src.Height * scale));
+        var dx = dest.X + (dest.Width - dw) / 2;
+        var dy = dest.Y + (dest.Height - dh) / 2;
+        if (dw == src.Width && dh == src.Height)
+        {
+            // Same size (1920 screen into a 1920 frame): plain copy, no scaling cost.
+            g.DrawImageUnscaled(src, dx, dy);
+            return;
+        }
+        g.DrawImage(src, new Rectangle(dx, dy, dw, dh));
+#pragma warning restore CA1416
+    }
+
+    private static Bitmap BgraToBitmap(ScreenFrame frame)
+    {
+#pragma warning disable CA1416
+        var bmp = new Bitmap(frame.Width, frame.Height, PixelFormat.Format32bppArgb);
+        var rect = new Rectangle(0, 0, frame.Width, frame.Height);
+        var data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var stride = Math.Abs(data.Stride);
+            var rowBytes = frame.Width * 4;
+            if (stride == rowBytes)
+            {
+                Marshal.Copy(frame.Bgra, 0, data.Scan0, rowBytes * frame.Height);
+            }
+            else
+            {
+                for (var y = 0; y < frame.Height; y++)
+                    Marshal.Copy(frame.Bgra, y * rowBytes, IntPtr.Add(data.Scan0, y * stride), rowBytes);
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+        return bmp;
+#pragma warning restore CA1416
+    }
+
+    private ScreenFrame? BitmapToScreenFrame(Bitmap toCopy)
+    {
+#pragma warning disable CA1416
+        var w = toCopy.Width & ~1;
+        var h = toCopy.Height & ~1;
+        if (w < 2 || h < 2)
+            return null;
+
+        var rect = new Rectangle(0, 0, w, h);
+        var data = toCopy.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var stride = Math.Abs(data.Stride);
+            var needed = stride * h;
+            if (_bgraScratch is null || _bgraScratch.Length < needed)
+                _bgraScratch = new byte[needed];
+            Marshal.Copy(data.Scan0, _bgraScratch, 0, needed);
+            byte[] bgra;
+            if (stride != w * 4)
+            {
+                bgra = new byte[w * h * 4];
+                for (var y = 0; y < h; y++)
+                    Buffer.BlockCopy(_bgraScratch, y * stride, bgra, y * w * 4, w * 4);
+            }
+            else
+            {
+                bgra = new byte[w * h * 4];
+                Buffer.BlockCopy(_bgraScratch, 0, bgra, 0, w * h * 4);
+            }
+
+            return new ScreenFrame
+            {
+                Bgra = bgra,
+                Width = w,
+                Height = h,
+                TimestampMs = Environment.TickCount64,
+            };
+        }
+        finally
+        {
+            toCopy.UnlockBits(data);
+        }
+#pragma warning restore CA1416
+    }
+
+    private static ScreenFrame CreateCameraOfflinePlaceholder(int width)
+    {
+        var w = Math.Max(320, width & ~1);
+        var h = Math.Max(240, (w * 3 / 4) & ~1);
+        var bgra = new byte[w * h * 4];
+        for (var i = 0; i < bgra.Length; i += 4)
+        {
+            bgra[i] = 16;
+            bgra[i + 1] = 16;
+            bgra[i + 2] = 16;
+            bgra[i + 3] = 255;
+        }
+        return new ScreenFrame
+        {
+            Bgra = bgra,
+            Width = w,
+            Height = h,
+            TimestampMs = Environment.TickCount64,
+        };
+    }
+
     private void DisposeCaptureBitmaps()
     {
 #pragma warning disable CA1416
         try { _srcBitmap?.Dispose(); } catch { /* stale GDI */ }
         try { _scaledBitmap?.Dispose(); } catch { /* stale GDI */ }
+        try { _splitBitmap?.Dispose(); } catch { /* stale GDI */ }
 #pragma warning restore CA1416
         _srcBitmap = null;
         _scaledBitmap = null;
+        _splitBitmap = null;
     }
 
     private const int RasterSrcCopy = 0x00CC0020;

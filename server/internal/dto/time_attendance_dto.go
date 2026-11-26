@@ -23,6 +23,8 @@ type ScheduleResponse struct {
 	Holidays      []HolidayResponse `json:"holidays"`
 	ValidFrom     string            `json:"validFrom"`
 	ValidTo       *string           `json:"validTo"`
+	// Extra time granted to this employee per work date ("Give extra time").
+	Extensions []ShiftExtensionDay `json:"extensions"`
 }
 
 type AttendanceResponse struct {
@@ -36,6 +38,10 @@ type AttendanceResponse struct {
 	OffShiftSeconds int        `json:"offShiftSeconds"`
 	Status          string     `json:"status"`
 	LateMinutes     int        `json:"lateMinutes"`
+	// ArrivalSource: "face_verified" when FirstActiveAt is the first successful face
+	// verification of the work window, "activity" when it is the first activity event.
+	ArrivalSource     string     `json:"arrivalSource,omitempty"`
+	VerifiedArrivalAt *time.Time `json:"verifiedArrivalAt,omitempty"`
 }
 
 type AttendanceRangeResponse struct {

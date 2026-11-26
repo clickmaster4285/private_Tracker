@@ -50,6 +50,8 @@ builder.Services.AddSingleton<SilentUpdateWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SilentUpdateWorker>());
 
 builder.Services.AddHostedService<ServiceAclWorker>();
+// Pipe before EnforceWorker so GetEnforceStatus answers while AppLocker/firewall Apply runs.
+builder.Services.AddHostedService<NamedPipeHost>();
 builder.Services.AddSingleton<EnforceWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<EnforceWorker>());
 builder.Services.AddHostedService<PolicyPullWorker>();
@@ -58,8 +60,12 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<RemovableDriveMoni
 builder.Services.AddHostedService<PortGuardWorker>();
 builder.Services.AddHostedService<AntivirusGuardWorker>();
 builder.Services.AddHostedService<DnsBlockPinWorker>();
-builder.Services.AddHostedService<NamedPipeHost>();
+builder.Services.AddHostedService<AppLaunchWatcher>();
 builder.Services.AddHostedService<TrackerWatchdogWorker>();
+builder.Services.AddHostedService<SessionSwitchWorker>();
+builder.Services.AddHostedService<LogonHoursWorker>();
+builder.Services.AddHostedService<LogonEventWatcher>();
+builder.Services.AddHostedService<CameraGateWorker>();
 
 var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("DlpService");

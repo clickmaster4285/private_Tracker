@@ -418,6 +418,7 @@ public partial class MainViewModel : ViewModelBase
 
             _logCollector.SetEmployeeInfo(info.EmployeeId, info.Name, info.Token ?? string.Empty);
             _logCollector.StartTracking();
+            await PolicyGate.WaitAsync(ct, info.EmployeeId);
             FaceVerifyLauncher.TryLaunchOnSessionStart(_config, info, trigger: "login");
 
             // Session restored — wake sync after login jitter so reboot storms of 1000
@@ -843,6 +844,7 @@ public partial class MainViewModel : ViewModelBase
             // device record under the same synthetic key, and any other live client
             // (or a manual curl re-login) can revoke the token this client just got
             // back — the next sync then 401s with a token whose server row is gone.
+            var (windowsSid, windowsUser) = client.Core.WindowsAccount.Current();
             var payload = new
             {
                 employeeId = EmployeeId.Trim(),
@@ -853,6 +855,10 @@ public partial class MainViewModel : ViewModelBase
                 // Hostname is the human label the web Device Specs dropdown shows as
                 // "{employee name} ({hostname})" — without it a fresh device reads as unnamed.
                 deviceName = System.Environment.MachineName,
+                // Shift-account PCs: the server binds this employee to this Windows account
+                // and refuses the same employee from another account on the same PC.
+                windowsSid,
+                windowsUser,
             };
             var json = JsonSerializer.Serialize(payload);
             var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
@@ -906,6 +912,10 @@ public partial class MainViewModel : ViewModelBase
 
             _logCollector.SetEmployeeInfo(emp.EmployeeId, emp.Name, loginResp.Token ?? string.Empty);
             _logCollector.StartTracking();
+            // Desktop stays on the policy screen until lockdown and AppLocker verify.
+            // A post-login reboot keeps the screen up; this returns only when blocking is on
+            // and no reboot is armed.
+            await PolicyGate.WaitAsync(default, emp.EmployeeId);
             FaceVerifyLauncher.TryLaunchOnSessionStart(_config, employeeInfo, trigger: "login");
 
             // Login succeeded — drain after a random jitter so 1000 agents do not storm
