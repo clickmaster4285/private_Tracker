@@ -614,6 +614,17 @@ def main() -> int:
         return 1
 
     try:
+        import onnxruntime as ort
+
+        print(f"[FaceWorker] ONNX Runtime = {ort.__version__}", flush=True)
+
+        # Load CUDA and cuDNN libraries from installed NVIDIA Python packages.
+        ort.preload_dlls(directory="")
+
+        print(
+            f"[FaceWorker] Available GPU providers = {ort.get_available_providers()}",
+            flush=True,
+        )
         ensure_models()
         DETECTOR = try_load_detector(DET_SCORE_THRESHOLD)
         if DETECTOR is None:
