@@ -27,6 +27,8 @@ internal static class EnvBootstrap
         ("ALPHA_DLP_HIDE_SWITCH_USER", "false"),
         ("ALPHA_DLP_SWITCH_IMMEDIATE", "true"),
         ("ALPHA_DLP_LOGON_HOURS", "true"),
+        ("ALPHA_DLP_CAMERA_GATE", "true"),
+        ("ALPHA_DLP_CAMERA_GATE_POLL_SEC", "60"),
         ("ALPHA_DLP_LOGIN_REBOOT", "true"),
         ("ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC", "5"),
         ("ALPHA_DLP_POLICY_POLL_SEC", "300"),

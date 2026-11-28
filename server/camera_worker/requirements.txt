@@ -1,0 +1,9 @@
+# Server-side camera_worker only (camera attendance). Separate process from face_worker.
+opencv-python-headless>=4.10,<5
+numpy>=1.26,<3
+requests>=2.31,<3
+# GPU. Do not install the CPU package "onnxruntime" in this environment: it replaces
+# the GPU build and the worker then refuses to start.
+# - Turing or newer NVIDIA: onnxruntime-gpu (CUDA 12/13 + matching cuDNN)
+# - Quadro P4000 / other Pascal (no CUDA 12 kernels): onnxruntime-directml
+onnxruntime-directml>=1.17,<2

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using client.Configuration;
+using client.Core;
 using client.Core.Abstractions;
 
 namespace client.Services;
@@ -148,8 +149,12 @@ public sealed class ScheduleCacheService : BackgroundService
         using var response = await _httpClient.SendAsync(request, ct);
         if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
-            // Expected until the Phase 2 server ships SVR-1. Debug, not warning.
-            _logger.LogDebug("ScheduleCacheService: /schedules/me not implemented server-side yet (404) - will retry");
+            // Server: "No active schedule assigned". Remember it so the face lock and the
+            // policy screen keep the PC locked with "Go to HR" even offline; an older cached
+            // shift must not keep unlocking the PC.
+            _logger.LogWarning("ScheduleCacheService: no shift assigned to {Emp} (404) - PC stays locked", employee.EmployeeId);
+            await _store.SetStatusAsync(ShiftSource.NoShiftStatusKey, employee.EmployeeId, ct);
+            await _store.SetStatusAsync("ta_last_schedule_pull_at", DateTime.UtcNow.ToString("O"), ct);
             return;
         }
         if (!response.IsSuccessStatusCode)
@@ -185,6 +190,9 @@ public sealed class ScheduleCacheService : BackgroundService
         _logger.LogInformation(
             "ScheduleCacheService: mirrored schedule (tz={Tz}, grace={Grace}m, holidays={Holidays})",
             payload.Timezone, payload.GraceMinutes, payload.Holidays?.Count ?? 0);
+
+        // A shift exists again → clear the "no shift" marker.
+        await _store.SetStatusAsync(ShiftSource.NoShiftStatusKey, string.Empty, ct);
 
         // High-water-mark key (finalplan section 5 S3).
         await _store.SetStatusAsync("ta_last_schedule_pull_at", DateTime.UtcNow.ToString("O"), ct);

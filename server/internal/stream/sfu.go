@@ -186,6 +186,12 @@ func toPionICE(ice []ICEServerConfig) []webrtc.ICEServer {
 	return out
 }
 
+// NewPeerConnection builds a PeerConnection with the SFU's codecs, interceptors, ICE servers
+// and NAT1To1 host IPs (used by the CCTV camera relay so both paths behave the same).
+func (s *SFU) NewPeerConnection() (*webrtc.PeerConnection, error) {
+	return s.api.NewPeerConnection(webrtc.Configuration{ICEServers: s.iceServers})
+}
+
 // ICEServersJSON returns ICE config for watch-ticket / client hello responses.
 func (s *SFU) ICEServersJSON() []ICEServerConfig {
 	out := make([]ICEServerConfig, 0, len(s.iceServers))

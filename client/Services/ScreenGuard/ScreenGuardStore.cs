@@ -11,7 +11,7 @@ namespace client.Services.ScreenGuard;
 /// LocalAppData layout:
 ///   AlphaAITracker\screenguard\models\          ONNX models (downloaded from the API)
 ///   AlphaAITracker\screenguard\sessions\session_&lt;ts&gt;\  events.jsonl, CSVs, summary, alerts/, clips/
-///   AlphaAITracker\screenguard\pending\         &lt;eventId&gt;.json (+ .jpg) waiting for upload
+///   AlphaAITracker\screenguard\pending\         &lt;eventId&gt;.json (+ .jpg webcam, + .screen.jpg desktop) waiting for upload
 /// </summary>
 public static class ScreenGuardPaths
 {
@@ -37,7 +37,10 @@ public static class ScreenGuardPendingStore
 {
     private const int MaxPending = 20_000;
 
-    public static void Enqueue(SgEvent ev, string employeeId, string machineId)
+    /// <summary>Desktop screenshot that rides with an event (sibling of the webcam .jpg).</summary>
+    public static string ScreenPathFor(string jsonPath) => Path.ChangeExtension(jsonPath, ".screen.jpg");
+
+    public static void Enqueue(SgEvent ev, string employeeId, string machineId, byte[]? screenJpeg = null)
     {
         ScreenGuardPaths.EnsureDirs();
         try
@@ -62,6 +65,8 @@ public static class ScreenGuardPendingStore
             var basePath = Path.Combine(ScreenGuardPaths.PendingDir, $"{ev.Timestamp.UtcTicks:D19}_{ev.Id}");
             if (ev.SnapshotJpeg is { Length: > 0 } jpg)
                 File.WriteAllBytes(basePath + ".jpg", jpg);
+            if (screenJpeg is { Length: > 0 })
+                File.WriteAllBytes(basePath + ".screen.jpg", screenJpeg);
             var tmp = basePath + ".json.tmp";
             File.WriteAllText(tmp, doc.ToJsonString());
             File.Move(tmp, basePath + ".json", overwrite: true);
@@ -85,6 +90,7 @@ public static class ScreenGuardPendingStore
     {
         TryDelete(jsonPath);
         TryDelete(Path.ChangeExtension(jsonPath, ".jpg"));
+        TryDelete(ScreenPathFor(jsonPath));
     }
 
     public static void MoveToRejected(string jsonPath)
@@ -96,6 +102,8 @@ public static class ScreenGuardPendingStore
             File.Move(jsonPath, Path.Combine(dir, Path.GetFileName(jsonPath)), overwrite: true);
             var jpg = Path.ChangeExtension(jsonPath, ".jpg");
             if (File.Exists(jpg)) File.Move(jpg, Path.Combine(dir, Path.GetFileName(jpg)), overwrite: true);
+            var screen = ScreenPathFor(jsonPath);
+            if (File.Exists(screen)) File.Move(screen, Path.Combine(dir, Path.GetFileName(screen)), overwrite: true);
         }
         catch { Delete(jsonPath); }
     }

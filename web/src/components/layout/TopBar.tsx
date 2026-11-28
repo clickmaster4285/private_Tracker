@@ -4,6 +4,12 @@ import { useEffect, useState } from 'react';
 import { Bell, Menu, Search, LogOut, Moon, Sun } from 'lucide-react';
 import { useAuth, getRoleName } from '@/lib/auth';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useQuery } from '@tanstack/react-query';
+import { usePermissions } from '@/lib/permissions';
+import { controlRoomApi } from '@/lib/api';
+import { ControlRoomToggle } from '@/components/control-room/ControlRoomToggle';
+import { CONTROL_ROOM_MODULE, CONTROL_ROOM_PATH } from './AppSidebar';
 
 const THEME_KEY = 'alpha-theme';
 
@@ -19,7 +25,17 @@ function applyTheme(dark: boolean) {
 
 export default function TopBar({ title, onMenuClick }: TopBarProps) {
   const { user, logout } = useAuth();
+  const { canAccess } = usePermissions();
+  const router = useRouter();
   const [dark, setDark] = useState(false);
+  const canControlRoom = !!user && canAccess(user.role, CONTROL_ROOM_MODULE);
+  const roomStatus = useQuery({
+    queryKey: ['control-room', 'status'],
+    queryFn: controlRoomApi.status,
+    enabled: canControlRoom,
+    refetchInterval: 15_000,
+    retry: false,
+  });
 
   useEffect(() => {
     const stored = localStorage.getItem(THEME_KEY);
@@ -37,15 +53,24 @@ export default function TopBar({ title, onMenuClick }: TopBarProps) {
   };
 
   return (
-    <header className="sticky top-0 z-20 bg-card border-b border-border px-4 lg:px-6 py-3 flex items-center justify-between gap-4">
+    <header className="sticky top-0 z-20 bg-card border-b border-border px-4 lg:px-6 py-3 flex items-center justify-between gap-4 relative">
       <div className="flex items-center gap-3">
         <button onClick={onMenuClick} className="lg:hidden p-2 rounded-lg hover:bg-muted transition-colors">
           <Menu className="w-5 h-5 text-foreground" />
         </button>
         <h1 className="font-display font-bold text-lg lg:text-xl text-foreground">{title}</h1>
       </div>
+      {canControlRoom && (
+        <div className="absolute left-1/2 -translate-x-1/2">
+          <ControlRoomToggle
+            active={false}
+            onToggle={() => router.push(CONTROL_ROOM_PATH)}
+            watching={roomStatus.data ? `${roomStatus.data.viewers.length}/${roomStatus.data.maxViewers}` : undefined}
+          />
+        </div>
+      )}
       <div className="flex items-center gap-2">
-        <div className="hidden md:flex items-center bg-muted rounded-lg px-3 py-2 gap-2 w-64">
+        <div className="hidden xl:flex items-center bg-muted rounded-lg px-3 py-2 gap-2 w-64">
           <Search className="w-4 h-4 text-muted-foreground" />
           <input type="text" placeholder="Search..." className="bg-transparent border-none outline-none text-sm text-foreground placeholder:text-muted-foreground flex-1" />
         </div>

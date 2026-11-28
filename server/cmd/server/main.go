@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alpha-ai-tracker/server/internal/cache"
+	"github.com/alpha-ai-tracker/server/internal/cctvstream"
 	"github.com/alpha-ai-tracker/server/internal/config"
 	"github.com/alpha-ai-tracker/server/internal/database"
 	"github.com/alpha-ai-tracker/server/internal/handlers"
@@ -252,6 +253,32 @@ func main() {
 	}
 	screenGuardHandler := handlers.NewScreenGuardHandler(screenGuardService)
 
+	cctvService, err := services.NewCCTVService(repository.NewCCTVRepo(pool), services.CCTVConfig{
+		CredentialKey:    cfg.CCTV.CredentialKey,
+		ProbeTimeout:     time.Duration(cfg.CCTV.ProbeTimeoutSec) * time.Second,
+		ProbeConcurrency: cfg.CCTV.ProbeConcurrency,
+		HealthInterval:   time.Duration(cfg.CCTV.HealthIntervalSec) * time.Second,
+	})
+	if err != nil {
+		log.Fatalf("[server] cctv: %v", err)
+	}
+	cctvHandler := handlers.NewCCTVHandler(cctvService)
+
+	cctvLive := cctvstream.NewManager(cctvstream.Config{
+		MaxRelays:         cfg.CCTV.LiveMaxCameras,
+		MaxViewers:        cfg.CCTV.LiveMaxViewers,
+		ProbeTimeout:      time.Duration(cfg.CCTV.ProbeTimeoutSec) * time.Second,
+		FFmpegPath:        cctvstream.ResolveFFmpeg(cfg.CCTV.FFmpegPath),
+		TranscodeMaxWidth: cfg.CCTV.TranscodeMaxWidth,
+		TranscodeKbps:     cfg.CCTV.TranscodeKbps,
+		TranscodeEncoder:  cfg.CCTV.TranscodeEncoder,
+	}, cctvService.LiveTarget, streamHub.SFU().NewPeerConnection)
+	cctvService.SetLiveDrop(cctvLive.Drop)
+	defer cctvLive.Shutdown()
+	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
+	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
+	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
+
 	faceRepo := repository.NewFaceRepo(pool)
 	faceService := services.NewFaceService(
 		faceRepo, employeeRepo, cfg.Face.Dir, cfg.Face.MaxUploadBytes, cfg.Face.MaxFilesPerJob,
@@ -278,6 +305,22 @@ func main() {
 	} else if cfg.Face.WorkerURL != "" {
 		log.Printf("[server] face_worker push → %s/v1/process", cfg.Face.WorkerURL)
 	}
+
+	cameraAttendanceService := services.NewCameraAttendanceService(
+		repository.NewCameraAttendanceRepo(pool), timeAttendanceRepo, employeeRepo,
+		cctvService, faceService, cfg.CameraAttendance,
+	)
+	// A detection pokes only that employee's PC so its camera gate opens within seconds.
+	cameraAttendanceService.SetNotifier(presenceHub.NotifyEmployee)
+	if err := os.MkdirAll(cameraAttendanceService.MediaDir(), 0o755); err != nil {
+		log.Printf("[server] WARNING: could not create camera attendance dir %s: %v", cameraAttendanceService.MediaDir(), err)
+	}
+	cameraAttendanceHandler := handlers.NewCameraAttendanceHandler(cameraAttendanceService, accessChecker, cfg.CameraAttendance.WorkerAPIKey)
+	if cfg.CameraAttendance.WorkerAPIKey == "" {
+		log.Printf("[server] CAMERA_WORKER_API_KEY empty — camera_worker cannot connect (camera attendance off)")
+	}
+	log.Printf("[server] camera attendance: gate=%v threshold=%.2f media=%s",
+		cfg.CameraAttendance.GateEnabled, cfg.CameraAttendance.MatchThreshold, cameraAttendanceService.MediaDir())
 
 	// ────────────────
 	// Seed RBAC catalog (modules, submodules, system role) — idempotent
@@ -344,6 +387,8 @@ func main() {
 		go sessionLifecycleSweep.Start(sweepCtx)
 	}
 
+	cctvService.StartHealthSweep(sweepCtx)
+
 	log.Printf("[server] scale: syncMaxConcurrent=%d loginRPS=%.1f syncRPS=%.1f liveMaxStreams=%d dbPool=%d",
 		cfg.Scale.SyncMaxConcurrent, cfg.Scale.LoginRPS, cfg.Scale.SyncRPS,
 		cfg.LiveStream.MaxStreams, cfg.Database.MaxOpenConns)
@@ -355,7 +400,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler)
 
 	// ────────────────
 	// Graceful Shutdown

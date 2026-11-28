@@ -191,6 +191,10 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
                 snapshot pending
               </div>
             )}
+            {l.hasScreen && (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={screenGuardApi.screenSrc(l.eventId)} alt="Screen at lock" className="h-14 w-24 rounded object-cover bg-muted" />
+            )}
             <div className="min-w-0 flex-1 text-sm">
               <div className="font-medium truncate">
                 {l.employeeName || l.employeeId} <span className="text-muted-foreground font-normal">({l.employeeId})</span>
@@ -288,19 +292,7 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
           return (
             <div key={l.id} className={`rounded-lg border overflow-hidden ${locked ? 'border-red-500/60' : 'border-border'}`}>
               <button type="button" onClick={() => setOpen(l)} className="block w-full text-left">
-                {l.hasSnapshot ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={screenGuardApi.snapshotSrc(l.eventId)}
-                    alt="Blocked screen snapshot"
-                    loading="lazy"
-                    className="w-full aspect-video object-cover bg-muted"
-                  />
-                ) : (
-                  <div className="w-full aspect-video bg-muted flex items-center justify-center text-xs text-muted-foreground">
-                    No snapshot
-                  </div>
-                )}
+                <AlertImages eventId={l.eventId} hasCamera={l.hasSnapshot} hasScreen={l.hasScreen} />
               </button>
               <div className="p-2 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-sm">
@@ -358,9 +350,8 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
               Blocked screen — {open?.employeeName || open?.employeeId} · {open ? fmtTime(open.lockedAt) : ''}
             </DialogTitle>
           </DialogHeader>
-          {open?.hasSnapshot && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={screenGuardApi.snapshotSrc(open.eventId)} alt="Blocked screen snapshot" className="w-full rounded-md" />
+          {open && (open.hasSnapshot || open.hasScreen) && (
+            <AlertImages eventId={open.eventId} hasCamera={open.hasSnapshot} hasScreen={open.hasScreen} large />
           )}
           {open && (
             <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
@@ -554,19 +545,7 @@ function ScreenGuardInner() {
                 onClick={() => setOpen(ev)}
                 className="text-left rounded-lg border border-border overflow-hidden hover:border-primary transition-colors"
               >
-                {ev.hasSnapshot ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={screenGuardApi.snapshotSrc(ev.id)}
-                    alt="Capture alert snapshot"
-                    loading="lazy"
-                    className="w-full aspect-video object-cover bg-muted"
-                  />
-                ) : (
-                  <div className="w-full aspect-video bg-muted flex items-center justify-center text-xs text-muted-foreground">
-                    No snapshot
-                  </div>
-                )}
+                <AlertImages eventId={ev.id} hasCamera={ev.hasSnapshot} hasScreen={ev.hasScreen} />
                 <div className="p-2 space-y-0.5">
                   <div className="flex items-center justify-between text-sm">
                     <span className="font-medium truncate">{ev.employeeName || ev.employeeId}</span>
@@ -598,8 +577,8 @@ function ScreenGuardInner() {
                   return (
                     <tr
                       key={ev.id}
-                      className={`border-t border-border ${ev.hasSnapshot ? 'cursor-pointer hover:bg-muted/40' : ''}`}
-                      onClick={() => ev.hasSnapshot && setOpen(ev)}
+                      className={`border-t border-border ${ev.hasSnapshot || ev.hasScreen ? 'cursor-pointer hover:bg-muted/40' : ''}`}
+                      onClick={() => (ev.hasSnapshot || ev.hasScreen) && setOpen(ev)}
                     >
                       <td className="px-3 py-2 whitespace-nowrap">{fmtTime(ev.occurredAt)}</td>
                       <td className="px-3 py-2">{ev.employeeName || ev.employeeId}</td>
@@ -640,9 +619,8 @@ function ScreenGuardInner() {
               {open ? fmtTime(open.occurredAt) : ''}
             </DialogTitle>
           </DialogHeader>
-          {open?.hasSnapshot && (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={screenGuardApi.snapshotSrc(open.id)} alt="Capture alert snapshot" className="w-full rounded-md" />
+          {open && (open.hasSnapshot || open.hasScreen) && (
+            <AlertImages eventId={open.id} hasCamera={open.hasSnapshot} hasScreen={open.hasScreen} large />
           )}
           {open && (
             <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
@@ -668,6 +646,62 @@ function ScreenGuardInner() {
           )}
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+/**
+ * Webcam snapshot (annotated detection) + desktop screenshot taken at the same moment, side by side.
+ * Cards show both halves; dialogs (large) show both full size, each opening in a new tab.
+ */
+function AlertImages({
+  eventId,
+  hasCamera,
+  hasScreen,
+  large,
+}: {
+  eventId: string;
+  hasCamera: boolean;
+  hasScreen?: boolean;
+  large?: boolean;
+}) {
+  const items = [
+    { key: 'camera', label: 'Camera', caption: 'Camera capture', has: hasCamera, src: screenGuardApi.snapshotSrc(eventId) },
+    { key: 'screen', label: 'Screen', caption: 'Screen at the moment of the alert', has: !!hasScreen, src: screenGuardApi.screenSrc(eventId) },
+  ].filter((i) => i.has);
+  if (items.length === 0) {
+    return (
+      <div className="w-full aspect-video bg-muted flex items-center justify-center text-xs text-muted-foreground">
+        No snapshot
+      </div>
+    );
+  }
+  if (large) {
+    return (
+      <div className={`grid gap-3 ${items.length > 1 ? 'md:grid-cols-2' : ''}`}>
+        {items.map((i) => (
+          <figure key={i.key} className="space-y-1">
+            <figcaption className="text-xs font-medium text-muted-foreground">{i.caption}</figcaption>
+            <a href={i.src} target="_blank" rel="noreferrer">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={i.src} alt={i.caption} className="w-full rounded-md bg-muted" />
+            </a>
+          </figure>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div className={`grid ${items.length > 1 ? 'grid-cols-2 gap-px bg-border' : ''}`}>
+      {items.map((i) => (
+        <div key={i.key} className="relative">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={i.src} alt={i.caption} loading="lazy" className="w-full aspect-video object-cover bg-muted" />
+          <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">
+            {i.label}
+          </span>
+        </div>
+      ))}
     </div>
   );
 }

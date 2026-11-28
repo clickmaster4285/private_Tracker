@@ -79,6 +79,13 @@ public sealed class DlpConfig
     /// Outside the shift Windows refuses the sign-in, face lock on or off.
     /// </summary>
     public bool LogonHours { get; private set; } = true;
+    /// <summary>
+    /// Camera attendance gate (ALPHA_DLP_CAMERA_GATE): internet limited to the server until a
+    /// CCTV camera recognises the employee in the current shift (see CameraGateWorker).
+    /// </summary>
+    public bool CameraGate { get; private set; } = true;
+    /// <summary>Re-check interval while the camera gate is open (seconds; closed = 15 s).</summary>
+    public int CameraGatePollSec { get; private set; } = 60;
     /// <summary>Accounts never signed out by the single-session guard (IT / admin), <c>;</c>-separated.</summary>
     public IReadOnlyList<string> SingleSessionExemptUsers { get; private set; } = [];
     /// <summary>
@@ -185,6 +192,8 @@ public sealed class DlpConfig
             HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false),
             SwitchImmediate = GetBool("ALPHA_DLP_SWITCH_IMMEDIATE", true),
             LogonHours = GetBool("ALPHA_DLP_LOGON_HOURS", true),
+            CameraGate = GetBool("ALPHA_DLP_CAMERA_GATE", true),
+            CameraGatePollSec = Math.Clamp(GetInt("ALPHA_DLP_CAMERA_GATE_POLL_SEC", 60), 15, 3600),
             SingleSessionExemptUsers = (Environment.GetEnvironmentVariable("ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS") ?? "")
                 .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
             LoginReboot = GetBool("ALPHA_DLP_LOGIN_REBOOT", true),
@@ -274,6 +283,8 @@ public sealed class DlpConfig
         HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false);
         SwitchImmediate = GetBool("ALPHA_DLP_SWITCH_IMMEDIATE", true);
         LogonHours = GetBool("ALPHA_DLP_LOGON_HOURS", true);
+        CameraGate = GetBool("ALPHA_DLP_CAMERA_GATE", true);
+        CameraGatePollSec = Math.Clamp(GetInt("ALPHA_DLP_CAMERA_GATE_POLL_SEC", CameraGatePollSec), 15, 3600);
         SingleSessionExemptUsers = (Environment.GetEnvironmentVariable("ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS") ?? "")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var poll = GetInt("ALPHA_DLP_POLICY_POLL_SEC", PolicyPollSec);

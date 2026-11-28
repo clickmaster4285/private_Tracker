@@ -42,6 +42,9 @@ func Setup(
 	faceHandler *handlers.FaceHandler,
 	antivirusHandler *handlers.AntivirusHandler,
 	screenGuardHandler *handlers.ScreenGuardHandler,
+	cctvHandler *handlers.CCTVHandler,
+	controlRoomHandler *handlers.ControlRoomHandler,
+	cameraAttendanceHandler *handlers.CameraAttendanceHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -86,6 +89,15 @@ func Setup(
 		internalFace.POST("/jobs/:jobId/embeddings", faceHandler.WorkerSubmitEmbeddings)
 		internalFace.POST("/jobs/:jobId/samples/:sampleId/result", faceHandler.WorkerSampleResult)
 		internalFace.GET("/samples/:sampleId/image", faceHandler.WorkerSampleImage)
+	}
+
+	// camera_worker internal API (X-Camera-Worker-Key; 503 when CAMERA_WORKER_API_KEY empty).
+	if cameraAttendanceHandler != nil {
+		internalCam := e.Group("/api/v1/internal/camera-worker")
+		internalCam.GET("/config", cameraAttendanceHandler.WorkerConfig)
+		internalCam.GET("/templates", cameraAttendanceHandler.WorkerTemplates)
+		internalCam.POST("/heartbeat", cameraAttendanceHandler.WorkerHeartbeat)
+		internalCam.POST("/detections", cameraAttendanceHandler.WorkerDetection)
 	}
 
 	// ─────────────────────────────
@@ -159,6 +171,10 @@ func Setup(
 	syncAdmit.POST("/devices/self-remove", newSchemaHandler.SelfRemoveAccount)
 
 	syncGroup.GET("/schedules/me", timeAttendanceHandler.GetMySchedule)
+	if cameraAttendanceHandler != nil {
+		// DLP camera gate: internet stays server-only until a camera sees the employee this shift.
+		syncGroup.GET("/camera-attendance/me/gate", cameraAttendanceHandler.MyGate)
+	}
 	if faceHandler != nil {
 		syncGroup.GET("/face-profiles/me", faceHandler.GetMyFaceProfile)
 		syncGroup.GET("/face-profiles/me/embeddings", faceHandler.GetMyEmbeddings)
@@ -316,6 +332,38 @@ func Setup(
 	geofence.PUT("/:id", geofenceHandler.UpdateZone)
 	geofence.DELETE("/:id", geofenceHandler.DeleteZone)
 
+	// CCTV: sites → NVRs → cameras (the server probes each stream over RTSP)
+	if cctvHandler != nil {
+		cctv := protected.Group("/cctv")
+		cctv.GET("/summary", cctvHandler.Summary)
+		cctv.GET("/sites", cctvHandler.ListSites)
+		cctv.POST("/sites", cctvHandler.CreateSite)
+		cctv.PUT("/sites/:id", cctvHandler.UpdateSite)
+		cctv.DELETE("/sites/:id", cctvHandler.DeleteSite)
+		cctv.GET("/nvrs", cctvHandler.ListNVRs)
+		cctv.POST("/nvrs", cctvHandler.CreateNVR)
+		cctv.PUT("/nvrs/:id", cctvHandler.UpdateNVR)
+		cctv.DELETE("/nvrs/:id", cctvHandler.DeleteNVR)
+		cctv.POST("/nvrs/:id/test", cctvHandler.TestNVR)
+		cctv.GET("/cameras", cctvHandler.ListCameras)
+		cctv.POST("/cameras", cctvHandler.CreateCamera)
+		cctv.POST("/cameras/bulk", cctvHandler.CreateCamerasBulk)
+		cctv.PUT("/cameras/:id", cctvHandler.UpdateCamera)
+		cctv.DELETE("/cameras/:id", cctvHandler.DeleteCamera)
+		cctv.POST("/cameras/:id/test", cctvHandler.TestCamera)
+	}
+
+	// Control room: max-viewer seats + live CCTV video (server pulls RTSP, serves WebRTC)
+	if controlRoomHandler != nil {
+		protected.GET("/control-room/status", controlRoomHandler.Status)
+		protected.POST("/control-room/sessions", controlRoomHandler.Join)
+		protected.POST("/control-room/sessions/:id/heartbeat", controlRoomHandler.Heartbeat)
+		protected.POST("/control-room/sessions/:id/leave", controlRoomHandler.Leave)
+		protected.GET("/cctv/live/config", controlRoomHandler.LiveConfig)
+		protected.POST("/cctv/cameras/:id/live", controlRoomHandler.CameraLive)
+		protected.POST("/cctv/live/:sessionId/close", controlRoomHandler.CameraLiveClose)
+	}
+
 	// Departments
 	depts := protected.Group("/departments")
 	depts.GET("", departmentHandler.ListDepartments)
@@ -425,6 +473,12 @@ func Setup(
 	holidays.PUT("/:id", timeAttendanceHandler.UpdateHoliday)
 	holidays.DELETE("/:id", timeAttendanceHandler.DeleteHoliday)
 
+	if cameraAttendanceHandler != nil {
+		protected.GET("/camera-attendance", cameraAttendanceHandler.ListDay)
+		protected.GET("/camera-attendance/summary", cameraAttendanceHandler.Summary)
+		protected.GET("/camera-attendance/events", cameraAttendanceHandler.ListEvents)
+		protected.GET("/camera-attendance/events/:id/snapshot", cameraAttendanceHandler.Snapshot)
+	}
 	protected.GET("/attendance/today", timeAttendanceHandler.GetToday)
 	protected.GET("/attendance/events", timeAttendanceHandler.GetDayEvents)
 	protected.GET("/attendance/range", timeAttendanceHandler.GetRange)
@@ -449,6 +503,7 @@ func Setup(
 		protected.GET("/screen-guard/events", screenGuardHandler.List)
 		protected.GET("/screen-guard/summary", screenGuardHandler.Summary)
 		protected.GET("/screen-guard/events/:id/snapshot", screenGuardHandler.Snapshot)
+		protected.GET("/screen-guard/events/:id/screen", screenGuardHandler.Screen)
 		protected.GET("/screen-guard/locks", screenGuardHandler.ListLocks)
 		protected.POST("/screen-guard/locks/unlock-all", screenGuardHandler.UnlockAll)
 		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)

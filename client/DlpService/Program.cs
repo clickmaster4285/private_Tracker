@@ -65,6 +65,7 @@ builder.Services.AddHostedService<TrackerWatchdogWorker>();
 builder.Services.AddHostedService<SessionSwitchWorker>();
 builder.Services.AddHostedService<LogonHoursWorker>();
 builder.Services.AddHostedService<LogonEventWatcher>();
+builder.Services.AddHostedService<CameraGateWorker>();
 
 var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("DlpService");

@@ -110,8 +110,29 @@ func (s *ScreenGuardService) Models() []ScreenGuardModel {
 // ModelPath returns the on-disk path of an allowlisted model ("" when missing / not allowed).
 func (s *ScreenGuardService) ModelPath(name string) string { return s.resolveModel(name) }
 
-// Save stores one uploaded event (+ optional JPEG snapshot). Replays return replay=true.
-func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuardEvent, snapshot []byte) (replay bool, err error) {
+// writeMedia stores one JPEG under the media dir as {emp}/{yyyy}/{MM}/{dd}/{name} and returns its relative path.
+func (s *ScreenGuardService) writeMedia(ev *repository.ScreenGuardEvent, name string, data []byte) (string, error) {
+	t := ev.OccurredAt.UTC()
+	rel := filepath.ToSlash(filepath.Join(ev.EmployeeID, t.Format("2006"), t.Format("01"), t.Format("02"), name))
+	abs := filepath.Join(s.mediaDir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return "", err
+	}
+	tmp := abs + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, abs); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return rel, nil
+}
+
+// Save stores one uploaded event (+ optional webcam JPEG snapshot + optional desktop screenshot JPEG).
+// A bad / oversized desktop screenshot is dropped rather than failing the upload, so the alert itself
+// is never lost. Replays return replay=true.
+func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuardEvent, snapshot, screen []byte) (replay bool, err error) {
 	if existing, err := s.repo.Get(ctx, ev.ID); err != nil {
 		return false, err
 	} else if existing != nil {
@@ -128,22 +149,21 @@ func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuar
 		if !bytes.HasPrefix(snapshot, []byte{0xFF, 0xD8, 0xFF}) {
 			return false, errors.New("snapshot must be a JPEG")
 		}
-		t := ev.OccurredAt.UTC()
-		rel := filepath.ToSlash(filepath.Join(ev.EmployeeID, t.Format("2006"), t.Format("01"), t.Format("02"), ev.ID+".jpg"))
-		abs := filepath.Join(s.mediaDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return false, err
-		}
-		tmp := abs + ".tmp"
-		if err := os.WriteFile(tmp, snapshot, 0o644); err != nil {
-			return false, err
-		}
-		if err := os.Rename(tmp, abs); err != nil {
-			_ = os.Remove(tmp)
+		rel, err := s.writeMedia(ev, ev.ID+".jpg", snapshot)
+		if err != nil {
 			return false, err
 		}
 		ev.SnapshotRelPath = rel
 		ev.SnapshotBytes = len(snapshot)
+	}
+
+	if len(screen) > 0 && int64(len(screen)) <= s.maxSnapBytes && bytes.HasPrefix(screen, []byte{0xFF, 0xD8, 0xFF}) {
+		rel, err := s.writeMedia(ev, ev.ID+"_screen.jpg", screen)
+		if err != nil {
+			return false, err
+		}
+		ev.ScreenRelPath = rel
+		ev.ScreenBytes = len(screen)
 	}
 
 	inserted, err := s.repo.Insert(ctx, ev)

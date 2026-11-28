@@ -3,6 +3,203 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-26: **No shift = PC stays locked: "Go to HR and update your shift" (client).** Before,
+>   an employee with no shift was let in on purpose (`no_schedule` → allowed). Now the face lock
+>   (`FaceVerifyController.WaitForShiftWindowAsync`) never unlocks without a shift. A server 404
+>   on `/schedules/me` ("No active schedule assigned") shows "No shift assigned — PC locked / No
+>   shift is assigned to you. Go to HR and update your shift." A shift that can't be loaded at all
+>   after ~60 s shows the same message. It re-checks every 5 s and unlocks once HR assigns a shift
+>   (the `policy_changed` push gets the new shift to the PC within seconds). The post-login policy
+>   screen (`PolicyGate`, now given the employee id) also stays up with that message after blocking
+>   is verified, when the employee has no shift. `ShiftSource.Result.NoShift` = confirmed no shift
+>   (service `ShiftStore` noShift, or the tracker's new `app_status` key `ta_no_shift_employee`).
+>   `ScheduleCacheService` used to ignore 404 and keep the old cached shift; it now writes that
+>   key, and a later successful pull clears it. `ShiftUnlockGate.Evaluate` is unchanged, so
+>   `ShiftEndEnforcer` and the webcam keep their old rules. Switch: `ALPHA_FACE_SHIFT_GATE=false`
+>   turns the whole shift gate off. Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>
+> - 2026-11-26: **Fix: camera gate opened a shared PC for the wrong employee (4.0.2, DlpService).**
+>   PC TEAM (test1 = EMP-10012, test2 = EMP-10013, test4 = EMP-10014): EMP-10014 was never seen
+>   but had internet. `CameraGateWorker` asked the server with `DlpConfig.DeviceToken`, which is the
+>   newest tracker token on the PC (`TrackerTokenProbe.TryReadNewest`) — a coworker who had been
+>   seen. Now the gate asks about the **active console user only** (`ActiveEmployeeProbe`: WTS
+>   active session → ProfileList → that profile's tracker login + its own device token) and an
+>   answer opens only for the employee it was granted to (`CameraGateState.IsOpenFor`). A user switch
+>   closes the gate within ~3 s (local check every 3 s). Nobody active / no tracker login / **404 →
+>   closed** (404 no longer opens). With `ALPHA_DLP_CAMERA_GATE` on, network lockdown is always applied
+>   (`CameraGateState.WantLockdown`): closed = server only, open = allowlist only — published
+>   lockdown off or an admin pause no longer gives full internet. Note: an employee with **no shift**
+>   stays server-only (`no_shift`) even when seen — assign a shift. Tests `CameraGateStateTests`.
+>   Installer-Parity: rebuild Windows Setup (no `config.enc` re-bake).
+>> - 2026-11-26: **NVR address change restarts live view (server + web).** Saving a new host,
+>   username, or password closed nothing, so an open preview or control-room tile kept the RTSP
+>   pull (and its FFmpeg process) to the old recorder. `UpdateNVR` now drops that NVR's relays
+>   immediately; the tile reconnects within about a second and the next pull reads the saved
+>   address. Restart API.
+>
+> - 2026-11-26: **Server video and face models stay on the NVIDIA GPU.** H.265 live view was
+>   `libx264` (CPU). It is now NVDEC + `h264_nvenc`. Face/camera workers no longer fall back to
+>   the CPU provider, and they no longer size the ONNX thread pool to every core. This host is a
+>   Quadro P4000 (Pascal): FFmpeg 8.1+ Windows builds need driver 610, which Pascal cannot use, so
+>   `CCTV_FFMPEG_PATH` is FFmpeg 7.1.1 (NVENC on the 580 driver). Recognition uses DirectML on that card
+>   (`onnxruntime-directml`); a Turing-or-newer GPU uses `onnxruntime-gpu` instead. Restart API.
+>
+> - 2026-11-26: **Camera Attendance + internet gate until a CCTV camera sees the employee (server +
+> camera_worker + web + DlpService).**
+>
+> **camera_worker (new process).** `server/camera_worker/worker.py` is separate from face_worker and
+> runs on the API host's GPU (`onnxruntime-gpu`, `CAMERA_WORKER_ORT_PROVIDERS`).
+> - Reads **every** CCTV camera with one FFmpeg per camera: GPU decode, `fps=2`, full-res MJPEG pipe.
+>   Raw 4K frames overflowed the pipe and the NVR reset RTSP after ~60 s.
+> - Recognises faces with face_worker's own `embed.py`: SCRFD det_10g at `CAMERA_DET_SIZE` 1280 →
+>   LMEDS align → w600k_r50, against every active Enroll Face template.
+> - A match needs: `CAMERA_MATCH_THRESHOLD` 0.45, `CAMERA_MATCH_MARGIN` 0.05 over the next
+>   employee, face ≥ `CAMERA_MIN_FACE_PX` 40, and `CAMERA_CONFIRM_HITS` 2 hits within 10 s on one
+>   camera.
+> - Snapshot JPEG; FFmpeg errors are scrubbed of RTSP passwords.
+> - `embed.py` gains `FACE_ORT_PROVIDERS` (default CPU = face_worker unchanged).
+>
+> **Server.**
+> - Migration **086** `camera_attendance_events`. `work_date` = the shift work date, so night shifts
+>   are one record.
+> - Internal `X-Camera-Worker-Key` (`CAMERA_WORKER_API_KEY`) routes:
+>   `GET /internal/camera-worker/config` (cameras with login, main preferred over sub),
+>   `/templates` (decrypted embeddings, ETag/304), `POST /detections` (multipart; dedup
+>   `CAMERA_ATTENDANCE_DEDUP_SEC` 60 per employee+camera) and `/heartbeat` (in memory).
+> - DeviceAuth `GET /camera-attendance/me/gate` → `{required, allowed, reason, windowStart/End,
+>   seenAt, cameraName}`. Open = a detection inside the current shift window (`workWindow` /
+>   `workDateFor`, so once per shift). Reasons: `seen` | `not_seen` | `no_face` | `no_shift` |
+>   `disabled`. No manual unlock exists; `CAMERA_ATTENDANCE_GATE_ENABLED=false` is the fleet-wide
+>   kill switch.
+> - A detection pokes only that employee's PC: `ws.Hub.NotifyEmployee` → `policy_changed`.
+> - JWT + server-side `AccessChecker` `camera-attendance`: `GET /camera-attendance` (one row per
+>   employee per work date), `/summary` (counts + worker/camera state), `/events`,
+>   `/events/:id/snapshot`.
+> - RBAC submodule `camera-attendance` under Time & Attendance.
+>
+> **Web.** `/camera-attendance` (sidebar Time & Attendance → Camera Attendance):
+> - Tiles, a worker online/GPU/cameras strip, and a gate banner.
+> - Day list with infinite scroll and URL `preset` / `status` / `employee` filters.
+> - Per-employee detections dialog with snapshots.
+>
+> **DlpService.**
+> - New `CameraGateWorker` polls the gate every 15 s while closed, `ALPHA_DLP_CAMERA_GATE_POLL_SEC`
+>   (60) while open, and at once on `RequestPolicyPull`.
+> - `CameraGateState` is persisted in `dlp\camera_gate.json` and is closed when unknown. It
+>   self-closes at `windowEnd` and on a login change.
+> - While closed, `EnforceWorker` applies `LockdownNetworkEnforcer.Apply(serverOnly: true)`: only
+>   the management server + DHCP/NDP + protective DNS. No allowlist hosts and no update/CRL hosts.
+>   This even overrides lockdown off or an admin pause, and TCP-kills open web sockets.
+> - A 404 from an older API opens the gate, so a PC is never stranded by version skew.
+> - Local switch `ALPHA_DLP_CAMERA_GATE` (true, seeded by `EnvBootstrap`). The tracker needs no
+>   change because it already forwards `policy_changed`.
+>
+> **Verified.**
+> - `go build`/`go vet`; `dotnet build` DlpService 0/0; `dotnet test` 201/201; `npx tsc --noEmit`.
+> - Test API on :8099: 086 applied; config returned 14 lab cameras; templates returned 5
+>   employees / 38 vectors; heartbeat and summary returned 12/14 streaming (18/19 unreachable on
+>   the NVR); key 401.
+> - Offline recognition: an enrolled face shrunk to a CCTV-like ~70 px in 1080p matched at
+>   0.74–0.95.
+> - Reader soak: 10 reachable 4K HEVC cameras for 120 s at ~2 fps each, with one self-healed
+>   reset. With raw frames, every stream had reset at ~60 s. Cost: ~0.3–0.55 core per FFmpeg plus
+>   ~3.8 cores of JPEG decode for 10 cameras.
+> - Sub streams (640×360) gave 8–24 px faces, so the worker uses main.
+> - Not yet verified: a live detection on the lab cameras (no enrolled employee was in view) and
+>   the gate on an installed PC.
+>
+> **Deploy.** Restart API (**086**); `pip install -r server/camera_worker/requirements.txt` +
+> `python worker.py` on the GPU host; rebuild Windows Setup.
+>
+> - 2026-11-26: **face_worker calls the API directly, not via nginx HTTPS (server).** Enrollment jobs
+> stayed pending: `worker.py` used `ALPHA_SERVER_URL=https://192.168.88.35` (nginx, mkcert cert) and
+> Python `requests` (certifi, not the Windows store) failed `CERTIFICATE_VERIFY_FAILED` on `…/lease`.
+> New `FACE_WORKER_API_URL` (wins over `ALPHA_SERVER_URL`; `.env` = `http://192.168.88.35:8000`) and
+> optional `FACE_WORKER_CA_FILE` (or `REQUESTS_CA_BUNDLE`) for an https base. Verify is never off.
+> Restart `python worker.py`; retry stuck enrollments.
+>
+> - 2026-11-25: **CCTV forms simplified + bulk camera add (server + web).** NVR form = site, name, host,
+> username, password, notes. The server always uses RTSP port **554 over TCP**; vendor is no longer typed — on
+> save/Test the server detects the URL style by probing channel 1 (Hikvision → Dahua → Uniview; stops at once on an
+> unreachable host or rejected login so the NVR account is not locked) and stores it in `cctv_nvrs.vendor`.
+> Camera form: **Bulk** (NVR, stream, channel from–to → cameras named "<NVR> · Ch N", existing channels skipped;
+> new JWT `POST /cctv/cameras/bulk` → `{created, skipped, channels}`) or **Single** (name + channel). Every camera
+> uses its NVR's login and is always checked. Removed: NVR vendor/ports/channel count/transport/enabled/generic
+> path template, camera custom URL/own login/enabled, and Scan channels (`POST /cctv/nvrs/:id/scan`). Migration
+> **085** drops those columns (lab DB had one Hikvision NVR on defaults — nothing lost). Live-checked on the lab
+> NVR: detection, bulk 1–6 (5–6 created, 1–4 skipped), single add, 409 duplicate, live video ~12 fps. Restart API (**085**).
+>
+> - 2026-11-25: **H.265 cameras play in the browser + camera preview on /cctv (server + web).** Lab NVR
+> cameras 6–9 are H.265 on main and sub, so `POST /cctv/cameras/:id/live` returned 502 ("unsupported video codec
+> H265"). The relay now falls back to FFmpeg (`internal/cctvstream/transcode.go`): RTSP/TCP in → H.264 baseline
+> Annex-B (≤ `CCTV_TRANSCODE_MAX_WIDTH` 1280, `CCTV_TRANSCODE_KBPS` 2000, keyframe ~2 s, SPS/PPS repeated, AUDs) →
+> packetized to the same shared WebRTC track; one FFmpeg per watched camera, killed with the relay. Order:
+> H.264 main passthrough → H.264 sub passthrough → FFmpeg on main. `CCTV_FFMPEG_PATH` (empty = PATH, "off" =
+> disabled), `CCTV_TRANSCODE_ENCODER` (libx264 | h264_nvenc | h264_qsv | h264_amf). Live-checked on cameras
+> 6/7/8/9: H.264 delivered, connected, ~12 fps, first picture ~7.7 s (the camera's keyframe interval). Web
+> `/cctv` camera rows gain an eye **Preview** button (dialog with the live tile). FFmpeg must be installed on
+> the API host. Restart API.
+>
+> - 2026-11-25: **Control Room + live CCTV video + login landing fix (server + web).** New full-screen
+> `/control-room` (route group `(control-room)`, no sidebar) showing every online PC (screen + webcam via the
+> existing live-stream tiles) and every enabled CCTV camera, all selected by default; the URL only records what
+> was switched off (`off`, `offcam`), plus `per` (4/9/16/25 tiles per page) and `p`. Entered from a toggle in the
+> centre of the top bar (shows seats taken, e.g. 1/2); the same toggle exits. RBAC submodule `control-room`
+> (Monitoring) — seeded, granted per role on `/roles`; enforced server-side (`AccessChecker`). **Seats:**
+> `CONTROL_ROOM_MAX_VIEWERS` (2), in memory (single API process); JWT `POST /control-room/sessions` (201 /
+> 403 / 409 full), `…/:id/heartbeat` every 5 s (410 `{reason}`: `admin_priority` | `opened_elsewhere` |
+> `expired`), `…/:id/leave` (sendBeacon on tab close), `GET /control-room/status`. An admin entering a full
+> room takes the seat of the non-admin who has watched longest; a user arriving at a full room is refused;
+> seats expire 30 s without a heartbeat; a second tab of the same user replaces the first. **Live cameras:**
+> new `internal/cctvstream` — one RTSP pull per camera (TCP interleaved, `rtspprobe.OpenStream`:
+> DESCRIBE/SETUP/PLAY, keepalive) shared by every viewer, fanned out over WebRTC with the SFU's ICE/NAT
+> config (`SFU.NewPeerConnection`); SPS/PPS from the SDP are injected before keyframes; H.264 only (an H.265
+> main stream falls back to the sub stream); relay stops 15 s after its last viewer. Non-trickle JWT
+> `POST /cctv/cameras/:id/live {sdp}` → `{sessionId, sdp}`, `POST /cctv/live/:sessionId/close`,
+> `GET /cctv/live/config`; needs `control-room` or `cctv`. Caps `CCTV_LIVE_MAX_CAMERAS` (64),
+> `CCTV_LIVE_MAX_VIEWERS_PER_CAMERA` (8). **Login fix:** login always went to `/dashboard`, so roles without
+> Dashboard landed on `/unauthorized`. New `getLandingPath` (AppSidebar.tsx): non-admin with `control-room` →
+> control room; else allowed `?redirect=`; else dashboard; else first allowed sidebar page; else profile. Used by
+> login, `/` and the access-denied button. The system admin still lands on the dashboard. Restart API.
+>
+> - 2026-11-25: **New CCTV module — sites → NVRs → cameras over RTSP from the server (server + web).**
+> Migration **084** `cctv_sites` / `cctv_nvrs` / `cctv_cameras` (soft delete cascades site → NVRs → cameras;
+> unique site name, unique `(nvr, channel, stream)`). NVR vendor templates: Hikvision `/Streaming/Channels/101`,
+> Dahua `/cam/realmonitor?channel=1&subtype=0`, Uniview `/unicast/c1/s0/live`, Generic path template
+> (`{channel}` `{channel2}` `{subtype}` `{streamno}` `{stream}`); a camera may use its own full RTSP URL
+> (user:pass in it is moved into the credentials) and its own login. Passwords AES-GCM sealed
+> (`CCTV_CREDENTIAL_KEY`, else JWT_SECRET), never returned — URLs come back as `user:****@`. New
+> dependency-free `internal/rtspprobe` (OPTIONS + DESCRIBE, Basic/Digest, SDP → codec). JWT `/cctv/*`:
+> summary, sites/nvrs/cameras CRUD, `POST /nvrs/:id/test`, `POST /nvrs/:id/scan` (probes channels 1..N, adds a
+> camera per streaming channel; stops after channel 1 rejects the password so the NVR account is not locked),
+> `POST /cameras/:id/test`. Background sweep every `CCTV_HEALTH_INTERVAL_SEC` (300; 0 = off): NVRs in parallel
+> (`CCTV_PROBE_CONCURRENCY`), each NVR's cameras one at a time, skips the rest once NVR credentials fail.
+> RBAC module `cctv-module` / submodule `cctv`; web `/cctv` (sidebar Monitoring → CCTV). No live video yet
+> (config + health only). Restart API (**084**).
+>
+> - 2026-11-25: **ScreenGuard alerts carry a desktop screenshot next to the camera image (client + server + web).**
+> On CAPTURE_ALERT / PERSON_ALERT the tracker grabs the primary monitor (`ScreenCaptureService.CaptureStill(1600)`,
+> JPEG q75) **before** the lock window is launched, queues it as `pending\<id>.screen.jpg` and uploads it as the
+> multipart part `screen` (best effort — an invalid / oversized screen is dropped, never fails the alert).
+> `ScreenCaptureService` is resolved lazily (it depends on `ScreenGuardService` → DI cycle). Server: migration
+> **083** `screen_guard_events.screen_rel_path/screen_bytes` (`{id}_screen.jpg` in `SCREEN_GUARD_MEDIA_DIR`), events
+> and locks expose `hasScreen`, new JWT `GET /screen-guard/events/:id/screen`. Web `/screen-guard`: alert cards,
+> Locked-PC cards and both dialogs show **Camera | Screen** side by side. Restart API (**083**) before PCs get the
+> build; rebuild Windows Setup.
+>
+> - 2026-11-25: **Windows installer trusts the nginx HTTPS root CA silently (3.0.46, installer).** Client PCs
+> failed login with "The SSL connection could not be established": nginx serves a mkcert certificate and only the
+> dev PC trusted the mkcert CA (the 2.0.3 `InstallOrgTlsCa` step was removed on 2026-11-14). New
+> `publish/ensure-tls-ca.sh` (run by `build-installer.sh`) bakes the **public** `rootCA.pem` into
+> `publish/windows/tls/` — `ALPHA_TLS_CA_FILE` (env / `client/.env`), else `client/certs/rootCA.pem`, else the
+> mkcert CAROOT; refuses any file with a PRIVATE KEY; fails the bake when `ALPHA_SERVER_URL` is `https://` and no CA
+> is found (`ALPHA_TLS_CA_FILE=none` for a publicly trusted cert). Inno `InstallOrgTlsCa` (ssPostInstall, before the
+> DLP service starts) runs `certutil -f -addstore Root {app}\tls\rootCA.pem` (LocalMachine, so tracker + SYSTEM
+> service both trust it): silent on success; on failure writes `{app}\tls\ca_install.log` and shows a MsgBox even
+> under `/VERYSILENT /SUPPRESSMSGBOXES` — except when setup runs as SYSTEM (silent auto-update, session 0), where it
+> only logs. Failure does not abort setup. Installer-Parity: rebuild Windows Setup. PCs that already cannot reach the
+> HTTPS server cannot auto-update to this build — reinstall them once (or run certutil by hand).
+>
 > - 2026-11-24: **ScreenGuard speed-up, no logic change (3.0.45, client).** Person locks waited for the phone models
 > every frame (~4 s/check on the lab PC → ~12–25 s to lock). `ScreenGuardOptions.AsyncCapture` (tracker only): the
 > phone pipeline (`DetectAndClassify`) runs on a background task on a copy of the frame; the face / identity / person

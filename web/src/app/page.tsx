@@ -4,9 +4,10 @@ import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/lib/auth";
 import { STORAGE_PREFIX } from "@/config";
+import { getLandingPath } from "@/components/layout/AppSidebar";
 
 export default function HomePage() {
-  const { user } = useAuth();
+  const { user, isLoading } = useAuth();
   const router = useRouter();
 
   useEffect(() => {
@@ -19,12 +20,9 @@ export default function HomePage() {
       }
       stale.forEach(k => window.localStorage.removeItem(k));
     }
-    if (user) {
-      router.replace("/dashboard");
-    } else {
-      router.replace("/login");
-    }
-  }, [user, router]);
+    if (isLoading) return;
+    router.replace(user ? getLandingPath(user) : "/login");
+  }, [user, isLoading, router]);
 
   return null;
 }

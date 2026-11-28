@@ -14,7 +14,11 @@ public static class ShiftSource
 {
     /// <param name="Schedule">The shift; null = no shift known / assigned.</param>
     /// <param name="FetchedAt">When the service last downloaded it from the server (service answers only).</param>
-    public sealed record Result(ShiftUnlockGate.Schedule? Schedule, DateTimeOffset? FetchedAt, bool FromService);
+    /// <param name="NoShift">The server said this employee has no shift (404), not just "unknown".</param>
+    public sealed record Result(ShiftUnlockGate.Schedule? Schedule, DateTimeOffset? FetchedAt, bool FromService, bool NoShift = false);
+
+    /// <summary><c>app_status</c> key: employee id the server last answered "no shift" for.</summary>
+    public const string NoShiftStatusKey = "ta_no_shift_employee";
 
     public static async Task<Result> LoadAsync(string employeeId, AppConfig config, CancellationToken ct = default)
     {
@@ -33,6 +37,8 @@ public static class ShiftSource
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { /* service unreachable → tracker copy */ }
         }
+        if (ShiftScheduleReader.IsMarkedNoShift(employeeId, config))
+            return new Result(null, null, false, NoShift: true);
         return new Result(ShiftScheduleReader.Load(employeeId, config), null, false);
     }
 
@@ -50,7 +56,7 @@ public static class ShiftSource
                 ? at : null;
             if (root.TryGetProperty("noShift", out var ns) && ns.ValueKind == JsonValueKind.True)
             {
-                result = new Result(null, fetchedAt, true);
+                result = new Result(null, fetchedAt, true, NoShift: true);
                 return true;
             }
             if (!root.TryGetProperty("schedule", out var s) || s.ValueKind != JsonValueKind.Object)

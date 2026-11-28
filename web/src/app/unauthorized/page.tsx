@@ -4,9 +4,12 @@ import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { ShieldX, ArrowLeft, LayoutDashboard } from 'lucide-react';
 import { APP_SHORT_NAME } from '@/config';
+import { useAuth } from '@/lib/auth';
+import { getLandingPath } from '@/components/layout/AppSidebar';
 
 export default function UnauthorizedPage() {
   const router = useRouter();
+  const { user } = useAuth();
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-background px-4">
@@ -35,10 +38,10 @@ export default function UnauthorizedPage() {
             <ArrowLeft className="w-4 h-4" /> Go back
           </button>
           <button
-            onClick={() => router.replace('/dashboard')}
+            onClick={() => router.replace(getLandingPath(user))}
             className="flex items-center gap-2 gradient-primary text-primary-foreground px-4 py-2 rounded-lg text-sm font-medium hover:opacity-90 transition-opacity"
           >
-            <LayoutDashboard className="w-4 h-4" /> Dashboard
+            <LayoutDashboard className="w-4 h-4" /> My home page
           </button>
         </div>
       </motion.div>

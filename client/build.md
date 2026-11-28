@@ -241,9 +241,11 @@ Does **not** unlock DLP / write `teardown.ok`. For full product uninstall use th
 
 1. Web **Employees → Issue Removal Code** (pick machine) — code shown once (Linux + Windows commands in the modal).
 2. On the PC:
+
    ```powershell
    & "C:\Program Files (x86)\Alpha AI Tracker\client.exe" --protected-uninstall --code "<paste>" --no-pause
    ```
+
    ```bash
    alpha-ai-tracker --protected-uninstall --code "<paste>"
    ```

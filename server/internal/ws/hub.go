@@ -227,3 +227,31 @@ func (h *Hub) BroadcastPolicyChanged() int {
 	}
 	return n
 }
+
+// NotifyEmployee wakes only that employee's live socket on this instance (the socket then
+// writes "policy_changed", which the tracker forwards to the DLP service). Used by camera
+// attendance: the PC re-checks its camera gate the moment a camera sees the employee.
+// Returns 1 when a socket was poked, 0 when the employee is not connected here.
+func (h *Hub) NotifyEmployee(empID string) int {
+	h.mu.RLock()
+	meta, ok := h.conns[empID]
+	var gen uint64
+	if ok && meta != nil {
+		gen = meta.Gen
+	}
+	h.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	h.policyMu.Lock()
+	defer h.policyMu.Unlock()
+	ch, ok := h.policySubs[gen]
+	if !ok {
+		return 0
+	}
+	select {
+	case ch <- struct{}{}:
+	default: // a push is already queued
+	}
+	return 1
+}

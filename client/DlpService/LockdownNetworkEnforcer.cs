@@ -108,7 +108,9 @@ internal static class LockdownNetworkEnforcer
     /// Apply lockdown. <paramref name="policyHosts"/> = platformAllow + allow hosts;
     /// <paramref name="serverUrl"/> supplies the bootstrap host.
     /// </summary>
-    public static Result Apply(IEnumerable<string> policyHosts, string? serverUrl)
+    /// <param name="serverOnly">Camera gate closed: open only the management server (+ DHCP /
+    /// NDP / protective DNS) — no policy hosts and no system update / CRL hosts.</param>
+    public static Result Apply(IEnumerable<string> policyHosts, string? serverUrl, bool serverOnly = false)
     {
         if (!OperatingSystem.IsWindows())
             return new Result(false, false, 0, false, "unsupported_os");
@@ -145,7 +147,7 @@ internal static class LockdownNetworkEnforcer
         var hostSet = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         // host:port entries (e.g. an intranet app on 192.168.1.10:3000) open only that TCP port.
         var portHosts = new SortedDictionary<int, SortedSet<string>>();
-        foreach (var raw in policyHosts)
+        foreach (var raw in serverOnly ? Enumerable.Empty<string>() : policyHosts)
         {
             var (h, port) = ParseAllowHost(raw);
             if (h is null)
@@ -198,7 +200,7 @@ internal static class LockdownNetworkEnforcer
         // Protective DNS stays on 53/853 only. System hosts get TCP 80+443.
         // Management IPs are not also opened on those wider sets.
         var dnsAllow = ResolveProtectiveDns();
-        var systemAllow = ResolveSystemAllowHosts();
+        var systemAllow = serverOnly ? new List<IPAddress>() : ResolveSystemAllowHosts();
         var mgmtSet = new HashSet<IPAddress>(bootstrapIps);
         var webOnly = webIps.Where(ip => !mgmtSet.Contains(ip)).ToList();
         var systemOnly = systemAllow.Where(ip => !mgmtSet.Contains(ip)).ToList();

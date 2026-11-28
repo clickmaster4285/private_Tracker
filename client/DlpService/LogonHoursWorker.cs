@@ -126,7 +126,7 @@ internal sealed class LogonHoursWorker : BackgroundService
 
     // ── shift source ────────────────────────────────────────────────────────
 
-    private readonly record struct TrackerLogin(string EmployeeId, string DeviceToken, LogonHoursPlan.Shift? Cached);
+    internal readonly record struct TrackerLogin(string EmployeeId, string DeviceToken, LogonHoursPlan.Shift? Cached);
 
     private async Task<LogonHoursPlan.Shift?> GetShiftAsync(TrackerLogin login, CancellationToken ct)
     {
@@ -225,7 +225,7 @@ internal sealed class LogonHoursWorker : BackgroundService
     }
 
     /// <summary>Employee + device token + cached shift from the profile's tracker database.</summary>
-    private static TrackerLogin? ReadTrackerLogin(string profileDir)
+    internal static TrackerLogin? ReadTrackerLogin(string profileDir)
     {
         foreach (var db in TrackerDbPaths(profileDir))
         {

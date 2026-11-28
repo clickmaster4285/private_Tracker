@@ -749,12 +749,20 @@ public sealed class EnforceWorker : BackgroundService
     /// must never Clear the firewall (that left every site open). Publish only expands
     /// <c>allow.hosts</c>. Bootstrap carve-out uses <c>ALPHA_SERVER_URL</c> when present.
     /// </summary>
+    private bool? _lastCameraGateClosed;
+
     private async Task ApplyLockdownAsync(PolicyBundle bundle, CancellationToken ct)
     {
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
-        var want = _cfg.NetworkLockdown && !paused && bundle.LockdownEnabled;
+        // Camera attendance gate: until a CCTV camera has seen the employee at the keyboard in
+        // the current shift, only the server is reachable. Once seen, only the allowlist is.
+        // With the gate on, lockdown off / admin pause never open the full internet (there is
+        // no manual unlock — only a camera detection opens it, and only to the allowlist).
+        var cameraGateOn = OperatingSystem.IsWindows() && _cfg.CameraGate;
+        var cameraGateClosed = cameraGateOn && CameraGateState.IsClosed(_cfg);
+        var want = CameraGateState.WantLockdown(cameraGateOn, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
 
         string? blockedOpen = null;
         if (!want)
@@ -791,9 +799,21 @@ public sealed class EnforceWorker : BackgroundService
             }
         }
 
-        var hosts = bundle.PlatformAllowHosts.Concat(bundle.AllowHosts).ToList();
+        var hosts = cameraGateClosed
+            ? new List<string>()
+            : bundle.PlatformAllowHosts.Concat(bundle.AllowHosts).ToList();
         var serverUrl = _cfg.ServerUrl;
-        var result = await Task.Run(() => LockdownNetworkEnforcer.Apply(hosts, serverUrl), ct);
+        var result = await Task.Run(
+            () => LockdownNetworkEnforcer.Apply(hosts, serverUrl, serverOnly: cameraGateClosed), ct);
+        if (cameraGateClosed != _lastCameraGateClosed)
+        {
+            _lastCameraGateClosed = cameraGateClosed;
+            var g = CameraGateState.Current;
+            _logger.LogWarning(
+                "Network: camera gate {State} (reason={Reason}, granted={Granted}, active={Active}) — {What} ({Detail})",
+                cameraGateClosed ? "CLOSED" : "OPEN", g.Reason, g.EmployeeId, CameraGateState.ActiveEmployeeId,
+                cameraGateClosed ? "server only" : "normal lockdown allowlist", result.Detail);
+        }
 
         if (result.Overflow && !_lockdownOverflowAudited)
         {
@@ -961,7 +981,8 @@ public sealed class EnforceWorker : BackgroundService
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
         var paused = pausedUntil is { } p && p > DateTimeOffset.UtcNow;
         // DeviceAuth is not required — fail-closed with network lockdown.
-        var lockdownOn = _cfg.NetworkLockdown && !paused && bundle.LockdownEnabled;
+        var lockdownOn = CameraGateState.WantLockdown(
+            OperatingSystem.IsWindows() && _cfg.CameraGate, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
         if (!lockdownOn && !ProductionFailClosed.AllowFailOpen(
                 !_cfg.NetworkLockdown ? "disabled_local" : paused ? "paused" : "lockdown_off",
                 out _))

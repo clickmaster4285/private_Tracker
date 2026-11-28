@@ -386,6 +386,8 @@ public sealed class NamedPipeHost : BackgroundService
     {
         DlpSignals.RequestPull();
         DlpSignals.RequestEnforce();
+        // The server pushes policy_changed to one PC when a camera sees its employee.
+        DlpSignals.RequestCameraGate();
         // The server sends the same push after a shift edit / reassignment.
         DlpSignals.RequestLogonHours();
         return JsonSerializer.Serialize(new { ok = true, queued = true });

@@ -300,9 +300,13 @@ if [ -f "$CONFIG_ENC" ]; then
   done
 fi
 
-# Drop any leftover TLS CA bundle from older publishes (stack is plain HTTP only).
-if [ "$BUILD_WIN" = true ] && [ -d "$PUBLISH_WIN/tls" ]; then
-  rm -rf "$PUBLISH_WIN/tls"
+# Organisation TLS root CA (nginx HTTPS) → publish/windows/tls/rootCA.pem.
+# The installer trusts it silently (InstallOrgTlsCa). Fails the bake when
+# ALPHA_SERVER_URL is https:// and no CA is found (ALPHA_TLS_CA_FILE=none to skip).
+if [ "$BUILD_WIN" = true ]; then
+  echo ""
+  echo "[Windows] Bundling organisation TLS root CA..."
+  bash "$SCRIPT_DIR/ensure-tls-ca.sh" "$PUBLISH_WIN"
 fi
 
 # Windows installer

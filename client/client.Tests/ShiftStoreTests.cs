@@ -48,6 +48,11 @@ public class ShiftStoreTests
 
         Assert.True(ShiftSource.TryParseServiceAnswer("{\"ok\":true,\"found\":true,\"noShift\":true}", out var none));
         Assert.Null(none.Schedule);
+        Assert.True(none.NoShift);   // confirmed "no shift" → face lock + policy screen stay locked
+        Assert.False(r.NoShift);
+        Assert.False(ShiftUnlockGate.HasShift(null));
+        Assert.False(ShiftUnlockGate.HasShift(new ShiftUnlockGate.Schedule("UTC", ShiftUnlockGate.ParsePattern("{}"), new HashSet<string>())));
+        Assert.True(ShiftUnlockGate.HasShift(r.Schedule));
 
         Assert.False(ShiftSource.TryParseServiceAnswer("{\"ok\":true,\"found\":false}", out _)); // → tracker fallback
     }
