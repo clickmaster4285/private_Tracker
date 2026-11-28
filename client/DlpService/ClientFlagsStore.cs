@@ -1,0 +1,116 @@
+using System.Text.Json;
+
+namespace AlphaAITracker.Service;
+
+/// <summary>
+/// Persists the last published <see cref="ClientFlags"/> under ProgramData so the
+/// user-session tracker can honour face/ScreenGuard/webcam/screenshot/stream toggles.
+/// </summary>
+internal static class ClientFlagsStore
+{
+    private static readonly object Gate = new();
+    private static ClientFlags? _current;
+
+    public static ClientFlags? Current
+    {
+        get { lock (Gate) return _current; }
+    }
+
+    public static string FilePath =>
+        Path.Combine(DlpDataPaths.DlpRoot, "client_flags.json");
+
+    public static void LoadFromDisk()
+    {
+        try
+        {
+            var path = FilePath;
+            if (!File.Exists(path)) return;
+            var json = File.ReadAllText(path);
+            var flags = JsonSerializer.Deserialize<ClientFlagsDto>(json);
+            if (flags is null) return;
+            lock (Gate) _current = flags.ToFlags();
+        }
+        catch
+        {
+            // Best-effort; env defaults remain.
+        }
+    }
+
+    public static void Save(ClientFlags? flags)
+    {
+        lock (Gate) _current = flags;
+        if (flags is null) return;
+        try
+        {
+            Directory.CreateDirectory(DlpDataPaths.DlpRoot);
+            var dto = ClientFlagsDto.From(flags);
+            var json = JsonSerializer.Serialize(dto, new JsonSerializerOptions { WriteIndented = true });
+            var path = FilePath;
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, json);
+            File.Copy(tmp, path, overwrite: true);
+            File.Delete(tmp);
+        }
+        catch
+        {
+            // Tracker will keep last good file / env defaults.
+        }
+    }
+
+    private sealed class ClientFlagsDto
+    {
+        public bool UsbBlock { get; set; } = true;
+        public bool FileTransferBlock { get; set; } = true;
+        public bool NetworkLockdown { get; set; } = true;
+        public bool AppBlock { get; set; } = true;
+        public bool FaceVerify { get; set; } = true;
+        public bool ScreenGuard { get; set; } = true;
+        public bool Webcam { get; set; } = true;
+        public bool Screenshots { get; set; } = true;
+        public bool LiveStream { get; set; } = true;
+        public bool Antivirus { get; set; } = true;
+        public bool CameraGate { get; set; } = true;
+        public bool LoginReboot { get; set; } = true;
+        public bool LogonHours { get; set; } = true;
+        public bool PolicyGate { get; set; } = true;
+        public bool DlpEnabled { get; set; } = true;
+
+        public static ClientFlagsDto From(ClientFlags f) => new()
+        {
+            UsbBlock = f.UsbBlock,
+            FileTransferBlock = f.FileTransferBlock,
+            NetworkLockdown = f.NetworkLockdown,
+            AppBlock = f.AppBlock,
+            FaceVerify = f.FaceVerify,
+            ScreenGuard = f.ScreenGuard,
+            Webcam = f.Webcam,
+            Screenshots = f.Screenshots,
+            LiveStream = f.LiveStream,
+            Antivirus = f.Antivirus,
+            CameraGate = f.CameraGate,
+            LoginReboot = f.LoginReboot,
+            LogonHours = f.LogonHours,
+            PolicyGate = f.PolicyGate,
+            DlpEnabled = f.DlpEnabled,
+        };
+
+        public ClientFlags ToFlags() => new()
+        {
+            UsbBlock = UsbBlock,
+            FileTransferBlock = FileTransferBlock,
+            NetworkLockdown = NetworkLockdown,
+            AppBlock = AppBlock,
+            FaceVerify = FaceVerify,
+            ScreenGuard = ScreenGuard,
+            Webcam = Webcam,
+            Screenshots = Screenshots,
+            LiveStream = LiveStream,
+            Antivirus = Antivirus,
+            CameraGate = CameraGate,
+            LoginReboot = LoginReboot,
+            LogonHours = LogonHours,
+            PolicyGate = PolicyGate,
+            DlpEnabled = DlpEnabled,
+        };
+    }
+}

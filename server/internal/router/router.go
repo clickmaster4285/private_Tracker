@@ -45,6 +45,7 @@ func Setup(
 	cctvHandler *handlers.CCTVHandler,
 	controlRoomHandler *handlers.ControlRoomHandler,
 	cameraAttendanceHandler *handlers.CameraAttendanceHandler,
+	runtimeSettingsHandler *handlers.RuntimeSettingsHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -445,6 +446,12 @@ func Setup(
 
 	// RBAC: module catalog + roles with per-submodule permissions
 	protected.GET("/modules", rbacHandler.ListModules)
+
+	// Org runtime feature flags (Settings → Tracking). Auto-publishes into DLP clientFlags.
+	if runtimeSettingsHandler != nil {
+		protected.GET("/settings/runtime", runtimeSettingsHandler.Get)
+		protected.PUT("/settings/runtime", runtimeSettingsHandler.Update)
+	}
 
 	rolesGroup := protected.Group("/roles")
 	rolesGroup.GET("", rbacHandler.ListRoles)

@@ -345,7 +345,23 @@ public sealed class PolicyPullWorker : BackgroundService
         try
         {
             var synced = EnvBootstrap.SyncServiceEnvAfterPolicyApply();
-            _cfg.RefreshLocalSwitches();
+            try
+            {
+                var parsed = PolicyBundleParser.Parse(bundle);
+                ClientFlagsStore.Save(parsed.ClientFlags);
+                _cfg.RefreshLocalSwitches(); // env then ApplyClientFlags
+                if (parsed.ClientFlags is not null)
+                {
+                    _logger.LogInformation(
+                        "Applied clientFlags from policy v{Version}: usb={Usb} net={Net} apps={Apps} av={Av} camGate={Cam}",
+                        newVersion, _cfg.UsbBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.AvEnforce, _cfg.CameraGate);
+                }
+            }
+            catch (Exception flagsEx)
+            {
+                _logger.LogWarning(flagsEx, "clientFlags apply after policy v{Version} failed", newVersion);
+                _cfg.RefreshLocalSwitches();
+            }
             if (synced.Count > 0)
             {
                 _logger.LogInformation(

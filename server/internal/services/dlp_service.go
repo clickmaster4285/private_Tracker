@@ -36,6 +36,7 @@ var allowedAlertStatuses = map[string]bool{
 type DlpService struct {
 	repo              *repository.DlpRepo
 	deviceRepo        *repository.DeviceRepo // optional; pause unlock on policy pull
+	runtimeSettings   *repository.RuntimeSettingsRepo
 	platformHosts     []string
 	removalCodeTTLMin int
 	// policyNotifier is called after every successful Publish (e.g. presence hub
@@ -64,6 +65,12 @@ func (s *DlpService) WithPlatformAllow(hosts []string) *DlpService {
 // WithDeviceRepo enables machine-scoped lockdown pause on policy pull / admin pause.
 func (s *DlpService) WithDeviceRepo(devices *repository.DeviceRepo) *DlpService {
 	s.deviceRepo = devices
+	return s
+}
+
+// WithRuntimeSettings snapshots org runtime flags into each published policy bundle.
+func (s *DlpService) WithRuntimeSettings(repo *repository.RuntimeSettingsRepo) *DlpService {
+	s.runtimeSettings = repo
 	return s
 }
 
@@ -445,6 +452,15 @@ func (s *DlpService) publishWithRepo(ctx context.Context, repo *repository.DlpRe
 	if err := repo.SnapshotDeviceControl(ctx, ver.Version); err != nil {
 		return nil, err
 	}
+	if s.runtimeSettings != nil {
+		settings, err := s.runtimeSettings.Get(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("runtime settings: %w", err)
+		}
+		if err := repo.SnapshotClientFlags(ctx, ver.Version, settings.ToWire()); err != nil {
+			return nil, fmt.Errorf("snapshot clientFlags: %w", err)
+		}
+	}
 	final, err := repo.AssembleBundleJSON(ctx, ver.Version)
 	if err != nil {
 		return nil, err
@@ -475,6 +491,11 @@ func validateCompleteBundle(raw json.RawMessage) error {
 		if _, ok := m[k]; !ok {
 			return fmt.Errorf("incomplete policy bundle: missing %s", k)
 		}
+	}
+	// clientFlags is required on new publishes (087+). Older LKG bundles without it
+	// are still accepted by agents; validate only when the key is present as null.
+	if raw, ok := m["clientFlags"]; ok && string(raw) == "null" {
+		return fmt.Errorf("incomplete policy bundle: clientFlags is null")
 	}
 	return nil
 }

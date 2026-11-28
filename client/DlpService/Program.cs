@@ -31,6 +31,8 @@ else if (OperatingSystem.IsLinux())
 }
 
 var cfg = DlpConfig.FromEnvironment();
+ClientFlagsStore.LoadFromDisk();
+cfg.ApplyClientFlags(ClientFlagsStore.Current);
 builder.Services.AddSingleton(cfg);
 builder.Services.AddSingleton<PolicyStore>();
 builder.Services.AddSingleton<WebBlockState>();

@@ -92,9 +92,15 @@ func main() {
 	geofenceService := services.NewGeofenceService(geofenceRepo)
 	newSchemaService := services.NewNewSchemaService(newSchemaRepo, employeeRepo, geofenceService)
 	monitoringService := services.NewMonitoringService(monitoringRepo)
+	runtimeSettingsRepo := repository.NewRuntimeSettingsRepo(pool)
 	dlpService := services.NewDlpService(dlpRepo, cfg.DlpRemovalCodeTTLMin).
 		WithPlatformAllow(services.CompilePlatformAllowHosts(cfg)).
-		WithDeviceRepo(deviceRepo)
+		WithDeviceRepo(deviceRepo).
+		WithRuntimeSettings(runtimeSettingsRepo)
+	runtimeSettingsService := services.NewRuntimeSettingsService(
+		runtimeSettingsRepo, dlpService,
+		cfg.LiveStream.Enabled, cfg.CameraAttendance.GateEnabled,
+	)
 	portRepo := repository.NewPortRepo(pool)
 	antivirusService := services.NewAntivirusService(repository.NewAntivirusRepo(pool))
 	portService := services.NewPortService(portRepo, dlpService)
@@ -147,6 +153,10 @@ func main() {
 		InstancePublicURL:      cfg.Server.InstancePublicURL,
 	})
 	defer streamHub.Close()
+	runtimeSettingsService.SetLiveStreamEnabler(streamHub)
+	if err := runtimeSettingsService.LoadCache(context.Background()); err != nil {
+		log.Printf("[server] WARNING: runtime settings load failed: %v — using env defaults", err)
+	}
 
 	presenceHub := ws.NewHub(ws.Config{
 		Enabled:        cfg.PresenceWS.Enabled,
@@ -276,6 +286,7 @@ func main() {
 	cctvService.SetLiveDrop(cctvLive.Drop)
 	defer cctvLive.Shutdown()
 	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
+	runtimeSettingsHandler := handlers.NewRuntimeSettingsHandler(runtimeSettingsService, accessChecker)
 	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
 	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
 
@@ -312,6 +323,7 @@ func main() {
 	)
 	// A detection pokes only that employee's PC so its camera gate opens within seconds.
 	cameraAttendanceService.SetNotifier(presenceHub.NotifyEmployee)
+	cameraAttendanceService.SetGateEnabledFunc(runtimeSettingsService.CameraGateEnabled)
 	if err := os.MkdirAll(cameraAttendanceService.MediaDir(), 0o755); err != nil {
 		log.Printf("[server] WARNING: could not create camera attendance dir %s: %v", cameraAttendanceService.MediaDir(), err)
 	}
@@ -400,7 +412,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler)
 
 	// ────────────────
 	// Graceful Shutdown

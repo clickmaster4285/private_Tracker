@@ -2,6 +2,7 @@ using System.Diagnostics;
 using client.Configuration;
 using client.Core;
 using client.Core.Models;
+using client.Services;
 using Microsoft.Data.Sqlite;
 
 namespace client.Services.FaceVerify;
@@ -30,7 +31,7 @@ public static class FaceVerifyLauncher
     public static void TryLaunchEarly(AppConfig config, string trigger = "boot")
     {
         if (!OperatingSystem.IsWindows()) return;
-        if (!config.FaceVerifyEnabled) return;
+        if (!RuntimeFeatureFlags.FaceVerify(config)) return;
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
 
         if (!TryReadEmployeeLight(config, out var info) || info == null)
@@ -42,7 +43,7 @@ public static class FaceVerifyLauncher
     public static void TryLaunchOnSessionStart(AppConfig config, EmployeeInfo info, string trigger = "boot")
     {
         if (!OperatingSystem.IsWindows()) return;
-        if (!config.FaceVerifyEnabled) return;
+        if (!RuntimeFeatureFlags.FaceVerify(config)) return;
         // Soft-lock uses local biometric.db only; token/server optional (warmup still needs them).
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
         if (string.IsNullOrWhiteSpace(info.EmployeeId)) return;

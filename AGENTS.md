@@ -3,6 +3,18 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-11-28: **Runtime Policies from the web (server + web + DlpService + client).** Admins
+>   turn fleet features on/off at **Settings → Runtime Policies** (`/settings/tracking`, RBAC
+>   `settings/tracking`) without rebuilding installers. Migration **087** `org_runtime_settings`
+>   (single row) + `dlp_policy_client_flags` snapshot; JWT `GET|PUT /settings/runtime` auto-publishes
+>   into the DLP bundle as `clientFlags`. **Frontend policies:** USB / file-transfer / network /
+>   apps / face / webcam / screenshots / login reboot / logon hours / policy gate. **Hybrid**
+>   (env AND server): DLP master, antivirus, camera gate, ScreenGuard, live stream. DlpService
+>   applies layer switches after each policy pull and writes `%ProgramData%\…\dlp\client_flags.json`
+>   for the tracker (`RuntimeFeatureFlags`). Server camera gate + SFU `SetEnabled` honour the org
+>   flag × env floor. Env still owns URLs/secrets/thresholds. Restart API (**087**); rebuild
+>   Windows Setup for PC half (no `config.enc` re-bake required for defaults).
+>
 > - 2026-11-26: **No shift = PC stays locked: "Go to HR and update your shift" (client).** Before,
 >   an employee with no shift was let in on purpose (`no_schedule` → allowed). Now the face lock
 >   (`FaceVerifyController.WaitForShiftWindowAsync`) never unlocks without a shift. A server 404

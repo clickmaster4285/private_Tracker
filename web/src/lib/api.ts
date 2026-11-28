@@ -2945,3 +2945,34 @@ export const cameraAttendanceApi = {
   /** Absolute path for <img src> through the Next rewrite (cookies included). */
   snapshotSrc: (id: string) => `${API_BASE}/camera-attendance/events/${encodeURIComponent(id)}/snapshot`,
 };
+
+export interface RuntimeSettings {
+  usbBlock: boolean;
+  fileTransferBlock: boolean;
+  networkLockdown: boolean;
+  appBlock: boolean;
+  faceVerify: boolean;
+  screenGuard: boolean;
+  webcam: boolean;
+  screenshots: boolean;
+  liveStream: boolean;
+  antivirus: boolean;
+  cameraGate: boolean;
+  loginReboot: boolean;
+  logonHours: boolean;
+  policyGate: boolean;
+  dlpEnabled: boolean;
+  updatedAt: string;
+  updatedBy?: string | null;
+  hybridKeys: string[];
+}
+
+export type RuntimeSettingsPatch = Partial<
+  Omit<RuntimeSettings, 'updatedAt' | 'updatedBy' | 'hybridKeys'>
+>;
+
+export const runtimeSettingsApi = {
+  get: () => request<RuntimeSettings>('/settings/runtime'),
+  update: (data: RuntimeSettingsPatch) =>
+    request<RuntimeSettings>('/settings/runtime', { method: 'PUT', body: data }),
+};

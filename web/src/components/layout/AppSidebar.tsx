@@ -462,7 +462,7 @@ const navSections: NavSection[] = [
             path: "/settings/profile",
           },
           {
-            label: "Tracking",
+            label: "Runtime Policies",
             path: "/settings/tracking",
             module: "settings/tracking",
           },

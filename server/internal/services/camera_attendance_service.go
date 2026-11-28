@@ -125,6 +125,8 @@ type CameraAttendanceService struct {
 	face   *FaceService
 	cfg    config.CameraAttendanceConfig
 	notify func(employeeID string) int
+	// gateEnabled overrides cfg.GateEnabled when set (org runtime settings × env).
+	gateEnabled func() bool
 
 	mu        sync.Mutex
 	heartbeat *CameraWorkerHeartbeat
@@ -150,6 +152,16 @@ func NewCameraAttendanceService(
 
 // SetNotifier pokes one employee's PC (presence socket) after a detection.
 func (s *CameraAttendanceService) SetNotifier(fn func(employeeID string) int) { s.notify = fn }
+
+// SetGateEnabledFunc lets org runtime settings (hybrid with env) control the gate.
+func (s *CameraAttendanceService) SetGateEnabledFunc(fn func() bool) { s.gateEnabled = fn }
+
+func (s *CameraAttendanceService) gateOn() bool {
+	if s.gateEnabled != nil {
+		return s.gateEnabled()
+	}
+	return s.cfg.GateEnabled
+}
 
 func (s *CameraAttendanceService) MediaDir() string { return s.cfg.MediaDir }
 
@@ -178,7 +190,7 @@ func (s *CameraAttendanceService) currentWindow(ctx context.Context, employeeID 
 func (s *CameraAttendanceService) Gate(ctx context.Context, employeeID string) (*CameraGateStatus, error) {
 	now := time.Now().UTC()
 	st := &CameraGateStatus{Required: true, EmployeeID: employeeID, ServerTime: now}
-	if !s.cfg.GateEnabled {
+	if !s.gateOn() {
 		st.Required, st.Allowed, st.Reason = false, true, CameraGateDisabled
 		return st, nil
 	}
@@ -563,7 +575,7 @@ func (s *CameraAttendanceService) Summary(ctx context.Context, date string) (*Ca
 		return nil, err
 	}
 	return &CameraSummary{Date: d.Format("2006-01-02"), Employees: total, Present: seen,
-		NotSeen: total - seen, NoFace: noFace, Detections: n, GateOn: s.cfg.GateEnabled, Worker: s.WorkerStatus()}, nil
+		NotSeen: total - seen, NoFace: noFace, Detections: n, GateOn: s.gateOn(), Worker: s.WorkerStatus()}, nil
 }
 
 // SnapshotPath returns the absolute JPEG path of a detection (ErrCameraAttendanceNotFound if none).

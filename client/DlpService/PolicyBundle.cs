@@ -24,8 +24,35 @@ internal sealed class PolicyBundle
     /// <summary>Published hardware/port control entries (block/allow/alert a class or instance).</summary>
     public IReadOnlyList<DeviceControlEntry> DeviceControl { get; init; } = Array.Empty<DeviceControlEntry>();
 
+    /// <summary>
+    /// Org runtime flags from the web (Settings → Tracking). Null when an older
+    /// policy was published before migration 087 — local env switches stay in force.
+    /// </summary>
+    public ClientFlags? ClientFlags { get; init; }
+
     /// <summary>True unless the published bundle explicitly sets <c>lockdown: false</c>.</summary>
     public bool LockdownEnabled => Lockdown != false;
+}
+
+/// <summary>Fleet feature switches published inside the DLP policy bundle.</summary>
+internal sealed class ClientFlags
+{
+    public bool UsbBlock { get; init; } = true;
+    public bool FileTransferBlock { get; init; } = true;
+    public bool NetworkLockdown { get; init; } = true;
+    public bool AppBlock { get; init; } = true;
+    public bool FaceVerify { get; init; } = true;
+    public bool ScreenGuard { get; init; } = true;
+    public bool Webcam { get; init; } = true;
+    public bool Screenshots { get; init; } = true;
+    public bool LiveStream { get; init; } = true;
+    public bool Antivirus { get; init; } = true;
+    public bool CameraGate { get; init; } = true;
+    public bool LoginReboot { get; init; } = true;
+    public bool LogonHours { get; init; } = true;
+    public bool PolicyGate { get; init; } = true;
+    /// <summary>Hybrid with <c>ALPHA_DLP_ENABLED</c> — both must be true to enforce.</summary>
+    public bool DlpEnabled { get; init; } = true;
 }
 
 internal sealed class DeviceControlEntry
@@ -170,6 +197,7 @@ internal static class PolicyBundleParser
         }
 
         var deviceControl = ReadDeviceControl(root);
+        var clientFlags = ReadClientFlags(root);
 
         return new PolicyBundle
         {
@@ -181,6 +209,37 @@ internal static class PolicyBundleParser
             AllowHosts = allowHosts,
             AllowApps = allowApps,
             DeviceControl = deviceControl,
+            ClientFlags = clientFlags,
+        };
+    }
+
+    private static ClientFlags? ReadClientFlags(JsonElement root)
+    {
+        if (!root.TryGetProperty("clientFlags", out var cf) || cf.ValueKind != JsonValueKind.Object)
+            return null;
+
+        static bool Flag(JsonElement o, string name, bool fallback = true) =>
+            o.TryGetProperty(name, out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)
+                ? p.GetBoolean()
+                : fallback;
+
+        return new ClientFlags
+        {
+            UsbBlock = Flag(cf, "usbBlock"),
+            FileTransferBlock = Flag(cf, "fileTransferBlock"),
+            NetworkLockdown = Flag(cf, "networkLockdown"),
+            AppBlock = Flag(cf, "appBlock"),
+            FaceVerify = Flag(cf, "faceVerify"),
+            ScreenGuard = Flag(cf, "screenGuard"),
+            Webcam = Flag(cf, "webcam"),
+            Screenshots = Flag(cf, "screenshots"),
+            LiveStream = Flag(cf, "liveStream"),
+            Antivirus = Flag(cf, "antivirus"),
+            CameraGate = Flag(cf, "cameraGate"),
+            LoginReboot = Flag(cf, "loginReboot"),
+            LogonHours = Flag(cf, "logonHours"),
+            PolicyGate = Flag(cf, "policyGate"),
+            DlpEnabled = Flag(cf, "dlpEnabled"),
         };
     }
 

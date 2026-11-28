@@ -363,7 +363,7 @@ public sealed class ScreenCaptureService : BackgroundService
             return;
         }
 
-        if (!_config.StreamEnabled)
+        if (!RuntimeFeatureFlags.LiveStream(_config))
         {
             _logger.LogInformation("Screen capture parked (ALPHA_STREAM_ENABLED=false)");
             try { await Task.Delay(Timeout.Infinite, stoppingToken); }
@@ -614,7 +614,7 @@ public sealed class ScreenCaptureService : BackgroundService
         _webcamMonitorIndex = -1;
         _splitMonitorIndex = -1;
         _guardMonitorIndex = -1;
-        if (OperatingSystem.IsWindows() && _config.WebcamEnabled && (_webcam == null || _webcam.IsAvailable || _webcam.IsActive || OperatingSystem.IsWindows()))
+        if (OperatingSystem.IsWindows() && RuntimeFeatureFlags.Webcam(_config) && (_webcam == null || _webcam.IsAvailable || _webcam.IsActive || OperatingSystem.IsWindows()))
         {
             var webIdx = _monitors.Count;
             _webcamMonitorIndex = webIdx;
@@ -646,7 +646,7 @@ public sealed class ScreenCaptureService : BackgroundService
             _boundsByIndex.Add(new Rectangle(0, 0, splitW, splitH));
 
             // Live ScreenGuard view: webcam + latest detection overlay (boxes, P01, alert banner).
-            if (_screenGuard is not null && _config.ScreenGuardEnabled)
+            if (_screenGuard is not null && RuntimeFeatureFlags.ScreenGuard(_config))
             {
                 var guardIdx = _monitors.Count;
                 _guardMonitorIndex = guardIdx;

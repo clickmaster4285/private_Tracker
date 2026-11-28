@@ -612,7 +612,7 @@ if (OperatingSystem.IsWindows()
     && isBackground
     && !isRemoveAccount
     && !isProtectedUninstall
-    && config.FaceVerifyEnabled)
+    && client.Services.RuntimeFeatureFlags.FaceVerify(config))
 {
     try
     {

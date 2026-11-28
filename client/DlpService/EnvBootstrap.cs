@@ -127,9 +127,10 @@ internal static class EnvBootstrap
     {
         var changed = new List<string>();
         changed.AddRange(EnsureShippedServiceEnvDefaults());
-        // Older installs omitted these keys; heal to ship defaults so published policy can apply.
-        changed.AddRange(EnsureKey("ALPHA_DLP_PORT_BLOCK", "true", overwrite: true));
-        changed.AddRange(EnsureKey("ALPHA_DLP_NETWORK_LOCKDOWN", "true", overwrite: true));
+        // Older installs omitted these keys; seed ship defaults only when missing.
+        // Do not overwrite — org runtime clientFlags (web Settings) own fleet on/off after publish.
+        changed.AddRange(EnsureKey("ALPHA_DLP_PORT_BLOCK", "true", overwrite: false));
+        changed.AddRange(EnsureKey("ALPHA_DLP_NETWORK_LOCKDOWN", "true", overwrite: false));
         LoadServiceEnv(overwrite: true);
         return changed.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }

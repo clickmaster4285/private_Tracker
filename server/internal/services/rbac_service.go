@@ -126,7 +126,7 @@ var rbacCatalog = []moduleSeed{
 		Key: "settings-module", Name: "Settings", SortOrder: 11,
 		Submodules: []submodulesSeed{
 			{Key: "settings", Name: "General Settings", Route: "/settings"},
-			{Key: "settings/tracking", Name: "Tracking Settings", Route: "/settings/tracking"},
+			{Key: "settings/tracking", Name: "Runtime Policies", Route: "/settings/tracking"},
 			{Key: "settings/user-management", Name: "User Management", Route: "/settings/user-management"},
 			{Key: "settings/notifications", Name: "Notification Config", Route: "/settings/notifications"},
 			{Key: "settings/billing", Name: "Billing & Subscription", Route: "/settings/billing"},

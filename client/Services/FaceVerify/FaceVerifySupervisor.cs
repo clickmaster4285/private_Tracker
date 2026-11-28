@@ -1,5 +1,6 @@
 using client.Configuration;
 using client.Core.Models;
+using client.Services;
 using Microsoft.Extensions.Logging;
 
 namespace client.Services.FaceVerify;
@@ -26,7 +27,7 @@ public sealed class FaceVerifySupervisor
     public void RequestLaunch(EmployeeInfo info, string trigger)
     {
         if (!OperatingSystem.IsWindows()) return;
-        if (!_config.FaceVerifyEnabled) return;
+        if (!RuntimeFeatureFlags.FaceVerify(_config)) return;
 
         lock (_gate)
         {

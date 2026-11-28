@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using client.Configuration;
 using client.Core.Abstractions;
+using client.Services;
 
 namespace client.Services.Screenshots;
 
@@ -40,7 +41,7 @@ public sealed class ScreenshotCaptureWorker : BackgroundService
             return;
         }
 
-        if (!_config.ScreenshotEnabled)
+        if (!RuntimeFeatureFlags.Screenshots(_config))
         {
             _logger.LogInformation("ScreenshotCaptureWorker: ALPHA_SCREENSHOT_ENABLED=false — parked");
             return;

@@ -1,0 +1,157 @@
+package services
+
+import (
+	"context"
+	"log"
+	"sync"
+	"sync/atomic"
+
+	"github.com/alpha-ai-tracker/server/internal/dto"
+	"github.com/alpha-ai-tracker/server/internal/models"
+	"github.com/alpha-ai-tracker/server/internal/repository"
+)
+
+// RuntimeSettingsPermission is the RBAC key for Settings → Tracking / Runtime Policies.
+const RuntimeSettingsPermission = "settings/tracking"
+
+// HybridRuntimeKeys need both the web flag AND the local ALPHA_* env kill-switch.
+var HybridRuntimeKeys = []string{
+	"dlpEnabled", "antivirus", "cameraGate", "screenGuard", "liveStream",
+}
+
+// LiveStreamEnabler lets the SFU hub flip Enabled without a process restart.
+type LiveStreamEnabler interface {
+	SetEnabled(enabled bool)
+}
+
+// RuntimeSettingsService is the web-facing source of truth for fleet feature flags.
+type RuntimeSettingsService struct {
+	repo     *repository.RuntimeSettingsRepo
+	dlp      *DlpService
+	envLive  bool // LIVE_STREAM_ENABLED from env (hybrid floor)
+	envCam   bool // CAMERA_ATTENDANCE_GATE_ENABLED from env
+	envDlp   bool // unused on server; documented for symmetry
+	cache    atomic.Pointer[models.OrgRuntimeSettings]
+	stream   LiveStreamEnabler
+	mu       sync.Mutex
+}
+
+func NewRuntimeSettingsService(
+	repo *repository.RuntimeSettingsRepo,
+	dlp *DlpService,
+	envLiveStream bool,
+	envCameraGate bool,
+) *RuntimeSettingsService {
+	return &RuntimeSettingsService{
+		repo:    repo,
+		dlp:     dlp,
+		envLive: envLiveStream,
+		envCam:  envCameraGate,
+	}
+}
+
+// SetLiveStreamEnabler wires the SFU hub for hot live-stream toggles.
+func (s *RuntimeSettingsService) SetLiveStreamEnabler(h LiveStreamEnabler) {
+	s.stream = h
+}
+
+// LoadCache reads DB into memory (call once at boot after migrations).
+func (s *RuntimeSettingsService) LoadCache(ctx context.Context) error {
+	cur, err := s.repo.Get(ctx)
+	if err != nil {
+		return err
+	}
+	s.cache.Store(&cur)
+	s.applySideEffects(cur)
+	log.Printf("[runtime-settings] loaded (liveStream=%v cameraGate=%v dlp=%v)",
+		cur.LiveStream, cur.CameraGate, cur.DlpEnabled)
+	return nil
+}
+
+func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
+	if p := s.cache.Load(); p != nil {
+		return *p
+	}
+	return models.OrgRuntimeSettings{
+		UsbBlock: true, FileTransferBlock: true, NetworkLockdown: true, AppBlock: true,
+		FaceVerify: true, ScreenGuard: true, Webcam: true, Screenshots: true,
+		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
+		LogonHours: true, PolicyGate: true, DlpEnabled: true,
+	}
+}
+
+// CameraGateEnabled is hybrid: env floor AND org flag.
+func (s *RuntimeSettingsService) CameraGateEnabled() bool {
+	return s.envCam && s.Current().CameraGate
+}
+
+// LiveStreamEnabled is hybrid: env floor AND org flag.
+func (s *RuntimeSettingsService) LiveStreamEnabled() bool {
+	return s.envLive && s.Current().LiveStream
+}
+
+func (s *RuntimeSettingsService) Get(ctx context.Context) (*dto.RuntimeSettingsResponse, error) {
+	cur, err := s.repo.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cache.Store(&cur)
+	return &dto.RuntimeSettingsResponse{
+		OrgRuntimeSettings: cur,
+		HybridKeys:         append([]string(nil), HybridRuntimeKeys...),
+	}, nil
+}
+
+func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRuntimeSettingsRequest, userID string) (*dto.RuntimeSettingsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	patch := map[string]bool{}
+	put := func(key string, v *bool) {
+		if v != nil {
+			patch[key] = *v
+		}
+	}
+	put("usbBlock", req.UsbBlock)
+	put("fileTransferBlock", req.FileTransferBlock)
+	put("networkLockdown", req.NetworkLockdown)
+	put("appBlock", req.AppBlock)
+	put("faceVerify", req.FaceVerify)
+	put("screenGuard", req.ScreenGuard)
+	put("webcam", req.Webcam)
+	put("screenshots", req.Screenshots)
+	put("liveStream", req.LiveStream)
+	put("antivirus", req.Antivirus)
+	put("cameraGate", req.CameraGate)
+	put("loginReboot", req.LoginReboot)
+	put("logonHours", req.LogonHours)
+	put("policyGate", req.PolicyGate)
+	put("dlpEnabled", req.DlpEnabled)
+
+	var by *string
+	if userID != "" {
+		by = &userID
+	}
+	cur, err := s.repo.Update(ctx, patch, by)
+	if err != nil {
+		return nil, err
+	}
+	s.cache.Store(&cur)
+	s.applySideEffects(cur)
+
+	// Auto-publish so connected PCs pull clientFlags immediately (DLP Policy Version Rule).
+	if s.dlp != nil {
+		s.dlp.publishAfterDraftMutation(ctx, userID)
+	}
+
+	return &dto.RuntimeSettingsResponse{
+		OrgRuntimeSettings: cur,
+		HybridKeys:         append([]string(nil), HybridRuntimeKeys...),
+	}, nil
+}
+
+func (s *RuntimeSettingsService) applySideEffects(cur models.OrgRuntimeSettings) {
+	if s.stream != nil {
+		s.stream.SetEnabled(s.envLive && cur.LiveStream)
+	}
+}

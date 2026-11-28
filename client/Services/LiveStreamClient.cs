@@ -57,7 +57,7 @@ public sealed class LiveStreamClient : BackgroundService
             return;
         }
 
-        if (!_config.StreamEnabled)
+        if (!RuntimeFeatureFlags.LiveStream(_config))
         {
             _logger.LogInformation("LiveStreamClient parked (ALPHA_STREAM_ENABLED=false)");
             try { await Task.Delay(Timeout.Infinite, stoppingToken); }

@@ -205,6 +205,7 @@ public sealed class WsClient : BackgroundService
                             // re-pull the shift now so the face lock and end-of-shift sign-out
                             // use the new hours immediately.
                             ScheduleCacheService.Current?.RequestImmediatePull();
+                            RuntimeFeatureFlags.Invalidate();
                         }
                     }
                 }
