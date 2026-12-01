@@ -448,6 +448,79 @@ public partial class MainViewModel : ViewModelBase
         {
             IsLoggedIn = false;
             CurrentPermissionStep = PermissionStep.None;
+            // Background: right after boot the service may still be starting or the PC not
+            // yet registered — keep trying instead of leaving the employee on the login page.
+            _ = MachineAutoLoginLoopAsync(ct);
+        }
+    }
+
+    /// <summary>
+    /// Windows accounts created by Alpha for one employee (server /api/v1/machines): the DLP
+    /// service reads THIS process's Windows account from the pipe, asks the server which
+    /// employee owns it, and hands back a one-time login secret. Then the normal employee
+    /// login runs — no typing. Any other account (admin, personal) falls through to the
+    /// manual login page untouched.
+    /// </summary>
+    private enum AutoLoginResult { LoggedIn, NotEmployeeAccount, TryAgain }
+
+    /// <summary>Retry automatic sign-in every 5 s for up to 3 minutes (boot / registration race).</summary>
+    private async Task MachineAutoLoginLoopAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            for (var attempt = 0; attempt < 36 && !IsLoggedIn && !ct.IsCancellationRequested; attempt++)
+            {
+                var r = await TryMachineAutoLoginAsync(ct);
+                if (r != AutoLoginResult.TryAgain || IsLoggedIn) break;
+                // The employee may type a manual login meanwhile — never overwrite their input.
+                if (attempt == 0 && string.IsNullOrEmpty(EmployeeId))
+                    StatusMessage = "Signing in automatically…";
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+        }
+        catch (OperationCanceledException) { /* app closing */ }
+        if (!IsLoggedIn && StatusMessage == "Signing in automatically…")
+            StatusMessage = string.Empty;
+    }
+
+    private async Task<AutoLoginResult> TryMachineAutoLoginAsync(CancellationToken ct)
+    {
+        try
+        {
+            var (ok, body) = await DlpPipeClient.SendAsync(
+                new { op = "MachineAutoLogin" },
+                connectTimeoutMs: 3_000,
+                responseTimeoutMs: 15_000,
+                ct: ct);
+            if (!ok || string.IsNullOrWhiteSpace(body)) return AutoLoginResult.TryAgain; // service not up yet
+
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.True)
+            {
+                var status = root.TryGetProperty("status", out var st) && st.TryGetInt32(out var code) ? code : 0;
+                var msg = root.TryGetProperty("error", out var err) ? err.GetString() ?? "" : "";
+                // 404 = this Windows account is not one Alpha created → normal login page.
+                if (status == 404) return AutoLoginResult.NotEmployeeAccount;
+                // Older service without the op → manual login.
+                if (msg == "unknown_op") return AutoLoginResult.NotEmployeeAccount;
+                // Not registered yet / server unreachable / 5xx → retry.
+                return AutoLoginResult.TryAgain;
+            }
+
+            EmployeeId = root.GetProperty("employeeId").GetString() ?? string.Empty;
+            SecretKey = root.GetProperty("secretKey").GetString() ?? string.Empty;
+            if (EmployeeId.Length == 0 || SecretKey.Length == 0) return AutoLoginResult.TryAgain;
+
+            await LoginAsync();
+            SecretKey = string.Empty;
+            return IsLoggedIn ? AutoLoginResult.LoggedIn : AutoLoginResult.TryAgain;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            return AutoLoginResult.TryAgain;
         }
     }
 

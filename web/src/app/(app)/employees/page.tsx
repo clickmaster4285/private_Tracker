@@ -12,6 +12,7 @@ import { removeAccountCommands, protectedUninstallCommands } from '@/lib/client-
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { EnrollFaceDialog } from '@/components/employees/EnrollFaceDialog';
 import { GiveExtraTimeDialog } from '@/components/employees/GiveExtraTimeDialog';
+import { CiisSyncBanner, CiisBadge } from '@/components/employees/CiisSyncBanner';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import {
   DropdownMenu,
@@ -551,6 +552,7 @@ function UsersListInner() {
 
   return (
     <div className="space-y-4 animate-fade-in">
+      <CiisSyncBanner />
       {/* Filters */}
       <div className="flex justify-between">
         <div className="flex items-center bg-card border border-border rounded-lg px-3 py-2 gap-2 flex-1 max-w-sm">
@@ -651,9 +653,10 @@ function UsersListInner() {
                         {emp.avatar || emp.name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2)}
                       </div>
                       <div
-                        className="text-sm font-medium text-foreground hover:text-primary transition-colors"
+                        className="text-sm font-medium text-foreground hover:text-primary transition-colors flex items-center gap-2"
                       >
                         {emp.name}
+                        {emp.source === 'ciis' && <CiisBadge />}
                       </div>
                     </div>
                   </td>

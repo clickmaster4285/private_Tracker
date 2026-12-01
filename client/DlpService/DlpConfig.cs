@@ -7,7 +7,7 @@ namespace AlphaAITracker.Service;
 /// </summary>
 public sealed class DlpConfig
 {
-    public bool Enabled { get; init; }
+    public bool Enabled { get; private set; }
     public string ServerUrl { get; private set; } = "";
     public string DeviceToken { get; private set; } = "";
     public string DataDir { get; init; } = "";
@@ -47,12 +47,12 @@ public sealed class DlpConfig
     /// NTFS Deny Delete on Fixed/Removable volume roots (create/edit allowed).
     /// Same lockdown gate as app/network; false clears leftover ACEs.
     /// </summary>
-    public bool DeleteBlock { get; init; } = true;
+    public bool DeleteBlock { get; private set; } = true;
     /// <summary>
     /// DLP Rules <c>file_download</c> / <c>file_upload</c>: Chromium HKLM download/upload policies.
     /// false = never applied on this PC; leftovers we wrote are cleared.
     /// </summary>
-    public bool FileTransferBlock { get; init; } = true;
+    public bool FileTransferBlock { get; private set; } = true;
     /// <summary>
     /// Startup apps (Run keys + Startup folders) default OFF; only product, Windows
     /// components and published allow.apps stay on. false = restore what we turned off.
@@ -92,7 +92,7 @@ public sealed class DlpConfig
     /// After tracker login (credentials appear mid-run): pre-kill non-allowlisted apps,
     /// force-apply blockers, then reboot once. Off = no reboot (still polls policy).
     /// </summary>
-    public bool LoginReboot { get; init; } = true;
+    public bool LoginReboot { get; private set; } = true;
     /// <summary>
     /// Seconds until forced reboot after post-login force-apply (<c>shutdown /t</c>).
     /// Clamped 5–120 when scheduling.
@@ -114,7 +114,7 @@ public sealed class DlpConfig
     /// real-time scanning ON at maximum strength, reverts tampering, reports detections.
     /// Independent of <see cref="Enabled"/> and of any web policy — on whenever installed.
     /// </summary>
-    public bool AvEnforce { get; init; } = true;
+    public bool AvEnforce { get; private set; } = true;
     public int AvGuardSec { get; init; } = 30;
     public int AvStatusSec { get; init; } = 300;
     /// <summary>Run a Defender quick scan when none completed in this many hours (0 = off).</summary>
@@ -272,11 +272,14 @@ public sealed class DlpConfig
     /// </summary>
     public void RefreshLocalSwitches()
     {
+        Enabled = GetBool("ALPHA_DLP_ENABLED", true);
         UsbBlock = GetBool("ALPHA_DLP_USB_BLOCK", true);
         WebBlock = GetBool("ALPHA_DLP_WEB_BLOCK", true);
         NetworkLockdown = GetBool("ALPHA_DLP_NETWORK_LOCKDOWN", true);
         AppBlock = GetBool("ALPHA_DLP_APP_BLOCK", true);
         PortBlock = GetBool("ALPHA_DLP_PORT_BLOCK", true);
+        DeleteBlock = GetBool("ALPHA_DLP_DELETE_BLOCK", true);
+        FileTransferBlock = GetBool("ALPHA_DLP_FILE_TRANSFER_BLOCK", true);
         StartupBlock = GetBool("ALPHA_DLP_STARTUP_BLOCK", true);
         SingleSession = GetBool("ALPHA_DLP_SINGLE_SESSION", true);
         SingleSessionGraceSec = Math.Clamp(GetInt("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", 120), 30, 3600);
@@ -284,6 +287,8 @@ public sealed class DlpConfig
         SwitchImmediate = GetBool("ALPHA_DLP_SWITCH_IMMEDIATE", true);
         LogonHours = GetBool("ALPHA_DLP_LOGON_HOURS", true);
         CameraGate = GetBool("ALPHA_DLP_CAMERA_GATE", true);
+        LoginReboot = GetBool("ALPHA_DLP_LOGIN_REBOOT", true);
+        AvEnforce = GetBool("ALPHA_AV_ENFORCE", true);
         CameraGatePollSec = Math.Clamp(GetInt("ALPHA_DLP_CAMERA_GATE_POLL_SEC", CameraGatePollSec), 15, 3600);
         SingleSessionExemptUsers = (Environment.GetEnvironmentVariable("ALPHA_DLP_SINGLE_SESSION_EXEMPT_USERS") ?? "")
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -303,6 +308,36 @@ public sealed class DlpConfig
         if (deleteRecheck > 0) DeleteRecheckSec = Math.Max(30, deleteRecheck);
         var alert = GetInt("ALPHA_DLP_ALERT_SYNC_SEC", AlertSyncSec);
         if (alert > 0) AlertSyncSec = alert;
+
+        // Re-apply last published org flags after env reload (hybrid AND / frontend override).
+        ApplyClientFlags(ClientFlagsStore.Current);
+    }
+
+    /// <summary>
+    /// Merge org <c>clientFlags</c> from the published policy.
+    /// Frontend policies: server value wins. Hybrid: <c>env AND server</c> (local kill-switch still works).
+    /// </summary>
+    internal void ApplyClientFlags(ClientFlags? flags)
+    {
+        if (flags is null) return;
+
+        UsbBlock = flags.UsbBlock;
+        FileTransferBlock = flags.FileTransferBlock;
+        NetworkLockdown = flags.NetworkLockdown;
+        AppBlock = flags.AppBlock;
+        LoginReboot = flags.LoginReboot;
+        LogonHours = flags.LogonHours;
+
+        // Rule-set switches (server wins only when it sends them).
+        if (flags.WebBlock is bool web) WebBlock = web;
+        if (flags.PortBlock is bool port) PortBlock = port;
+        if (flags.DeleteBlock is bool del) DeleteBlock = del;
+        if (flags.StartupBlock is bool startup) StartupBlock = startup;
+        if (flags.SingleSession is bool single) SingleSession = single;
+
+        Enabled = Enabled && flags.DlpEnabled;
+        AvEnforce = AvEnforce && flags.Antivirus;
+        CameraGate = CameraGate && flags.CameraGate;
     }
 
     private static bool GetBool(string key, bool fallback)

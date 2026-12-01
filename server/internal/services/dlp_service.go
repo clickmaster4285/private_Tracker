@@ -36,11 +36,25 @@ var allowedAlertStatuses = map[string]bool{
 type DlpService struct {
 	repo              *repository.DlpRepo
 	deviceRepo        *repository.DeviceRepo // optional; pause unlock on policy pull
+	runtimeSettings   *repository.RuntimeSettingsRepo
 	platformHosts     []string
 	removalCodeTTLMin int
 	// policyNotifier is called after every successful Publish (e.g. presence hub
 	// broadcast "policy_changed" so connected PCs pull immediately). Optional.
 	policyNotifier func() int
+	// ruleSetOverlay lays the per-employee / per-PC rule set (migration 091) over the bundle
+	// pulled by one device. Returns the new bundle and true when a set applied. Optional.
+	ruleSetOverlay func(ctx context.Context, employeeID, machineID string, bundle json.RawMessage) (json.RawMessage, bool, error)
+}
+
+// SetRuleSetOverlay attaches the per-device rule-set overlay (nil = org-wide policy only).
+func (s *DlpService) SetRuleSetOverlay(fn func(ctx context.Context, employeeID, machineID string, bundle json.RawMessage) (json.RawMessage, bool, error)) {
+	s.ruleSetOverlay = fn
+}
+
+// PublishNow publishes a new policy version so every PC re-pulls (rule-set edits).
+func (s *DlpService) PublishNow(ctx context.Context, userID string) {
+	s.publishAfterDraftMutation(ctx, userID)
 }
 
 // SetPolicyNotifier attaches the post-publish push (nil = poll-only, previous behaviour).
@@ -64,6 +78,12 @@ func (s *DlpService) WithPlatformAllow(hosts []string) *DlpService {
 // WithDeviceRepo enables machine-scoped lockdown pause on policy pull / admin pause.
 func (s *DlpService) WithDeviceRepo(devices *repository.DeviceRepo) *DlpService {
 	s.deviceRepo = devices
+	return s
+}
+
+// WithRuntimeSettings snapshots org runtime flags into each published policy bundle.
+func (s *DlpService) WithRuntimeSettings(repo *repository.RuntimeSettingsRepo) *DlpService {
+	s.runtimeSettings = repo
 	return s
 }
 
@@ -445,6 +465,15 @@ func (s *DlpService) publishWithRepo(ctx context.Context, repo *repository.DlpRe
 	if err := repo.SnapshotDeviceControl(ctx, ver.Version); err != nil {
 		return nil, err
 	}
+	if s.runtimeSettings != nil {
+		settings, err := s.runtimeSettings.Get(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("runtime settings: %w", err)
+		}
+		if err := repo.SnapshotClientFlags(ctx, ver.Version, settings.ToWire()); err != nil {
+			return nil, fmt.Errorf("snapshot clientFlags: %w", err)
+		}
+	}
 	final, err := repo.AssembleBundleJSON(ctx, ver.Version)
 	if err != nil {
 		return nil, err
@@ -475,6 +504,11 @@ func validateCompleteBundle(raw json.RawMessage) error {
 		if _, ok := m[k]; !ok {
 			return fmt.Errorf("incomplete policy bundle: missing %s", k)
 		}
+	}
+	// clientFlags is required on new publishes (087+). Older LKG bundles without it
+	// are still accepted by agents; validate only when the key is present as null.
+	if raw, ok := m["clientFlags"]; ok && string(raw) == "null" {
+		return fmt.Errorf("incomplete policy bundle: clientFlags is null")
 	}
 	return nil
 }
@@ -1066,6 +1100,15 @@ func (s *DlpService) PullPolicy(ctx context.Context, sinceVersion int64, employe
 			// The published hash covers the global snapshot only. Clients verify the
 			// exact bytes they receive, so a per-device overlay needs its own digest —
 			// otherwise every scoped device rejects every policy ("SHA-256 mismatch").
+			sum := sha256.Sum256(bundle)
+			hash = "sha256:" + hex.EncodeToString(sum[:])
+		}
+	}
+	if s.ruleSetOverlay != nil && employeeID != "" {
+		if over, applied, oErr := s.ruleSetOverlay(ctx, employeeID, machineID, bundle); oErr != nil {
+			log.Printf("[dlp] rule-set overlay for %s failed (org policy used): %v", employeeID, oErr)
+		} else if applied {
+			bundle = over
 			sum := sha256.Sum256(bundle)
 			hash = "sha256:" + hex.EncodeToString(sum[:])
 		}

@@ -33,7 +33,7 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        if (ClientProcessMode.ParkTrackingWork || !_config.ScreenGuardEnabled || string.IsNullOrWhiteSpace(_config.ServerUrl))
+        if (ClientProcessMode.ParkTrackingWork || !client.Services.RuntimeFeatureFlags.ScreenGuard(_config) || string.IsNullOrWhiteSpace(_config.ServerUrl))
         {
             _logger.LogInformation("ScreenGuardSyncWorker parked");
             return;

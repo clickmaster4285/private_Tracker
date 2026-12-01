@@ -23,7 +23,7 @@ public sealed class FaceWarmupService
     public void TryStartBackground(EmployeeInfo info)
     {
         if (!OperatingSystem.IsWindows()) return;
-        if (!_config.FaceVerifyEnabled) return;
+        if (!client.Services.RuntimeFeatureFlags.FaceVerify(_config)) return;
         // Soft-lock owns CPU/GPU — do not compete with verify for model downloads.
         if (client.Core.FaceVerifyYield.ShouldYield) return;
         if (string.IsNullOrWhiteSpace(_config.ServerUrl)) return;

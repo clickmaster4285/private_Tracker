@@ -98,7 +98,7 @@ public sealed class WebcamCaptureService : BackgroundService
             return;
         }
 
-        if (!_config.WebcamEnabled)
+        if (!RuntimeFeatureFlags.Webcam(_config))
         {
             _logger.LogInformation("WebcamCaptureService parked (ALPHA_WEBCAM_ENABLED=false)");
             try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }

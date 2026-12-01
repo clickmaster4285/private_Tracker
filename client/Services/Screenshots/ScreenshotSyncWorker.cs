@@ -46,7 +46,7 @@ public sealed class ScreenshotSyncWorker : BackgroundService
             return;
         }
 
-        if (!_config.ScreenshotEnabled)
+        if (!client.Services.RuntimeFeatureFlags.Screenshots(_config))
         {
             _logger.LogInformation("ScreenshotSyncWorker: ALPHA_SCREENSHOT_ENABLED=false — parked");
             return;

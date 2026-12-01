@@ -808,6 +808,10 @@ func (r *DlpRepo) AssembleBundleJSON(ctx context.Context, version int64) (json.R
 	if err != nil {
 		return nil, err
 	}
+	clientFlags, hasFlags, err := r.GetPolicyClientFlags(ctx, version)
+	if err != nil {
+		return nil, err
+	}
 
 	bundle := struct {
 		PolicyVersion int64  `json:"policyVersion"`
@@ -826,7 +830,8 @@ func (r *DlpRepo) AssembleBundleJSON(ctx context.Context, version int64) (json.R
 			Publishers []string `json:"publishers"`
 			AppNames   []string `json:"appNames"`
 		} `json:"shadowDeny"`
-		DeviceControl []map[string]any `json:"deviceControl"`
+		DeviceControl []map[string]any      `json:"deviceControl"`
+		ClientFlags   *models.ClientFlagsWire `json:"clientFlags,omitempty"`
 	}{
 		PolicyVersion: version,
 		PublishedAt:   header.PublishedAt.UTC().Format(time.RFC3339),
@@ -840,6 +845,10 @@ func (r *DlpRepo) AssembleBundleJSON(ctx context.Context, version int64) (json.R
 	bundle.ShadowDeny.Domains = shadowDomains
 	bundle.ShadowDeny.Publishers = []string{}
 	bundle.ShadowDeny.AppNames = []string{}
+	if hasFlags {
+		cf := clientFlags
+		bundle.ClientFlags = &cf
+	}
 	// Always emit lockdown true|false. Agents default-deny after login when the
 	// field is missing or true; explicit false is the admin opt-out.
 	return json.Marshal(bundle)

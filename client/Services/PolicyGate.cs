@@ -14,16 +14,7 @@ public static class PolicyGate
     /// <summary>
     /// Ship default ON. <c>false</c> / <c>0</c> skips the topmost gate window only.
     /// </summary>
-    public static bool IsEnabled
-    {
-        get
-        {
-            var raw = Environment.GetEnvironmentVariable("ALPHA_DLP_POLICY_GATE");
-            if (string.IsNullOrWhiteSpace(raw))
-                return true;
-            return raw is not ("0" or "false" or "False" or "FALSE");
-        }
-    }
+    public static bool IsEnabled => RuntimeFeatureFlags.PolicyGateEnabled();
 
     /// <param name="employeeId">When set, the screen also stays up while this employee has no
     /// shift ("Go to HR and update your shift"); it closes once HR assigns one.</param>

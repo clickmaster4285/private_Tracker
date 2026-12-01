@@ -342,6 +342,16 @@ begin
   SetEnvKey(EnvPath, 'ALPHA_DLP_WATCHDOG', '{#ALPHA_DLP_WATCHDOG}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_WATCHDOG_POLL_SEC', '{#ALPHA_DLP_WATCHDOG_POLL_SEC}');
   SetEnvKey(EnvPath, 'ALPHA_AV_ENFORCE', '{#ALPHA_AV_ENFORCE}');
+  // PC registration (MachineAccountWorker): the service registers the PC with this key.
+  if '{#ALPHA_MACHINE_INSTALL_KEY}' <> '' then
+    SetEnvKey(EnvPath, 'ALPHA_MACHINE_INSTALL_KEY', '{#ALPHA_MACHINE_INSTALL_KEY}');
+  SetEnvKey(EnvPath, 'ALPHA_MACHINE_SYNC_SEC', '{#ALPHA_MACHINE_SYNC_SEC}');
+  // Session / logon / camera blockers + production fail-closed profile (were shipped-default ON).
+  SetEnvKey(EnvPath, 'ALPHA_DLP_PRODUCTION_PROFILE', '{#ALPHA_DLP_PRODUCTION_PROFILE}');
+  SetEnvKey(EnvPath, 'ALPHA_DLP_SINGLE_SESSION', '{#ALPHA_DLP_SINGLE_SESSION}');
+  SetEnvKey(EnvPath, 'ALPHA_DLP_SWITCH_IMMEDIATE', '{#ALPHA_DLP_SWITCH_IMMEDIATE}');
+  SetEnvKey(EnvPath, 'ALPHA_DLP_LOGON_HOURS', '{#ALPHA_DLP_LOGON_HOURS}');
+  SetEnvKey(EnvPath, 'ALPHA_DLP_CAMERA_GATE', '{#ALPHA_DLP_CAMERA_GATE}');
   SetEnvKey(EnvPath, 'ALPHA_AV_GUARD_SEC', '{#ALPHA_AV_GUARD_SEC}');
   SetEnvKey(EnvPath, 'ALPHA_AV_STATUS_SEC', '{#ALPHA_AV_STATUS_SEC}');
   SetEnvKey(EnvPath, 'ALPHA_AV_QUICK_SCAN_HOURS', '{#ALPHA_AV_QUICK_SCAN_HOURS}');

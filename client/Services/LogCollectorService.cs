@@ -265,7 +265,7 @@ public class LogCollectorService : BackgroundService
     {
         try
         {
-            if (!OperatingSystem.IsWindows() || !_config.FaceVerifyEnabled) return;
+            if (!OperatingSystem.IsWindows() || !RuntimeFeatureFlags.FaceVerify(_config)) return;
             var info = await _store.GetEmployeeInfoAsync(CancellationToken.None);
             if (info == null) return;
             new client.Services.FaceVerify.FaceWarmupService(_config, _logger)

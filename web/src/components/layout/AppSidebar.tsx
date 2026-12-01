@@ -208,6 +208,11 @@ const navSections: NavSection[] = [
             module: "device-specs",
           },
           {
+            label: "PCs & Windows Accounts",
+            path: "/device-specs/pcs",
+            module: "device-specs",
+          },
+          {
             label: "Installed Software",
             path: "/device-specs/software",
             module: "device-specs",
@@ -376,6 +381,11 @@ const navSections: NavSection[] = [
             module: "dlp-rules",
           },
           {
+            label: "Rule Sets (per employee / PC)",
+            path: "/dlp-rules/rule-sets",
+            module: "dlp-rules",
+          },
+          {
             label: "Web Blocker",
             path: "/web-blocker",
             module: "web-blocker",
@@ -462,7 +472,7 @@ const navSections: NavSection[] = [
             path: "/settings/profile",
           },
           {
-            label: "Tracking",
+            label: "Runtime Policies",
             path: "/settings/tracking",
             module: "settings/tracking",
           },

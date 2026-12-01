@@ -1,99 +1,214 @@
 'use client';
 
-import { useState } from 'react';
-import { APP_SHORT_NAME } from '@/config';
-import { toast } from 'sonner';
-import { ArrowLeft, Info } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ArrowLeft, Info, Loader2, ShieldAlert } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
+import { Switch } from '@/components/ui/switch';
+import {
+  runtimeSettingsApi,
+  type RuntimeSettings,
+  type RuntimeSettingsPatch,
+} from '@/lib/api';
 
-const DEFAULT_SETTINGS: Record<string, unknown> = {
-  screenshotTime: 5,
-  appTime: 5,
-  geoLocationTime: 5,
-  systemStatusTime: 10,
-  maxIdleTime: 5,
-  offlineTime: 60,
-  blurImage: false,
-  appVisibility: 'visible',
+type FlagKey = keyof RuntimeSettingsPatch;
+
+type FlagDef = {
+  key: FlagKey;
+  label: string;
+  description: string;
+  hybrid?: boolean;
 };
 
-export default function TrackingSettings() {
+const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
+  {
+    title: 'Protection (DLP)',
+    hint: 'Applied on each Windows PC after tracker login via the published policy.',
+    flags: [
+      { key: 'usbBlock', label: 'USB storage blocking', description: 'Block USB mass storage when DLP rules require it.' },
+      { key: 'fileTransferBlock', label: 'File transfer blocking', description: 'Block browser downloads/uploads when rules require it.' },
+      { key: 'networkLockdown', label: 'Network lockdown', description: 'Default-deny internet; only allowlisted hosts.' },
+      { key: 'appBlock', label: 'Application blocking', description: 'AppLocker: only allowlisted apps may run.' },
+      { key: 'dlpEnabled', label: 'DLP master enable', description: 'Hybrid: also needs ALPHA_DLP_ENABLED on the PC.', hybrid: true },
+    ],
+  },
+  {
+    title: 'Identity & attendance',
+    hint: 'Face lock, shift login hours, and camera attendance gate.',
+    flags: [
+      { key: 'faceVerify', label: 'Face verification', description: 'Soft-lock until the enrolled employee matches.' },
+      { key: 'logonHours', label: 'Shift logon hours', description: 'Windows sign-in hours follow the employee shift.' },
+      { key: 'loginReboot', label: 'Post-login reboot', description: 'One reboot after blockers verify on first login.' },
+      { key: 'policyGate', label: 'Policy gate screen', description: 'Full-screen “blockers verifying” UI after login.' },
+      { key: 'cameraGate', label: 'Camera attendance gate', description: 'Hybrid: internet only to server until CCTV sees the employee.', hybrid: true },
+    ],
+  },
+  {
+    title: 'Monitoring',
+    hint: 'What the tracker captures while the employee is signed in.',
+    flags: [
+      { key: 'screenGuard', label: 'ScreenGuard', description: 'Hybrid: phone-capture + person detection / lock.', hybrid: true },
+      { key: 'webcam', label: 'Webcam monitoring', description: 'Capture webcam frames for live view / ScreenGuard.' },
+      { key: 'screenshots', label: 'Screenshots', description: 'Periodic desktop screenshots synced to the server.' },
+      { key: 'liveStream', label: 'Live streaming', description: 'Hybrid: WebRTC desktop/webcam when an admin watches.', hybrid: true },
+    ],
+  },
+  {
+    title: 'Antivirus',
+    hint: 'Defender guard on each Windows PC.',
+    flags: [
+      { key: 'antivirus', label: 'Antivirus enforcement', description: 'Hybrid: keep Defender on / revert tamper (ALPHA_AV_ENFORCE).', hybrid: true },
+    ],
+  },
+];
+
+export default function RuntimePoliciesPage() {
   const router = useRouter();
-  const [settings, setSettings] = useState<Record<string, unknown>>({ ...DEFAULT_SETTINGS });
+  const qc = useQueryClient();
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['runtime-settings'],
+    queryFn: () => runtimeSettingsApi.get(),
+  });
+  const [draft, setDraft] = useState<RuntimeSettings | null>(null);
 
-  const update = (key: string, value: unknown) => {
-    setSettings(prev => ({ ...prev, [key]: value }));
+  useEffect(() => {
+    if (data) setDraft(data);
+  }, [data]);
+
+  const dirty = useMemo(() => {
+    if (!data || !draft) return false;
+    return SECTIONS.flatMap((s) => s.flags).some((f) => draft[f.key] !== data[f.key]);
+  }, [data, draft]);
+
+  const save = useMutation({
+    mutationFn: async () => {
+      if (!data || !draft) return;
+      const patch: RuntimeSettingsPatch = {};
+      for (const f of SECTIONS.flatMap((s) => s.flags)) {
+        if (draft[f.key] !== data[f.key]) {
+          (patch as Record<string, boolean>)[f.key] = !!draft[f.key];
+        }
+      }
+      return runtimeSettingsApi.update(patch);
+    },
+    onSuccess: (resp) => {
+      if (resp) {
+        qc.setQueryData(['runtime-settings'], resp);
+        setDraft(resp);
+      }
+      toast.success('Runtime policies saved', {
+        description: 'Published to the fleet — connected PCs pick up within seconds.',
+      });
+    },
+    onError: (e: Error) => {
+      toast.error('Save failed', { description: e.message });
+    },
+  });
+
+  const setFlag = (key: FlagKey, value: boolean) => {
+    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
   };
-
-  const handleSave = () => {
-    toast.info('Saved for this session', {
-      description: 'Server-side config sync is not wired yet — values reset on reload.',
-    });
-  };
-
-  const timeOptions = [1, 2, 3, 5, 10, 15, 30, 60];
 
   return (
-    <div className="max-w-2xl animate-fade-in space-y-6">
-      <button onClick={() => router.push('/settings')} className="flex items-center gap-2 text-sm text-primary hover:underline">
-        <ArrowLeft className="w-4 h-4" /> Back to Settings
-      </button>
+    <div className="w-full animate-fade-in space-y-6">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <button
+            onClick={() => router.push('/settings')}
+            className="flex items-center gap-2 text-sm text-primary hover:underline mb-3"
+          >
+            <ArrowLeft className="w-4 h-4" /> Back to Settings
+          </button>
+          <h2 className="font-display font-bold text-xl text-foreground">Runtime Policies</h2>
+          <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
+            Turn fleet features on or off without rebuilding the Windows installer. Changes publish
+            into the DLP policy and reach logged-in PCs immediately.
+          </p>
+        </div>
+        {draft && (
+          <div className="flex gap-3 shrink-0">
+            <button
+              type="button"
+              disabled={!dirty || save.isPending}
+              onClick={() => data && setDraft(data)}
+              className="px-5 py-2.5 rounded-lg border border-border text-sm font-medium text-foreground hover:bg-muted transition-colors disabled:opacity-40"
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              disabled={!dirty || save.isPending}
+              onClick={() => save.mutate()}
+              className="px-5 py-2.5 rounded-lg gradient-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-40 inline-flex items-center gap-2"
+            >
+              {save.isPending && <Loader2 className="w-4 h-4 animate-spin" />}
+              Save &amp; publish
+            </button>
+          </div>
+        )}
+      </div>
 
-      <div className="bg-card rounded-xl border border-border p-6">
-        <h2 className="font-display font-bold text-lg text-foreground mb-1">Tracking Settings</h2>
-        <p className="text-sm text-muted-foreground mb-2">Set up various time tracking options.</p>
-        <p className="text-xs text-muted-foreground flex items-center gap-1.5 mb-6">
-          <Info className="w-3.5 h-3.5" /> Not persisted yet — these will sync to tracked clients once server-side configuration ships.
+      <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 flex gap-3 text-sm">
+        <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-muted-foreground">
+          <p>
+            <span className="font-medium text-foreground">Hybrid switches</span> (marked below) also
+            honour the local <code className="text-xs">ALPHA_*</code> kill-switch on each PC —
+            either side can turn the feature off for emergencies.
+          </p>
+          <p className="flex items-center gap-1.5 text-xs">
+            <Info className="w-3.5 h-3.5" />
+            Server URL, secrets, thresholds, and CPU/GPU tuning stay in env only.
+          </p>
+        </div>
+      </div>
+
+      {isLoading && (
+        <div className="flex items-center gap-2 text-sm text-muted-foreground py-12 justify-center">
+          <Loader2 className="w-4 h-4 animate-spin" /> Loading…
+        </div>
+      )}
+      {error && (
+        <p className="text-sm text-destructive">
+          Failed to load settings. Restart the API after migration 087 if this is the first run.
         </p>
+      )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {[
-            { key: 'screenshotTime', label: 'Screenshot Time' },
-            { key: 'appTime', label: 'App Time' },
-            { key: 'geoLocationTime', label: 'Geo location Time' },
-            { key: 'systemStatusTime', label: 'System Status Time' },
-            { key: 'maxIdleTime', label: 'Max Idle Time' },
-            { key: 'offlineTime', label: 'Offline Time' },
-          ].map(({ key, label }) => (
-            <div key={key}>
-              <label className="flex items-center gap-2 mb-2">
-                <input type="checkbox" defaultChecked className="rounded border-border accent-primary" />
-                <span className="text-sm font-medium text-foreground">{label}</span>
-              </label>
-              <select value={(settings[key] as number) || 5} onChange={e => update(key, Number(e.target.value))} className="w-full bg-background border border-border rounded-lg px-3 py-2 text-sm text-foreground">
-                {timeOptions.map(t => <option key={t} value={t}>{t} minutes</option>)}
-              </select>
+      {draft && (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+          {SECTIONS.map((section) => (
+            <div key={section.title} className="bg-card rounded-xl border border-border p-6 space-y-4">
+              <div>
+                <h3 className="font-display font-semibold text-foreground">{section.title}</h3>
+                <p className="text-xs text-muted-foreground mt-1">{section.hint}</p>
+              </div>
+              <div className="divide-y divide-border">
+                {section.flags.map((f) => (
+                  <div key={f.key} className="flex items-start justify-between gap-4 py-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <p className="text-sm font-medium text-foreground">{f.label}</p>
+                        {f.hybrid && (
+                          <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-400">
+                            Hybrid
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-muted-foreground mt-0.5">{f.description}</p>
+                    </div>
+                    <Switch
+                      checked={!!draft[f.key]}
+                      onCheckedChange={(v) => setFlag(f.key, v)}
+                      aria-label={f.label}
+                    />
+                  </div>
+                ))}
+              </div>
             </div>
           ))}
         </div>
-
-        <div className="mt-4">
-          <label className="flex items-center gap-2">
-            <input type="checkbox" checked={!!settings.blurImage} onChange={e => update('blurImage', e.target.checked)} className="rounded border-border accent-primary" />
-            <span className="text-sm font-medium text-foreground">Blur Image</span>
-          </label>
-        </div>
-      </div>
-
-      <div className="bg-card rounded-xl border border-border p-6">
-        <h3 className="font-display font-semibold text-foreground mb-4">App Visibility</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {['visible', 'stealth'].map(mode => (
-            <button key={mode} onClick={() => update('appVisibility', mode)}
-              className={`p-4 rounded-xl border-2 text-left transition-all ${settings.appVisibility === mode ? 'border-primary bg-accent' : 'border-border hover:border-primary/30'}`}>
-              <p className="font-semibold text-foreground capitalize mb-1">{mode}</p>
-              <p className="text-xs text-muted-foreground">
-                {mode === 'visible' ? `Employees will see the ${APP_SHORT_NAME} app icon on their computer.` : `${APP_SHORT_NAME} app icon will be hidden from employees' computers.`}
-              </p>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="flex gap-3 justify-end">
-        <button onClick={() => router.push('/settings')} className="px-5 py-2.5 rounded-lg border border-border text-sm font-medium text-foreground hover:bg-muted transition-colors">Cancel</button>
-        <button onClick={handleSave} className="px-5 py-2.5 rounded-lg gradient-primary text-primary-foreground text-sm font-medium hover:opacity-90 transition-opacity">Save</button>
-      </div>
+      )}
     </div>
   );
 }

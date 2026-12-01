@@ -248,11 +248,13 @@ public sealed class PolicyPullWorker : BackgroundService
 
     private async Task PullOnceAsync(CancellationToken ct)
     {
-        var (version, _, _) = await _store.GetAppliedAsync(ct);
+        var (version, appliedHash, _) = await _store.GetAppliedAsync(ct);
         var client = _httpFactory.CreateClient("dlp");
+        // sinceHash: per-employee / per-PC rule sets change the bundle for THIS device without
+        // a new policy version (another employee signs in, or a set is reassigned).
         using var req = new HttpRequestMessage(
             HttpMethod.Get,
-            $"{_cfg.ServerUrl}/api/v1/dlp/policy?sinceVersion={version}");
+            $"{_cfg.ServerUrl}/api/v1/dlp/policy?sinceVersion={version}&sinceHash={Uri.EscapeDataString(appliedHash ?? "")}");
         req.Headers.Authorization = new AuthenticationHeaderValue("Device", _cfg.DeviceToken);
         req.Headers.TryAddWithoutValidation("X-Client-Platform", "windows");
 
@@ -300,13 +302,17 @@ public sealed class PolicyPullWorker : BackgroundService
         }
 
         var newVersion = root.TryGetProperty("policyVersion", out var pv) ? pv.GetInt64() : 0;
-        if (newVersion <= version)
+        var hash = root.TryGetProperty("hash", out var bh) ? bh.GetString() ?? "" : "";
+        var sameVersionNewRules = newVersion == version && newVersion > 0 &&
+            !string.IsNullOrEmpty(hash) && !string.Equals(hash, appliedHash, StringComparison.OrdinalIgnoreCase);
+        if (newVersion < version || (newVersion == version && !sameVersionNewRules))
         {
             _logger.LogDebug("Policy unchanged (version {Version})", version);
             return;
         }
+        if (sameVersionNewRules)
+            _logger.LogInformation("Rule set for this PC changed (policy v{Version}, new hash) — re-applying", version);
 
-        var hash = root.TryGetProperty("hash", out var bh) ? bh.GetString() ?? "" : "";
         string bundle;
         if (root.TryGetProperty("bundle", out var b))
         {
@@ -345,7 +351,23 @@ public sealed class PolicyPullWorker : BackgroundService
         try
         {
             var synced = EnvBootstrap.SyncServiceEnvAfterPolicyApply();
-            _cfg.RefreshLocalSwitches();
+            try
+            {
+                var parsed = PolicyBundleParser.Parse(bundle);
+                ClientFlagsStore.Save(parsed.ClientFlags);
+                _cfg.RefreshLocalSwitches(); // env then ApplyClientFlags
+                if (parsed.ClientFlags is not null)
+                {
+                    _logger.LogInformation(
+                        "Applied clientFlags from policy v{Version}: usb={Usb} net={Net} apps={Apps} av={Av} camGate={Cam}",
+                        newVersion, _cfg.UsbBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.AvEnforce, _cfg.CameraGate);
+                }
+            }
+            catch (Exception flagsEx)
+            {
+                _logger.LogWarning(flagsEx, "clientFlags apply after policy v{Version} failed", newVersion);
+                _cfg.RefreshLocalSwitches();
+            }
             if (synced.Count > 0)
             {
                 _logger.LogInformation(

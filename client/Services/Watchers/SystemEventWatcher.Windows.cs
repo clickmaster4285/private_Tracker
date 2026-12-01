@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 using client.Core.Models;
+using client.Services;
 
 namespace client.Services.Watchers;
 
@@ -114,7 +115,7 @@ public sealed partial class SystemEventWatcher
     {
         try
         {
-            if (!_config.FaceVerifyEnabled) return;
+            if (!RuntimeFeatureFlags.FaceVerify(_config)) return;
             var info = await _store.GetEmployeeInfoAsync(CancellationToken.None);
             if (info == null || string.IsNullOrWhiteSpace(info.EmployeeId)) return;
             client.Services.FaceVerify.FaceVerifyLauncher.TryLaunchOnSessionStart(

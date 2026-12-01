@@ -76,6 +76,11 @@ func (h *DlpHandler) GetPolicy(c echo.Context) error {
 	if err != nil {
 		return errorResponse(c, http.StatusInternalServerError, "Failed to pull DLP policy", err)
 	}
+	// Per-device rule sets change the bundle without a new version (another employee signs
+	// in, a set is reassigned). A client that sends its applied hash gets the new bundle.
+	if sinceHash := c.QueryParam("sinceHash"); resp.Unchanged && sinceHash != "" && resp.Hash != "" && sinceHash != resp.Hash {
+		resp.Unchanged = false
+	}
 	return c.JSON(http.StatusOK, resp)
 }
 

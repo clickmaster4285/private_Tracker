@@ -24,6 +24,9 @@ type Config struct {
 	// employee↔app/package junction link is marked is_active = false.
 	LinkStaleDays int
 
+	// CIISSync pulls employees from CIIS (separate system, separate database) over its API.
+	CIISSync CIISSyncConfig
+
 	// DefaultShiftTimezone is the IANA timezone applied to shifts that still
 	// carry the migration default UTC (and used as the create fallback when the
 	// client omits timezone). Empty = leave UTC unchanged.
@@ -309,6 +312,17 @@ func Load() (*Config, error) {
 
 		LinkStaleDays: getEnvInt("LINK_STALE_DAYS", 7),
 
+		CIISSync: CIISSyncConfig{
+			Enabled:           getEnvBool("CIIS_SYNC_ENABLED", false),
+			BaseURL:           strings.TrimRight(strings.TrimSpace(getEnv("CIIS_API_URL", "")), "/"),
+			APIKey:            strings.TrimSpace(getEnv("CIIS_API_KEY", "")),
+			Interval:          time.Duration(getEnvInt("CIIS_SYNC_INTERVAL_SECONDS", 300)) * time.Second,
+			DefaultDepartment: strings.TrimSpace(getEnv("CIIS_SYNC_DEFAULT_DEPARTMENT", "Unassigned")),
+			EmployeeIDPrefix:  strings.TrimSpace(getEnv("CIIS_EMPLOYEE_ID_PREFIX", "CIIS-")),
+			EmployeeIDDigits:  getEnvInt("CIIS_EMPLOYEE_ID_DIGITS", 4),
+			UseCIISCode:       getEnvBool("CIIS_USE_CIIS_EMPLOYEE_CODE", false),
+		},
+
 		DefaultShiftTimezone: strings.TrimSpace(getEnv("DEFAULT_SHIFT_TIMEZONE", "")),
 
 		DlpRemovalCodeTTLMin: getEnvInt("DLP_REMOVAL_CODE_TTL_MIN", 60),
@@ -472,6 +486,18 @@ func getEnvInt64(key string, fallback int64) int64 {
 		}
 	}
 	return fallback
+}
+
+// CIISSyncConfig controls the CIIS → Alpha employee pull (jobs.CIISEmployeeSync).
+type CIISSyncConfig struct {
+	Enabled           bool
+	BaseURL           string        // e.g. http://127.0.0.1:8000 (CIIS backend, no trailing slash)
+	APIKey            string        // CIIS ALPHA_INTEGRATION_API_KEY
+	Interval          time.Duration // time between pulls
+	DefaultDepartment string        // used when CIIS has no department for a person
+	EmployeeIDPrefix  string        // Alpha employee_id = <prefix><CIIS record number, zero-padded>
+	EmployeeIDDigits  int           // padding width: 4 → CIIS-0001
+	UseCIISCode       bool          // true = use CIIS's own Employee ID field when filled in
 }
 
 func getEnvBool(key string, fallback bool) bool {

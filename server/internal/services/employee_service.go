@@ -346,6 +346,7 @@ func employeeToResponse(e *models.Employee) dto.EmployeeResponse {
 		AvatarColor:      e.AvatarColor,
 		HasUserLogin:     e.HasUserLogin,
 		FaceEnrolled:     e.FaceEnrolled,
+		Source:           e.Source,
 		ExtraBeforeToday: e.ExtraBeforeToday,
 		ExtraAfterToday:  e.ExtraAfterToday,
 		CreatedAt:        e.CreatedAt,

@@ -29,7 +29,7 @@ const pageTitles: Record<string, string> = {
   "/ai-summary": "AI Summary",
   "/hours-insights": "Hours Insights",
   "/settings": "Settings",
-  "/settings/tracking": "Tracking Settings",
+  "/settings/tracking": "Runtime Policies",
   "/onboarding": "Onboarding",
   "/timesheets": "Timesheets",
   "/attendance": "Attendance Log",

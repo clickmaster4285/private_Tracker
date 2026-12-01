@@ -203,6 +203,13 @@ func (h *Hub) SetCluster(b ClusterBackend) {
 // InstanceID returns this process's cluster identity.
 func (h *Hub) InstanceID() string { return h.cfg.InstanceID }
 
+// SetEnabled toggles the SFU at runtime (org runtime settings / hybrid with env).
+func (h *Hub) SetEnabled(enabled bool) {
+	h.mu.Lock()
+	h.cfg.Enabled = enabled
+	h.mu.Unlock()
+}
+
 // SFU returns the embedded Pion SFU.
 func (h *Hub) SFU() *SFU { return h.sfu }
 

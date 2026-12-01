@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using client.Configuration;
 using client.Core;
 using client.Core.Abstractions;
+using client.Services;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
@@ -83,11 +84,11 @@ public sealed class ScreenGuardService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows() || ClientProcessMode.ParkTrackingWork ||
-            !_config.ScreenGuardEnabled || !_config.WebcamEnabled)
+            !RuntimeFeatureFlags.ScreenGuard(_config) || !RuntimeFeatureFlags.Webcam(_config))
         {
             _liveStatus = "SCREENGUARD: off on this PC (ALPHA_SCREENGUARD_ENABLED=false)";
             _logger.LogInformation("ScreenGuardService parked (windows={Win} enabled={En} webcam={Cam})",
-                OperatingSystem.IsWindows(), _config.ScreenGuardEnabled, _config.WebcamEnabled);
+                OperatingSystem.IsWindows(), RuntimeFeatureFlags.ScreenGuard(_config), RuntimeFeatureFlags.Webcam(_config));
             try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
             return;
         }

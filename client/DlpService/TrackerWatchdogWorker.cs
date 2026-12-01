@@ -77,7 +77,11 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
         if (UpdatePaths.IsUpdateInProgressBlocking())
             return;
 
-        if (!DeviceCredentialStore.TryLoad(out _, out var tok) || string.IsNullOrWhiteSpace(tok))
+        // Normally only relaunch after an Alpha login exists. Exception: the person at the
+        // screen is signed into a Windows account Alpha created for an employee — start the
+        // tracker there so it signs that employee in automatically (fresh PC, first sign-in).
+        var hasLogin = DeviceCredentialStore.TryLoad(out _, out var tok) && !string.IsNullOrWhiteSpace(tok);
+        if (!hasLogin && !MachineInventory.ActiveUserIsAlphaManaged(MachineAccountWorker.ManagedMarker))
             return;
 
         var path = ResolveClientExe();

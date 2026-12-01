@@ -26,6 +26,8 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/stream"
 	"github.com/alpha-ai-tracker/server/internal/ws"
 	"github.com/labstack/echo/v4"
+
+	appMiddleware "github.com/alpha-ai-tracker/server/internal/middleware"
 )
 
 func main() {
@@ -92,9 +94,15 @@ func main() {
 	geofenceService := services.NewGeofenceService(geofenceRepo)
 	newSchemaService := services.NewNewSchemaService(newSchemaRepo, employeeRepo, geofenceService)
 	monitoringService := services.NewMonitoringService(monitoringRepo)
+	runtimeSettingsRepo := repository.NewRuntimeSettingsRepo(pool)
 	dlpService := services.NewDlpService(dlpRepo, cfg.DlpRemovalCodeTTLMin).
 		WithPlatformAllow(services.CompilePlatformAllowHosts(cfg)).
-		WithDeviceRepo(deviceRepo)
+		WithDeviceRepo(deviceRepo).
+		WithRuntimeSettings(runtimeSettingsRepo)
+	runtimeSettingsService := services.NewRuntimeSettingsService(
+		runtimeSettingsRepo, dlpService,
+		cfg.LiveStream.Enabled, cfg.CameraAttendance.GateEnabled,
+	)
 	portRepo := repository.NewPortRepo(pool)
 	antivirusService := services.NewAntivirusService(repository.NewAntivirusRepo(pool))
 	portService := services.NewPortService(portRepo, dlpService)
@@ -147,6 +155,10 @@ func main() {
 		InstancePublicURL:      cfg.Server.InstancePublicURL,
 	})
 	defer streamHub.Close()
+	runtimeSettingsService.SetLiveStreamEnabler(streamHub)
+	if err := runtimeSettingsService.LoadCache(context.Background()); err != nil {
+		log.Printf("[server] WARNING: runtime settings load failed: %v — using env defaults", err)
+	}
 
 	presenceHub := ws.NewHub(ws.Config{
 		Enabled:        cfg.PresenceWS.Enabled,
@@ -276,6 +288,7 @@ func main() {
 	cctvService.SetLiveDrop(cctvLive.Drop)
 	defer cctvLive.Shutdown()
 	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
+	runtimeSettingsHandler := handlers.NewRuntimeSettingsHandler(runtimeSettingsService, accessChecker)
 	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
 	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
 
@@ -312,6 +325,7 @@ func main() {
 	)
 	// A detection pokes only that employee's PC so its camera gate opens within seconds.
 	cameraAttendanceService.SetNotifier(presenceHub.NotifyEmployee)
+	cameraAttendanceService.SetGateEnabledFunc(runtimeSettingsService.CameraGateEnabled)
 	if err := os.MkdirAll(cameraAttendanceService.MediaDir(), 0o755); err != nil {
 		log.Printf("[server] WARNING: could not create camera attendance dir %s: %v", cameraAttendanceService.MediaDir(), err)
 	}
@@ -389,6 +403,19 @@ func main() {
 
 	cctvService.StartHealthSweep(sweepCtx)
 
+	// CIIS → Alpha employee pull (separate system, separate database, API only).
+	var ciisSync *jobs.CIISEmployeeSync
+	switch {
+	case !cfg.CIISSync.Enabled:
+		log.Println("[server] CIIS employee sync off (CIIS_SYNC_ENABLED=false)")
+	case cfg.CIISSync.BaseURL == "" || cfg.CIISSync.APIKey == "":
+		log.Println("[server] WARNING: CIIS_SYNC_ENABLED=true but CIIS_API_URL or CIIS_API_KEY is empty — CIIS sync not started")
+	default:
+		ciisSync = jobs.NewCIISEmployeeSync(pool, cfg.CIISSync, faceService)
+		ciisSync.Start(sweepCtx)
+		log.Printf("[server] CIIS employee sync started (%s every %s)", cfg.CIISSync.BaseURL, cfg.CIISSync.Interval)
+	}
+
 	log.Printf("[server] scale: syncMaxConcurrent=%d loginRPS=%.1f syncRPS=%.1f liveMaxStreams=%d dbPool=%d",
 		cfg.Scale.SyncMaxConcurrent, cfg.Scale.LoginRPS, cfg.Scale.SyncRPS,
 		cfg.LiveStream.MaxStreams, cfg.Database.MaxOpenConns)
@@ -400,7 +427,50 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler)
+	// CIIS sync status for the web Employees page (signed-in web users only).
+	e.GET("/api/v1/integration/ciis/status", jobs.StatusHandler(pool, ciisSync != nil), appMiddleware.JWTAuth(authService))
+	if ciisSync != nil {
+		// Live push to open web pages the moment a sync changes employees (SSE, signed-in users).
+		e.GET("/api/v1/integration/ciis/events", ciisSync.EventsHandler, appMiddleware.JWTAuth(authService))
+		// CIIS pings this after a staff change so the sync runs at once (shared-key auth).
+		e.POST("/api/v1/integration/ciis/employees-changed", echo.WrapHandler(http.HandlerFunc(ciisSync.NotifyHandler)))
+	}
+
+	// PC-first registration + Windows account provisioning (migration 090).
+	// DlpService: register (install key) → sync / login-code (machine token). Web: list / assign.
+	machineHandler := handlers.NewMachineHandler(pool, redisClient, os.Getenv("MACHINE_INSTALL_KEY"))
+	if os.Getenv("MACHINE_INSTALL_KEY") == "" {
+		log.Println("[server] PC registration off (MACHINE_INSTALL_KEY not set)")
+	}
+	e.POST("/api/v1/machines/register", machineHandler.Register)
+	machineSelf := e.Group("/api/v1/machines/self", machineHandler.MachineAuth)
+	machineSelf.POST("/sync", machineHandler.Sync)
+	machineSelf.POST("/login-code", machineHandler.LoginCode)
+	machineSelf.POST("/wait", machineHandler.Wait) // long-poll: answered at once on a change
+	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
+	machinesAdmin.GET("", machineHandler.List)
+	machinesAdmin.DELETE("/:id", machineHandler.Delete)
+	machinesAdmin.POST("/:id/assignments", machineHandler.Assign)
+	machinesAdmin.DELETE("/:id/assignments/:employeeId", machineHandler.Unassign)
+	machinesAdmin.GET("/events-ticket", machineHandler.EventsTicket)
+	// Real-time WebSocket for the web PCs page (one-time ticket from events-ticket).
+	e.GET("/api/v1/machines/events", machineHandler.Events)
+	machinesAdmin.PUT("/:id/admin", machineHandler.SetAdmin)
+	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
+
+	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
+	// the effective set is laid over each device's policy pull.
+	ruleSetHandler := handlers.NewRuleSetHandler(pool, dlpService)
+	dlpService.SetRuleSetOverlay(ruleSetHandler.Overlay)
+	ruleSets := e.Group("/api/v1/dlp", appMiddleware.JWTAuth(authService))
+	ruleSets.GET("/rule-sets", ruleSetHandler.List)
+	ruleSets.POST("/rule-sets", ruleSetHandler.Create)
+	ruleSets.PUT("/rule-sets/:id", ruleSetHandler.Update)
+	ruleSets.DELETE("/rule-sets/:id", ruleSetHandler.Delete)
+	ruleSets.GET("/rule-set-assignments", ruleSetHandler.Assignments)
+	ruleSets.PUT("/rule-set-assignments/employee/:employeeId", ruleSetHandler.AssignEmployee)
+	ruleSets.PUT("/rule-set-assignments/machine/:id", ruleSetHandler.AssignMachine)
 
 	// ────────────────
 	// Graceful Shutdown

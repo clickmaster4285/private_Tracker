@@ -22,6 +22,8 @@ type Employee struct {
 	ClientVersion   string     `json:"clientVersion" db:"client_version"`
 	Avatar          string     `json:"avatar" db:"avatar"`
 	AvatarColor     string     `json:"avatarColor" db:"avatar_color"`
+	// Source is where the employee came from: "" = created in Alpha, "ciis" = synced from CIIS.
+	Source string `json:"source" db:"source_system"`
 	CreatedAt       time.Time  `json:"createdAt" db:"created_at"`
 	UpdatedAt       time.Time  `json:"updatedAt" db:"updated_at"`
 	DeletedAt       *time.Time `json:"deletedAt" db:"deleted_at"`

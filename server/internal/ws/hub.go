@@ -37,6 +37,7 @@ type ConnMeta struct {
 // When a PresenceBackend is attached, IsConnected also consults Redis so
 // another instance's /live-stream/employees sees Online correctly.
 type Hub struct {
+	onPresence func(empID string, online bool)
 	cfg     Config
 	mu      sync.RWMutex
 	conns   map[string]*ConnMeta
@@ -62,6 +63,14 @@ func NewHub(cfg Config) *Hub {
 }
 
 // SetBackend attaches an optional Redis presence mirror (nil = local-only).
+// SetPresenceListener is called (outside the hub lock) whenever a PC's control socket
+// connects or disconnects, so the web dashboard can show online/offline at once.
+func (h *Hub) SetPresenceListener(fn func(empID string, online bool)) {
+	h.mu.Lock()
+	h.onPresence = fn
+	h.mu.Unlock()
+}
+
 func (h *Hub) SetBackend(b PresenceBackend) {
 	h.backend = b
 }
@@ -79,6 +88,13 @@ func (h *Hub) Register(empID string) (gen uint64, ok bool) {
 	if !h.cfg.Enabled || empID == "" {
 		return 0, false
 	}
+	// Deferred before the unlock below, so it runs AFTER h.mu is released.
+	var notify func(string, bool)
+	defer func() {
+		if notify != nil {
+			notify(empID, true)
+		}
+	}()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, exists := h.conns[empID]; !exists && len(h.conns) >= h.cfg.MaxConnections {
@@ -90,6 +106,7 @@ func (h *Hub) Register(empID string) (gen uint64, ok bool) {
 		EmployeeID:  empID,
 		ConnectedAt: time.Now().UTC(),
 	}
+	notify = h.onPresence
 	if h.backend != nil && h.cfg.InstanceID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -135,7 +152,11 @@ func (h *Hub) Unregister(empID string, gen uint64) {
 	} else {
 		ok = false
 	}
+	fn := h.onPresence
 	h.mu.Unlock()
+	if ok && fn != nil {
+		fn(empID, false)
+	}
 	if !ok || h.backend == nil || h.cfg.InstanceID == "" {
 		return
 	}
