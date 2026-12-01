@@ -368,6 +368,9 @@ public sealed class NamedPipeHost : BackgroundService
                 // AppLocker / USB / hosts stuck after --protected-uninstall.
                 "AuthorizeTeardown" => await AuthorizeTeardownJson(doc.RootElement, ct),
                 "ApplyTeardownGate" => ApplyTeardownGateJson(doc.RootElement),
+                // Tracker in an Alpha-created Windows account asks "who am I?". The SID comes
+                // from the caller's own process token, never from the request body.
+                "MachineAutoLogin" => await MachineAutoLoginJson(pipeServer, ct),
                 _ => JsonSerializer.Serialize(new { ok = false, error = "unknown_op" }),
             };
         }
@@ -391,6 +394,24 @@ public sealed class NamedPipeHost : BackgroundService
         // The server sends the same push after a shift edit / reassignment.
         DlpSignals.RequestLogonHours();
         return JsonSerializer.Serialize(new { ok = true, queued = true });
+    }
+
+    private async Task<string> MachineAutoLoginJson(NamedPipeServerStream? pipeServer, CancellationToken ct)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows())
+            return JsonSerializer.Serialize(new { ok = false, error = "windows_only" });
+        var sid = MachineAccountWorker.PipeClientSid(pipeServer);
+        if (string.IsNullOrEmpty(sid))
+            return JsonSerializer.Serialize(new { ok = false, error = "caller_unknown" });
+        try
+        {
+            return await MachineAccountWorker.RequestLoginCodeAsync(_cfg, _httpFactory, sid, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "MachineAutoLogin failed for {Sid}", sid);
+            return JsonSerializer.Serialize(new { ok = false, error = ex.Message });
+        }
     }
 
     private async Task<string> EnsureAvSelfProtectionJson(CancellationToken ct)

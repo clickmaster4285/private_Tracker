@@ -1,0 +1,726 @@
+package handlers
+
+// PC-first registration + Windows account provisioning (migration 090).
+//
+// Flow:
+//  1. DlpService on a freshly installed PC  → POST /api/v1/machines/register   (X-Install-Key)
+//     gets its own machine token (the PC is known before any employee logs in).
+//  2. Admin on the web                      → POST /api/v1/machines/:id/assignments {employeeId}
+//     the server picks a Windows user name from the employee's name.
+//  3. DlpService every minute               → POST /api/v1/machines/self/sync  (Authorization: Machine <tok>)
+//     reports PC info (hostname, IPs, MAC, OS) + what it created; gets the account list back,
+//     then creates / disables local Windows accounts to match.
+//  4. Tracker starts inside such an account → asks DlpService over its pipe; the service
+//     (which knows the caller's real SID) calls POST /api/v1/machines/self/login-code and
+//     gets a one-time secret for the normal /auth/employee-login — no password typed.
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/alpha-ai-tracker/server/internal/dto"
+	goredis "github.com/alpha-ai-tracker/server/internal/redis"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/labstack/echo/v4"
+)
+
+// MachineHandler serves the /api/v1/machines endpoints.
+type MachineHandler struct {
+	pool       *pgxpool.Pool
+	redis      *goredis.Client
+	installKey string
+
+	// Long-poll wake-ups: machine UUID -> waiting PCs. A change for a PC (assignment,
+	// password, admin setting) wakes its open /self/wait at once instead of the next poll.
+	mu      sync.Mutex
+	waiters map[string][]chan struct{}
+
+	// Real-time push to open web PCs pages (machine_events.go).
+	events *machineEvents
+}
+
+// NewMachineHandler creates the handler. installKey empty = PC registration is turned off.
+func NewMachineHandler(pool *pgxpool.Pool, redis *goredis.Client, installKey string) *MachineHandler {
+	return &MachineHandler{pool: pool, redis: redis, installKey: strings.TrimSpace(installKey),
+		waiters: map[string][]chan struct{}{}, events: newMachineEvents()}
+}
+
+// ─── DTOs ───────────────────────────────────────────────────────────────────
+
+type machineInfoRequest struct {
+	MachineID     string   `json:"machineId"`
+	Hostname      string   `json:"hostname"`
+	IPAddresses   []string `json:"ipAddresses"`
+	MacAddress    string   `json:"macAddress"`
+	OsName        string   `json:"osName"`
+	OsVersion     string   `json:"osVersion"`
+	ClientVersion string   `json:"clientVersion"`
+}
+
+type machineAccountReport struct {
+	EmployeeID  string `json:"employeeId"`
+	WindowsUser string `json:"windowsUser"`
+	WindowsSid  string `json:"windowsSid"`
+	Status      string `json:"status"` // created | failed | removed
+	Error       string `json:"error"`
+}
+
+type machineCommandResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"` // applied | failed
+	Error  string `json:"error"`
+}
+
+type machineSyncRequest struct {
+	machineInfoRequest
+	Reports        []machineAccountReport `json:"reports"`
+	Hardware       json.RawMessage        `json:"hardware"`
+	LocalAccounts  json.RawMessage        `json:"localAccounts"`
+	CommandResults []machineCommandResult `json:"commandResults"`
+	AdminStatus    *string                `json:"adminStatus"`
+}
+
+type machineCommand struct {
+	ID       string `json:"id"`
+	Kind     string `json:"kind"`
+	User     string `json:"user"`
+	Password string `json:"password,omitempty"`
+}
+
+type machineAccount struct {
+	EmployeeID  string `json:"employeeId"`
+	Name        string `json:"name"`
+	WindowsUser string `json:"windowsUser"`
+	Present     bool   `json:"present"` // true = account must exist + be enabled; false = disable it
+}
+
+type machineAssignmentView struct {
+	EmployeeID   string    `json:"employeeId"`
+	EmployeeName string    `json:"employeeName"`
+	WindowsUser  string    `json:"windowsUser"`
+	WindowsSid   string    `json:"windowsSid"`
+	Status       string    `json:"status"`
+	LastError    string    `json:"lastError"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+type machineView struct {
+	ID            string                  `json:"id"`
+	MachineID     string                  `json:"machineId"`
+	Hostname      string                  `json:"hostname"`
+	IPAddresses   []string                `json:"ipAddresses"`
+	MacAddress    string                  `json:"macAddress"`
+	OsName        string                  `json:"osName"`
+	OsVersion     string                  `json:"osVersion"`
+	ClientVersion string                  `json:"clientVersion"`
+	Status        string                  `json:"status"`
+	Online        bool                    `json:"online"`
+	RegisteredAt  time.Time               `json:"registeredAt"`
+	LastSeenAt    time.Time               `json:"lastSeenAt"`
+	Assignments   []machineAssignmentView `json:"assignments"`
+	Hardware      json.RawMessage         `json:"hardware"`
+	LocalAccounts json.RawMessage         `json:"localAccounts"`
+	AdminAccount  string                  `json:"adminAccount"`
+	AdminProtect  bool                    `json:"adminProtect"`
+	AdminStatus   string                  `json:"adminStatus"`
+	LastPassword  *machinePasswordStatus  `json:"lastPassword"`
+}
+
+type machinePasswordStatus struct {
+	User      string    `json:"user"`
+	Status    string    `json:"status"`
+	Error     string    `json:"error"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func apiErr(c echo.Context, code int, msg string) error {
+	return c.JSON(code, dto.APIError{Code: code, Message: msg})
+}
+
+func hashToken(raw string) string {
+	h := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(h[:])
+}
+
+func clip(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func joinIPs(ips []string) string {
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip = strings.TrimSpace(ip); ip != "" && len(out) < 16 {
+			out = append(out, clip(ip, 64))
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func splitIPs(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, ",")
+}
+
+// ─── 1. PC registration (install key) ───────────────────────────────────────
+
+// Register handles POST /api/v1/machines/register. Re-registering the same machineId
+// (reinstall) rotates its token; assignments are kept.
+func (h *MachineHandler) Register(c echo.Context) error {
+	if h.installKey == "" {
+		return apiErr(c, http.StatusServiceUnavailable, "PC registration is off (MACHINE_INSTALL_KEY not set on the server)")
+	}
+	got := strings.TrimSpace(c.Request().Header.Get("X-Install-Key"))
+	if subtle.ConstantTimeCompare([]byte(got), []byte(h.installKey)) != 1 {
+		return apiErr(c, http.StatusUnauthorized, "Invalid install key")
+	}
+	var req machineInfoRequest
+	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.MachineID) == "" {
+		return apiErr(c, http.StatusBadRequest, "machineId is required")
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to generate token")
+	}
+	raw := "mach_tok_" + hex.EncodeToString(buf)
+
+	var id string
+	err := h.pool.QueryRow(c.Request().Context(), `
+		INSERT INTO machines (machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
+		                      client_version, token_hash, last_seen_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+		ON CONFLICT (machine_id) DO UPDATE SET
+			hostname = EXCLUDED.hostname, ip_addresses = EXCLUDED.ip_addresses,
+			mac_address = EXCLUDED.mac_address, os_name = EXCLUDED.os_name,
+			os_version = EXCLUDED.os_version, client_version = EXCLUDED.client_version,
+			token_hash = EXCLUDED.token_hash, last_seen_at = NOW()
+		RETURNING id`,
+		clip(req.MachineID, 255), clip(req.Hostname, 255), joinIPs(req.IPAddresses),
+		clip(req.MacAddress, 64), clip(req.OsName, 128), clip(req.OsVersion, 128),
+		clip(req.ClientVersion, 50), hashToken(raw)).Scan(&id)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to register PC: "+err.Error())
+	}
+	h.events.broadcast(id)
+	return c.JSON(http.StatusOK, map[string]string{"machineUuid": id, "machineToken": raw})
+}
+
+// MachineAuth authenticates "Authorization: Machine <token>" and stores the machine UUID.
+func (h *MachineHandler) MachineAuth(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		authz := c.Request().Header.Get("Authorization")
+		const prefix = "Machine "
+		if !strings.HasPrefix(authz, prefix) {
+			return apiErr(c, http.StatusUnauthorized, "Missing machine token")
+		}
+		var id, status string
+		err := h.pool.QueryRow(c.Request().Context(),
+			`SELECT id, status FROM machines WHERE token_hash = $1 AND token_hash <> ''`,
+			hashToken(strings.TrimSpace(authz[len(prefix):]))).Scan(&id, &status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apiErr(c, http.StatusUnauthorized, "Unknown machine token")
+		}
+		if err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Machine auth failed")
+		}
+		if status != "active" {
+			return apiErr(c, http.StatusForbidden, "This PC is disabled")
+		}
+		c.Set("machineUuid", id)
+		return next(c)
+	}
+}
+
+// ─── 2. PC sync (machine token) ─────────────────────────────────────────────
+
+// Sync handles POST /api/v1/machines/self/sync: refresh PC info, apply the PC's account
+// reports, return the accounts the PC must have.
+func (h *MachineHandler) Sync(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Get("machineUuid").(string)
+	var req machineSyncRequest
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+
+	var prevSeen time.Time
+	if err := h.pool.QueryRow(ctx, `
+		WITH prev AS (SELECT last_seen_at AS p FROM machines WHERE id = $1)
+		UPDATE machines SET
+			hostname       = COALESCE(NULLIF($2,''), hostname),
+			ip_addresses   = COALESCE(NULLIF($3,''), ip_addresses),
+			mac_address    = COALESCE(NULLIF($4,''), mac_address),
+			os_name        = COALESCE(NULLIF($5,''), os_name),
+			os_version     = COALESCE(NULLIF($6,''), os_version),
+			client_version = COALESCE(NULLIF($7,''), client_version),
+			last_seen_at   = NOW()
+		WHERE id = $1
+		RETURNING (SELECT p FROM prev)`,
+		mid, clip(req.Hostname, 255), joinIPs(req.IPAddresses), clip(req.MacAddress, 64),
+		clip(req.OsName, 128), clip(req.OsVersion, 128), clip(req.ClientVersion, 50)).Scan(&prevSeen); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to update PC info")
+	}
+
+	for _, r := range req.Reports {
+		switch r.Status {
+		case "created":
+			// Only a live assignment can become created; a removing one stays removing.
+			_, _ = h.pool.Exec(ctx, `
+				UPDATE machine_assignments SET status='created', windows_sid=$4, last_error='', updated_at=NOW()
+				WHERE machine_uuid=$1 AND employee_id=$2 AND lower(windows_user)=lower($3)
+				  AND status IN ('pending','failed','created')`,
+				mid, r.EmployeeID, r.WindowsUser, clip(r.WindowsSid, 200))
+		case "failed":
+			_, _ = h.pool.Exec(ctx, `
+				UPDATE machine_assignments SET status='failed', last_error=$4, updated_at=NOW()
+				WHERE machine_uuid=$1 AND employee_id=$2 AND lower(windows_user)=lower($3)
+				  AND status IN ('pending','failed','created')`,
+				mid, r.EmployeeID, r.WindowsUser, clip(r.Error, 500))
+		case "removed":
+			_, _ = h.pool.Exec(ctx, `
+				UPDATE machine_assignments SET status='removed', updated_at=NOW()
+				WHERE machine_uuid=$1 AND employee_id=$2 AND lower(windows_user)=lower($3)
+				  AND status <> 'removed'`,
+				mid, r.EmployeeID, r.WindowsUser)
+		}
+	}
+
+	if raw := req.Hardware; len(raw) > 2 && string(raw) != "null" {
+		_, _ = h.pool.Exec(ctx, `UPDATE machines SET hardware = $2 WHERE id = $1`, mid, []byte(raw))
+	}
+	if raw := req.LocalAccounts; len(raw) > 1 && string(raw) != "null" {
+		_, _ = h.pool.Exec(ctx, `UPDATE machines SET local_accounts = $2 WHERE id = $1`, mid, []byte(raw))
+	}
+	if req.AdminStatus != nil {
+		_, _ = h.pool.Exec(ctx, `UPDATE machines SET admin_status = $2 WHERE id = $1`, mid, clip(*req.AdminStatus, 300))
+	}
+	for _, r := range req.CommandResults {
+		if r.Status == "applied" || r.Status == "failed" {
+			_, _ = h.pool.Exec(ctx, `
+				UPDATE machine_commands SET status=$3, error=$4, secret='', updated_at=NOW()
+				WHERE id::text=$2 AND machine_uuid=$1`, mid, r.ID, r.Status, clip(r.Error, 500))
+		}
+	}
+
+	// Push to open web pages when this sync changed something or the PC came back online.
+	if len(req.Reports) > 0 || len(req.CommandResults) > 0 || req.AdminStatus != nil ||
+		(len(req.Hardware) > 2 && string(req.Hardware) != "null") ||
+		(len(req.LocalAccounts) > 1 && string(req.LocalAccounts) != "null") ||
+		time.Since(prevSeen) > 90*time.Second {
+		h.events.broadcast(mid)
+	}
+
+	rows, err := h.pool.Query(ctx, `
+		SELECT a.employee_id, e.name, a.windows_user,
+		       (a.status IN ('pending','created','failed') AND e.deleted_at IS NULL) AS present
+		FROM machine_assignments a
+		JOIN employees e ON e.employee_id = a.employee_id
+		WHERE a.machine_uuid = $1 AND a.status <> 'removed'
+		ORDER BY a.created_at`, mid)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to load accounts")
+	}
+	defer rows.Close()
+	accounts := []machineAccount{}
+	for rows.Next() {
+		var a machineAccount
+		if err := rows.Scan(&a.EmployeeID, &a.Name, &a.WindowsUser, &a.Present); err == nil {
+			accounts = append(accounts, a)
+		}
+	}
+	rows.Close()
+
+	// Hand out pending commands once; the password is wiped from the row in the same step.
+	commands := []machineCommand{}
+	crow, err := h.pool.Query(ctx, `
+		WITH c AS (
+			SELECT id, kind, target_user, secret FROM machine_commands
+			WHERE machine_uuid = $1 AND status = 'pending' ORDER BY created_at FOR UPDATE)
+		UPDATE machine_commands m SET status = 'sent', secret = '', updated_at = NOW()
+		FROM c WHERE m.id = c.id
+		RETURNING c.id::text, c.kind, c.target_user, c.secret`, mid)
+	if err == nil {
+		for crow.Next() {
+			var cmd machineCommand
+			if crow.Scan(&cmd.ID, &cmd.Kind, &cmd.User, &cmd.Password) == nil {
+				commands = append(commands, cmd)
+			}
+		}
+		crow.Close()
+	}
+
+	var adminAccount string
+	var adminProtect bool
+	_ = h.pool.QueryRow(ctx, `SELECT admin_account, admin_protect FROM machines WHERE id = $1`, mid).
+		Scan(&adminAccount, &adminProtect)
+	return c.JSON(http.StatusOK, map[string]any{
+		"accounts": accounts,
+		"commands": commands,
+		"admin":    map[string]any{"account": adminAccount, "protect": adminProtect},
+	})
+}
+
+// Wait handles POST /api/v1/machines/self/wait: held open up to 25 s and answered the
+// moment something changes for this PC, so the PC acts in about a second.
+func (h *MachineHandler) Wait(c echo.Context) error {
+	mid := c.Get("machineUuid").(string)
+	ch := make(chan struct{}, 1)
+	h.mu.Lock()
+	h.waiters[mid] = append(h.waiters[mid], ch)
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		list := h.waiters[mid]
+		for i, w := range list {
+			if w == ch {
+				h.waiters[mid] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(h.waiters[mid]) == 0 {
+			delete(h.waiters, mid)
+		}
+		h.mu.Unlock()
+	}()
+	select {
+	case <-ch:
+		return c.JSON(http.StatusOK, map[string]bool{"changed": true})
+	case <-time.After(25 * time.Second):
+		return c.JSON(http.StatusOK, map[string]bool{"changed": false})
+	case <-c.Request().Context().Done():
+		return nil
+	}
+}
+
+// notify wakes every open /self/wait of one PC.
+func (h *MachineHandler) notify(mid string) {
+	h.events.broadcast(mid)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, ch := range h.waiters[mid] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// SetAdmin handles PUT /api/v1/machines/:id/admin {account, protect}: which local account
+// the web manages, and whether the PC keeps it enabled with its profile delete-protected.
+func (h *MachineHandler) SetAdmin(c echo.Context) error {
+	var req struct {
+		Account string `json:"account"`
+		Protect bool   `json:"protect"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	req.Account = strings.TrimSpace(req.Account)
+	if req.Protect && req.Account == "" {
+		return apiErr(c, http.StatusBadRequest, "Choose the administrator account to protect")
+	}
+	tag, err := h.pool.Exec(c.Request().Context(), `
+		UPDATE machines SET admin_account=$2, admin_protect=$3, admin_status='' WHERE id=$1`,
+		c.Param("id"), clip(req.Account, 20), req.Protect)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to save: "+err.Error())
+	}
+	if tag.RowsAffected() == 0 {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	h.notify(c.Param("id"))
+	return c.JSON(http.StatusOK, map[string]string{"status": "saved"})
+}
+
+// SetPassword handles POST /api/v1/machines/:id/admin-password {user, password}. The
+// password is kept only until the PC collects it (then wiped) and is never returned.
+func (h *MachineHandler) SetPassword(c echo.Context) error {
+	var req struct {
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	req.User = strings.TrimSpace(req.User)
+	if req.User == "" {
+		return apiErr(c, http.StatusBadRequest, "Choose the account")
+	}
+	if len(req.Password) < 8 || len(req.Password) > 127 {
+		return apiErr(c, http.StatusBadRequest, "Password must be 8-127 characters")
+	}
+	ctx := c.Request().Context()
+	var exists bool
+	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id=$1)`, c.Param("id")).Scan(&exists); err != nil || !exists {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	// A newer password replaces one the PC has not collected yet.
+	_, _ = h.pool.Exec(ctx, `
+		UPDATE machine_commands SET status='failed', error='replaced by a newer password', secret='', updated_at=NOW()
+		WHERE machine_uuid=$1 AND kind='set_password' AND status='pending'`, c.Param("id"))
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_commands (machine_uuid, kind, target_user, secret)
+		VALUES ($1, 'set_password', $2, $3)`, c.Param("id"), clip(req.User, 20), req.Password); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to queue password: "+err.Error())
+	}
+	h.notify(c.Param("id"))
+	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
+}
+
+// LoginCode handles POST /api/v1/machines/self/login-code {windowsSid}. Only the
+// DlpService calls it, after reading the SID from the pipe caller's own process token.
+func (h *MachineHandler) LoginCode(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Get("machineUuid").(string)
+	var req struct {
+		WindowsSid string `json:"windowsSid"`
+	}
+	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.WindowsSid) == "" {
+		return apiErr(c, http.StatusBadRequest, "windowsSid is required")
+	}
+	var employeeID string
+	err := h.pool.QueryRow(ctx, `
+		SELECT a.employee_id FROM machine_assignments a
+		JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL
+		WHERE a.machine_uuid = $1 AND a.windows_sid = $2 AND a.status = 'created'`,
+		mid, strings.TrimSpace(req.WindowsSid)).Scan(&employeeID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apiErr(c, http.StatusNotFound, "This Windows account is not assigned to an employee")
+	}
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to look up the account")
+	}
+	if h.redis == nil {
+		return apiErr(c, http.StatusServiceUnavailable, "Redis is not connected — automatic sign-in unavailable")
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to generate code")
+	}
+	secret := hex.EncodeToString(buf)
+	if err := h.redis.StoreSecret(ctx, employeeID, secret); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to store code")
+	}
+	return c.JSON(http.StatusOK, map[string]string{"employeeId": employeeID, "secretKey": secret})
+}
+
+// ─── 3. Admin (web, JWT) ────────────────────────────────────────────────────
+
+// List handles GET /api/v1/machines.
+func (h *MachineHandler) List(c echo.Context) error {
+	ctx := c.Request().Context()
+	rows, err := h.pool.Query(ctx, `
+		SELECT id, machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
+		       client_version, status, registered_at, last_seen_at,
+		       hardware, local_accounts, admin_account, admin_protect, admin_status
+		FROM machines ORDER BY lower(hostname), registered_at`)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
+	}
+	machines := []*machineView{}
+	byID := map[string]*machineView{}
+	for rows.Next() {
+		m := &machineView{Assignments: []machineAssignmentView{}}
+		var ips string
+		var hw, accts []byte
+		if err := rows.Scan(&m.ID, &m.MachineID, &m.Hostname, &ips, &m.MacAddress, &m.OsName,
+			&m.OsVersion, &m.ClientVersion, &m.Status, &m.RegisteredAt, &m.LastSeenAt,
+			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus); err != nil {
+			rows.Close()
+			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
+		}
+		m.IPAddresses = splitIPs(ips)
+		m.Hardware, m.LocalAccounts = json.RawMessage(hw), json.RawMessage(accts)
+		m.Online = time.Since(m.LastSeenAt) < 90*time.Second
+		machines = append(machines, m)
+		byID[m.ID] = m
+	}
+	rows.Close()
+
+	prows, err := h.pool.Query(ctx, `
+		SELECT DISTINCT ON (machine_uuid) machine_uuid::text, target_user, status, error, updated_at
+		FROM machine_commands WHERE kind = 'set_password'
+		ORDER BY machine_uuid, created_at DESC`)
+	if err == nil {
+		for prows.Next() {
+			var pmid string
+			var ps machinePasswordStatus
+			if prows.Scan(&pmid, &ps.User, &ps.Status, &ps.Error, &ps.UpdatedAt) == nil {
+				if m := byID[pmid]; m != nil {
+					cp := ps
+					m.LastPassword = &cp
+				}
+			}
+		}
+		prows.Close()
+	}
+
+	arows, err := h.pool.Query(ctx, `
+		SELECT a.machine_uuid, a.employee_id, COALESCE(e.name,''), a.windows_user, a.windows_sid,
+		       CASE WHEN e.deleted_at IS NOT NULL AND a.status <> 'removed' THEN 'removing' ELSE a.status END,
+		       a.last_error, a.updated_at
+		FROM machine_assignments a
+		LEFT JOIN employees e ON e.employee_id = a.employee_id
+		WHERE a.status <> 'removed'
+		ORDER BY a.created_at`)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to list assignments")
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var mid string
+		var a machineAssignmentView
+		if err := arows.Scan(&mid, &a.EmployeeID, &a.EmployeeName, &a.WindowsUser, &a.WindowsSid,
+			&a.Status, &a.LastError, &a.UpdatedAt); err == nil {
+			if m := byID[mid]; m != nil {
+				m.Assignments = append(m.Assignments, a)
+			}
+		}
+	}
+	return c.JSON(http.StatusOK, map[string]any{"machines": machines})
+}
+
+// Assign handles POST /api/v1/machines/:id/assignments {employeeId}.
+func (h *MachineHandler) Assign(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Param("id")
+	var req struct {
+		EmployeeID string `json:"employeeId"`
+	}
+	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.EmployeeID) == "" {
+		return apiErr(c, http.StatusBadRequest, "employeeId is required")
+	}
+	var name string
+	err := h.pool.QueryRow(ctx,
+		`SELECT name FROM employees WHERE employee_id = $1 AND deleted_at IS NULL`,
+		strings.TrimSpace(req.EmployeeID)).Scan(&name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apiErr(c, http.StatusNotFound, "Employee not found")
+	}
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to load employee")
+	}
+
+	// Already assigned (or being removed) on this PC → bring it back instead of duplicating.
+	tag, err := h.pool.Exec(ctx, `
+		UPDATE machine_assignments SET status = CASE WHEN windows_sid <> '' THEN 'created' ELSE 'pending' END,
+		       updated_at = NOW()
+		WHERE machine_uuid = $1 AND employee_id = $2 AND status <> 'removed'`, mid, req.EmployeeID)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to assign: "+err.Error())
+	}
+	if tag.RowsAffected() > 0 {
+		h.notify(mid)
+		return c.JSON(http.StatusOK, map[string]string{"status": "assigned"})
+	}
+
+	user, err := h.pickWindowsUser(ctx, mid, name, req.EmployeeID)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, err.Error())
+	}
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_assignments (machine_uuid, employee_id, windows_user)
+		VALUES ($1, $2, $3)`, mid, req.EmployeeID, user); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to assign: "+err.Error())
+	}
+	h.notify(mid)
+	return c.JSON(http.StatusOK, map[string]string{"status": "assigned", "windowsUser": user})
+}
+
+// Unassign handles DELETE /api/v1/machines/:id/assignments/:employeeId. The PC disables the
+// Windows account on its next sync (profile + files are kept).
+func (h *MachineHandler) Unassign(c echo.Context) error {
+	tag, err := h.pool.Exec(c.Request().Context(), `
+		UPDATE machine_assignments
+		SET status = CASE WHEN windows_sid = '' THEN 'removed' ELSE 'removing' END, updated_at = NOW()
+		WHERE machine_uuid = $1 AND employee_id = $2 AND status <> 'removed'`,
+		c.Param("id"), c.Param("employeeId"))
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to remove: "+err.Error())
+	}
+	if tag.RowsAffected() == 0 {
+		return apiErr(c, http.StatusNotFound, "Assignment not found")
+	}
+	h.notify(c.Param("id"))
+	return c.JSON(http.StatusOK, map[string]string{"status": "removing"})
+}
+
+// Delete handles DELETE /api/v1/machines/:id (forget a PC; it must re-register).
+func (h *MachineHandler) Delete(c echo.Context) error {
+	tag, err := h.pool.Exec(c.Request().Context(), `DELETE FROM machines WHERE id = $1`, c.Param("id"))
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to delete PC")
+	}
+	if tag.RowsAffected() == 0 {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	h.events.broadcast(c.Param("id"))
+	return c.NoContent(http.StatusNoContent)
+}
+
+// ─── Windows user name from the employee's name ─────────────────────────────
+
+// windowsUserFromName follows local account rules: max 20 chars, none of "/\[]:;|=,+*?<>@,
+// no control chars, not ending in a dot or space.
+func windowsUserFromName(name, fallback string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.IsControl(r) || strings.ContainsRune(`"/\[]:;|=,+*?<>@%`, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.Join(strings.Fields(b.String()), " ")
+	if s == "" {
+		s = fallback
+	}
+	return trimUser(s, 20)
+}
+
+func trimUser(s string, max int) string {
+	r := []rune(s)
+	if len(r) > max {
+		r = r[:max]
+	}
+	return strings.TrimRight(string(r), ". ")
+}
+
+func (h *MachineHandler) pickWindowsUser(ctx context.Context, mid, name, employeeID string) (string, error) {
+	base := windowsUserFromName(name, employeeID)
+	for i := 1; i <= 50; i++ {
+		cand := base
+		if i > 1 {
+			suffix := fmt.Sprintf(" %d", i)
+			cand = trimUser(base, 20-len(suffix)) + suffix
+		}
+		var taken bool
+		if err := h.pool.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM machine_assignments
+			               WHERE machine_uuid = $1 AND lower(windows_user) = lower($2) AND status <> 'removed')`,
+			mid, cand).Scan(&taken); err != nil {
+			return "", fmt.Errorf("check windows user: %w", err)
+		}
+		if !taken {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("no free Windows user name for %q", name)
+}

@@ -328,6 +328,13 @@ public sealed class DlpConfig
         LoginReboot = flags.LoginReboot;
         LogonHours = flags.LogonHours;
 
+        // Rule-set switches (server wins only when it sends them).
+        if (flags.WebBlock is bool web) WebBlock = web;
+        if (flags.PortBlock is bool port) PortBlock = port;
+        if (flags.DeleteBlock is bool del) DeleteBlock = del;
+        if (flags.StartupBlock is bool startup) StartupBlock = startup;
+        if (flags.SingleSession is bool single) SingleSession = single;
+
         Enabled = Enabled && flags.DlpEnabled;
         AvEnforce = AvEnforce && flags.Antivirus;
         CameraGate = CameraGate && flags.CameraGate;

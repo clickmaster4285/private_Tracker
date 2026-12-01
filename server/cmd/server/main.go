@@ -437,6 +437,41 @@ func main() {
 		e.POST("/api/v1/integration/ciis/employees-changed", echo.WrapHandler(http.HandlerFunc(ciisSync.NotifyHandler)))
 	}
 
+	// PC-first registration + Windows account provisioning (migration 090).
+	// DlpService: register (install key) → sync / login-code (machine token). Web: list / assign.
+	machineHandler := handlers.NewMachineHandler(pool, redisClient, os.Getenv("MACHINE_INSTALL_KEY"))
+	if os.Getenv("MACHINE_INSTALL_KEY") == "" {
+		log.Println("[server] PC registration off (MACHINE_INSTALL_KEY not set)")
+	}
+	e.POST("/api/v1/machines/register", machineHandler.Register)
+	machineSelf := e.Group("/api/v1/machines/self", machineHandler.MachineAuth)
+	machineSelf.POST("/sync", machineHandler.Sync)
+	machineSelf.POST("/login-code", machineHandler.LoginCode)
+	machineSelf.POST("/wait", machineHandler.Wait) // long-poll: answered at once on a change
+	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
+	machinesAdmin.GET("", machineHandler.List)
+	machinesAdmin.DELETE("/:id", machineHandler.Delete)
+	machinesAdmin.POST("/:id/assignments", machineHandler.Assign)
+	machinesAdmin.DELETE("/:id/assignments/:employeeId", machineHandler.Unassign)
+	machinesAdmin.GET("/events-ticket", machineHandler.EventsTicket)
+	// Real-time WebSocket for the web PCs page (one-time ticket from events-ticket).
+	e.GET("/api/v1/machines/events", machineHandler.Events)
+	machinesAdmin.PUT("/:id/admin", machineHandler.SetAdmin)
+	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
+
+	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
+	// the effective set is laid over each device's policy pull.
+	ruleSetHandler := handlers.NewRuleSetHandler(pool, dlpService)
+	dlpService.SetRuleSetOverlay(ruleSetHandler.Overlay)
+	ruleSets := e.Group("/api/v1/dlp", appMiddleware.JWTAuth(authService))
+	ruleSets.GET("/rule-sets", ruleSetHandler.List)
+	ruleSets.POST("/rule-sets", ruleSetHandler.Create)
+	ruleSets.PUT("/rule-sets/:id", ruleSetHandler.Update)
+	ruleSets.DELETE("/rule-sets/:id", ruleSetHandler.Delete)
+	ruleSets.GET("/rule-set-assignments", ruleSetHandler.Assignments)
+	ruleSets.PUT("/rule-set-assignments/employee/:employeeId", ruleSetHandler.AssignEmployee)
+	ruleSets.PUT("/rule-set-assignments/machine/:id", ruleSetHandler.AssignMachine)
+
 	// ────────────────
 	// Graceful Shutdown
 	// ────────────────

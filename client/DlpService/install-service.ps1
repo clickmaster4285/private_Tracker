@@ -148,6 +148,14 @@ $defaults = [ordered]@{
     "ALPHA_DLP_WATCHDOG"           = (Read-EnvKey $clientEnvPath "ALPHA_DLP_WATCHDOG" "true")
     "ALPHA_DLP_WATCHDOG_POLL_SEC"  = (Read-EnvKey $clientEnvPath "ALPHA_DLP_WATCHDOG_POLL_SEC" "8")
     "ALPHA_DLP_PIPE_NAME"          = $PipeName
+    # PC registration (MachineAccountWorker) — must equal server MACHINE_INSTALL_KEY.
+    "ALPHA_MACHINE_INSTALL_KEY"    = (Read-EnvKey $clientEnvPath "ALPHA_MACHINE_INSTALL_KEY" "")
+    "ALPHA_MACHINE_SYNC_SEC"       = (Read-EnvKey $clientEnvPath "ALPHA_MACHINE_SYNC_SEC" "60")
+    "ALPHA_DLP_PRODUCTION_PROFILE" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_PRODUCTION_PROFILE" "true")
+    "ALPHA_DLP_SINGLE_SESSION" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_SINGLE_SESSION" "true")
+    "ALPHA_DLP_SWITCH_IMMEDIATE" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_SWITCH_IMMEDIATE" "true")
+    "ALPHA_DLP_LOGON_HOURS" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_LOGON_HOURS" "true")
+    "ALPHA_DLP_CAMERA_GATE" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_CAMERA_GATE" "true")
     "ALPHA_UPDATE_ENABLED"            = (Read-EnvKey $clientEnvPath "ALPHA_UPDATE_ENABLED" "true")
     "ALPHA_UPDATE_AUTO_INSTALL"       = (Read-EnvKey $clientEnvPath "ALPHA_UPDATE_AUTO_INSTALL" "true")
     "ALPHA_UPDATE_CHECK_INTERVAL_SEC" = (Read-EnvKey $clientEnvPath "ALPHA_UPDATE_CHECK_INTERVAL_SEC" "60")

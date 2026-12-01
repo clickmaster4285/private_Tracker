@@ -418,6 +418,136 @@ export const ciisSyncApi = {
   status: () => request<CiisSyncStatus>('/integration/ciis/status'),
 };
 
+// ─── PCs (machines registered by the DlpService at install) ──────────────────
+
+export type MachineAssignmentStatus = 'pending' | 'created' | 'failed' | 'removing';
+
+export interface MachineAssignment {
+  employeeId: string;
+  employeeName: string;
+  windowsUser: string;
+  windowsSid: string;
+  status: MachineAssignmentStatus;
+  lastError: string;
+  updatedAt: string;
+}
+
+export interface Machine {
+  id: string;
+  machineId: string;
+  hostname: string;
+  ipAddresses: string[];
+  macAddress: string;
+  osName: string;
+  osVersion: string;
+  clientVersion: string;
+  status: 'active' | 'disabled';
+  online: boolean;
+  registeredAt: string;
+  lastSeenAt: string;
+  assignments: MachineAssignment[];
+  hardware: MachineHardware;
+  localAccounts: MachineLocalAccount[];
+  adminAccount: string;
+  adminProtect: boolean;
+  adminStatus: string;
+  lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+}
+
+export interface MachineHardware {
+  manufacturer?: string;
+  model?: string;
+  serial?: string;
+  cpu?: string;
+  cores?: number;
+  ramMb?: number;
+  diskGb?: number;
+  diskFreeGb?: number;
+  os?: string;
+  osBuild?: string;
+}
+
+export interface MachineLocalAccount {
+  name: string;
+  sid: string;
+  enabled: boolean;
+  isAdmin: boolean;
+  isBuiltinAdmin: boolean;
+  alphaManaged: boolean;
+  profilePath: string;
+  lastUse: string;
+}
+
+// ─── DLP rule sets (per employee / per PC; nothing blocked by default) ─────────
+
+export interface RuleSetApp {
+  path: string;
+  publisher: string;
+  product: string;
+  sha256: string;
+}
+
+export interface RuleSet {
+  id: number;
+  name: string;
+  description: string;
+  switches: Record<string, boolean>;
+  allowHosts: string[];
+  allowApps: RuleSetApp[];
+  employeeCount: number;
+  machineCount: number;
+  updatedAt: string;
+}
+
+export type RuleSetInput = Pick<RuleSet, 'name' | 'description' | 'switches' | 'allowHosts' | 'allowApps'>;
+
+export interface RuleSetAssignments {
+  employees: { employeeId: string; name: string; department: string; ruleSetId: number | null }[];
+  machines: { id: string; hostname: string; ipAddresses: string; ruleSetId: number | null }[];
+}
+
+export const ruleSetsApi = {
+  list: () => request<{ ruleSets: RuleSet[]; switchKeys: string[] }>('/dlp/rule-sets'),
+  create: (body: RuleSetInput) => request<{ id: number }>('/dlp/rule-sets', { method: 'POST', body }),
+  update: (id: number, body: RuleSetInput) =>
+    request<{ status: string }>('/dlp/rule-sets/' + id, { method: 'PUT', body }),
+  remove: (id: number) => request<void>('/dlp/rule-sets/' + id, { method: 'DELETE' }),
+  assignments: () => request<RuleSetAssignments>('/dlp/rule-set-assignments'),
+  assignEmployee: (employeeId: string, ruleSetId: number | null) =>
+    request<{ status: string }>('/dlp/rule-set-assignments/employee/' + encodeURIComponent(employeeId), {
+      method: 'PUT',
+      body: { ruleSetId },
+    }),
+  assignMachine: (machineId: string, ruleSetId: number | null) =>
+    request<{ status: string }>('/dlp/rule-set-assignments/machine/' + machineId, {
+      method: 'PUT',
+      body: { ruleSetId },
+    }),
+};
+
+export const machinesApi = {
+  list: () => request<{ machines: Machine[] }>('/machines'),
+  assign: (machineId: string, employeeId: string) =>
+    request<{ status: string; windowsUser?: string }>('/machines/' + machineId + '/assignments', {
+      method: 'POST',
+      body: { employeeId },
+    }),
+  unassign: (machineId: string, employeeId: string) =>
+    request<{ status: string }>('/machines/' + machineId + '/assignments/' + encodeURIComponent(employeeId), {
+      method: 'DELETE',
+    }),
+  remove: (machineId: string) =>
+    request<void>('/machines/' + machineId, { method: 'DELETE' }),
+  eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
+  setAdmin: (machineId: string, account: string, protect: boolean) =>
+    request<{ status: string }>('/machines/' + machineId + '/admin', { method: 'PUT', body: { account, protect } }),
+  setPassword: (machineId: string, user: string, password: string) =>
+    request<{ status: string }>('/machines/' + machineId + '/admin-password', {
+      method: 'POST',
+      body: { user, password },
+    }),
+};
+
 export const employeesApi = {
   list: (params?: { page?: number; perPage?: number; search?: string; department?: string; role?: string; status?: string }) =>
     request<EmployeeListResponse>('/employees', { params: params as Record<string, string | number | undefined> }),

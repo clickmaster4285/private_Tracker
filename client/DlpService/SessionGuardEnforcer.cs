@@ -261,6 +261,23 @@ internal static class SessionGuardEnforcer
 
     // ── WTS ────────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Sign out every Windows session (active or disconnected) of one local user. Used when
+    /// an employee is removed from a PC (MachineAccountWorker). Returns sessions signed out.
+    /// </summary>
+    internal static int LogoffUser(string userName)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(userName)) return 0;
+        var n = 0;
+        foreach (var s in Enumerate())
+        {
+            if (string.Equals(s.User, userName, StringComparison.OrdinalIgnoreCase) &&
+                WTSLogoffSession(IntPtr.Zero, s.Id, false))
+                n++;
+        }
+        return n;
+    }
+
     private static List<SessionInfo> Enumerate()
     {
         var list = new List<SessionInfo>();

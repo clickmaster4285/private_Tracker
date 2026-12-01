@@ -42,6 +42,19 @@ type DlpService struct {
 	// policyNotifier is called after every successful Publish (e.g. presence hub
 	// broadcast "policy_changed" so connected PCs pull immediately). Optional.
 	policyNotifier func() int
+	// ruleSetOverlay lays the per-employee / per-PC rule set (migration 091) over the bundle
+	// pulled by one device. Returns the new bundle and true when a set applied. Optional.
+	ruleSetOverlay func(ctx context.Context, employeeID, machineID string, bundle json.RawMessage) (json.RawMessage, bool, error)
+}
+
+// SetRuleSetOverlay attaches the per-device rule-set overlay (nil = org-wide policy only).
+func (s *DlpService) SetRuleSetOverlay(fn func(ctx context.Context, employeeID, machineID string, bundle json.RawMessage) (json.RawMessage, bool, error)) {
+	s.ruleSetOverlay = fn
+}
+
+// PublishNow publishes a new policy version so every PC re-pulls (rule-set edits).
+func (s *DlpService) PublishNow(ctx context.Context, userID string) {
+	s.publishAfterDraftMutation(ctx, userID)
 }
 
 // SetPolicyNotifier attaches the post-publish push (nil = poll-only, previous behaviour).
@@ -1087,6 +1100,15 @@ func (s *DlpService) PullPolicy(ctx context.Context, sinceVersion int64, employe
 			// The published hash covers the global snapshot only. Clients verify the
 			// exact bytes they receive, so a per-device overlay needs its own digest —
 			// otherwise every scoped device rejects every policy ("SHA-256 mismatch").
+			sum := sha256.Sum256(bundle)
+			hash = "sha256:" + hex.EncodeToString(sum[:])
+		}
+	}
+	if s.ruleSetOverlay != nil && employeeID != "" {
+		if over, applied, oErr := s.ruleSetOverlay(ctx, employeeID, machineID, bundle); oErr != nil {
+			log.Printf("[dlp] rule-set overlay for %s failed (org policy used): %v", employeeID, oErr)
+		} else if applied {
+			bundle = over
 			sum := sha256.Sum256(bundle)
 			hash = "sha256:" + hex.EncodeToString(sum[:])
 		}

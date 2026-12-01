@@ -1,0 +1,667 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Win32;
+
+namespace AlphaAITracker.Service;
+
+/// <summary>
+/// PC-first registration + Windows account provisioning (server migration 090).
+///
+/// 1. First start: registers this PC with the server (POST /api/v1/machines/register, header
+///    X-Install-Key = ALPHA_MACHINE_INSTALL_KEY) and keeps its own machine token in
+///    %ProgramData%\…\dlp\machine.auth (SYSTEM + Administrators only). The PC no longer needs
+///    an employee login before the server knows it.
+/// 2. Every ALPHA_MACHINE_SYNC_SEC (default 60 s): sends hostname / IP addresses / MAC / OS and
+///    the result of the last round, receives the accounts this PC must have, and makes the
+///    local Windows accounts match:
+///      present → create a standard, passwordless local account named after the employee
+///                (or re-enable one Alpha created before), report its SID;
+///      absent  → disable the account (profile and files are kept).
+///    Only accounts whose comment carries <see cref="ManagedMarker"/> are ever touched; an
+///    existing account with the same name that Alpha did not create is reported as failed.
+/// 3. <see cref="RequestLoginCodeAsync"/> (pipe op "MachineAutoLogin"): exchanges the pipe
+///    caller's real SID for a one-time employee-login secret.
+/// </summary>
+public sealed class MachineAccountWorker : BackgroundService
+{
+    internal const string ManagedMarker = "AlphaAI-managed";
+
+    private readonly DlpConfig _cfg;
+    private readonly IHttpClientFactory _httpFactory;
+    private readonly ILogger<MachineAccountWorker> _logger;
+    private readonly List<AccountReport> _pendingReports = new();
+    private bool _loggedOff;
+
+    public MachineAccountWorker(DlpConfig cfg, IHttpClientFactory httpFactory, ILogger<MachineAccountWorker> logger)
+    {
+        _cfg = cfg;
+        _httpFactory = httpFactory;
+        _logger = logger;
+    }
+
+    // ─── State file ─────────────────────────────────────────────────────────
+
+    private sealed record MachineAuth(string ServerUrl, string MachineId, string Token);
+
+    private static string AuthPath(DlpConfig cfg) => Path.Combine(cfg.DataDir, "machine.auth");
+
+    private static MachineAuth? LoadAuth(DlpConfig cfg)
+    {
+        try
+        {
+            var p = AuthPath(cfg);
+            if (!File.Exists(p)) return null;
+            return JsonSerializer.Deserialize<MachineAuth>(File.ReadAllText(p));
+        }
+        catch { return null; }
+    }
+
+    private static void SaveAuth(DlpConfig cfg, MachineAuth auth)
+    {
+        Directory.CreateDirectory(cfg.DataDir);
+        var p = AuthPath(cfg);
+        File.WriteAllText(p, JsonSerializer.Serialize(auth));
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var fi = new FileInfo(p);
+            var sec = new FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+            fi.SetAccessControl(sec);
+        }
+        catch { /* best effort: DataDir is already locked down */ }
+    }
+
+    private static string ServerUrl(DlpConfig cfg)
+    {
+        var env = ServerUrlNormalizer.Normalize(Environment.GetEnvironmentVariable("ALPHA_SERVER_URL"));
+        return string.IsNullOrWhiteSpace(env) ? cfg.ServerUrl : env;
+    }
+
+    private static string MachineId()
+    {
+        try
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+            if (k?.GetValue("MachineGuid") is string g && g.Length > 0) return "win-" + g.ToLowerInvariant();
+        }
+        catch { /* fall through */ }
+        return "win-host-" + Environment.MachineName.ToLowerInvariant();
+    }
+
+    // ─── Worker loop ────────────────────────────────────────────────────────
+
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            _logger.LogInformation("MachineAccountWorker parked (Windows only)");
+            return;
+        }
+        var installKey = (Environment.GetEnvironmentVariable("ALPHA_MACHINE_INSTALL_KEY") ?? "").Trim();
+        // Fallback poll when the long-poll is unavailable (older server / network error).
+        var everySec = int.TryParse(Environment.GetEnvironmentVariable("ALPHA_MACHINE_SYNC_SEC"), out var s) && s >= 5 ? s : 30;
+
+        try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch { return; }
+
+        while (!ct.IsCancellationRequested)
+        {
+            var waited = false;
+            try
+            {
+                var auth = LoadAuth(_cfg);
+                var url = ServerUrl(_cfg);
+                if (string.IsNullOrWhiteSpace(url))
+                {
+                    LogOnce("MachineAccountWorker waiting: ALPHA_SERVER_URL is not set");
+                }
+                else if (auth == null || !string.Equals(auth.ServerUrl, url, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (installKey.Length == 0)
+                        LogOnce("PC registration off: ALPHA_MACHINE_INSTALL_KEY is not set");
+                    else if (await RegisterAsync(url, installKey, ct))
+                        continue; // sync right away
+                }
+                else if (await SyncAsync(auth, ct))
+                {
+                    // Long-poll: returns at once when the web changes something for this PC,
+                    // else after ~25 s — the loop then syncs again (heartbeat).
+                    waited = await WaitForChangeAsync(auth, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Machine sync failed");
+            }
+            if (!waited)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(everySec), ct); } catch { break; }
+            }
+        }
+    }
+
+    private void LogOnce(string msg)
+    {
+        if (_loggedOff) return;
+        _loggedOff = true;
+        _logger.LogInformation("{Msg}", msg);
+    }
+
+    private async Task<bool> RegisterAsync(string url, string installKey, CancellationToken ct)
+    {
+        var client = _httpFactory.CreateClient("dlp");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/v1/machines/register")
+        {
+            Content = JsonContent.Create(CollectInfo()),
+        };
+        req.Headers.Add("X-Install-Key", installKey);
+        using var resp = await client.SendAsync(req, ct);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            _logger.LogWarning("PC registration failed ({Code}): {Body}", (int)resp.StatusCode, body);
+            return false;
+        }
+        using var doc = JsonDocument.Parse(body);
+        var token = doc.RootElement.GetProperty("machineToken").GetString() ?? "";
+        SaveAuth(_cfg, new MachineAuth(url, MachineId(), token));
+        _logger.LogInformation("PC registered with {Url} as {MachineId}", url, MachineId());
+        _loggedOff = false;
+        _lastHardwareJson = _lastAccountsJson = null; // send full details on first sync
+        return true;
+    }
+
+    private async Task<bool> WaitForChangeAsync(MachineAuth auth, CancellationToken ct)
+    {
+        try
+        {
+            var client = _httpFactory.CreateClient("dlp");
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/wait");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(40));
+            using var resp = await client.SendAsync(req, cts.Token);
+            return resp.IsSuccessStatusCode; // older server (404) → fall back to polling
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return true; // our own 40 s cap — just sync again
+        }
+        catch (HttpRequestException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>One round: report → receive accounts/commands/admin → apply → report results.</summary>
+    private async Task<bool> SyncAsync(MachineAuth auth, CancellationToken ct)
+    {
+        var info = CollectInfo();
+
+        // Hardware rarely changes (hourly); local accounts are sent whenever they differ.
+        string? hardwareJson = null;
+        if (_lastHardwareJson == null || DateTimeOffset.UtcNow - _hardwareAt > TimeSpan.FromHours(1))
+        {
+            hardwareJson = JsonSerializer.Serialize(MachineInventory.Hardware());
+            _hardwareAt = DateTimeOffset.UtcNow;
+            if (hardwareJson == _lastHardwareJson) hardwareJson = null;
+        }
+        var accountsJson = JsonSerializer.Serialize(MachineInventory.LocalAccounts(ManagedMarker));
+        var sendAccounts = accountsJson != _lastAccountsJson;
+
+        var resp = await PostSyncAsync(auth, new
+        {
+            info.MachineId, info.Hostname, info.IpAddresses, info.MacAddress,
+            info.OsName, info.OsVersion, info.ClientVersion,
+            reports = TakeReports(),
+            commandResults = TakeResults(),
+            hardware = hardwareJson is null ? null : JsonDocument.Parse(hardwareJson).RootElement as object,
+            localAccounts = sendAccounts ? JsonDocument.Parse(accountsJson).RootElement as object : null,
+            adminStatus = _adminStatusToSend,
+        }, ct);
+        if (resp is null) return false;
+        if (hardwareJson != null) _lastHardwareJson = hardwareJson;
+        if (sendAccounts) _lastAccountsJson = accountsJson;
+        _adminStatusToSend = null;
+
+        var changed = false;
+
+        // 1. Employee accounts.
+        foreach (var a in resp.Accounts ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(a.WindowsUser)) continue;
+            AddReport(a.Present ? EnsureAccount(a) : DisableAccount(a));
+            changed = true;
+        }
+
+        // Show the new / removed account on the sign-in screen without anyone signing in.
+        if (_signInListChanged)
+        {
+            _signInListChanged = false;
+            _logger.LogInformation("Sign-in screen: {Result}", MachineInventory.RefreshSignInScreen());
+        }
+
+        // 2. One-shot commands (administrator password from the web).
+        foreach (var cmd in resp.Commands ?? [])
+        {
+            string status = "applied", error = "";
+            if (cmd.Kind == "set_password")
+            {
+                var err = MachineInventory.SetPassword(cmd.User, cmd.Password ?? "");
+                if (err != null) { status = "failed"; error = err; }
+                _logger.LogInformation("Password for '{User}' set from the web: {Status}", cmd.User, status);
+            }
+            else
+            {
+                status = "failed"; error = "unknown command";
+            }
+            lock (_pendingResults) _pendingResults.Add(new CommandResult(cmd.Id, status, error));
+            changed = true;
+        }
+
+        // 3. Managed administrator: keep it enabled, an admin, and its profile undeletable.
+        var adminStatus = resp.Admin is { Protect: true, Account.Length: > 0 }
+            ? MachineInventory.ProtectAdmin(resp.Admin.Account)
+            : MachineInventory.UnprotectAll();
+        if (adminStatus != _lastAdminStatus)
+        {
+            _lastAdminStatus = adminStatus;
+            _adminStatusToSend = adminStatus;
+            changed = true;
+        }
+
+        if (changed)
+        {
+            // Report results now and refresh the account list (it just changed).
+            var accounts2 = JsonSerializer.Serialize(MachineInventory.LocalAccounts(ManagedMarker));
+            var again = await PostSyncAsync(auth, new
+            {
+                reports = TakeReports(),
+                commandResults = TakeResults(),
+                localAccounts = accounts2 != _lastAccountsJson ? JsonDocument.Parse(accounts2).RootElement as object : null,
+                adminStatus = _adminStatusToSend,
+            }, ct);
+            if (again != null)
+            {
+                _lastAccountsJson = accounts2;
+                _adminStatusToSend = null;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>POST /self/sync. Null on failure (reports are put back for the next round).</summary>
+    private async Task<SyncResponse?> PostSyncAsync(MachineAuth auth, object payload, CancellationToken ct)
+    {
+        var client = _httpFactory.CreateClient("dlp");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/sync")
+        {
+            Content = JsonContent.Create(payload),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+        using var resp = await client.SendAsync(req, ct);
+        var body = await resp.Content.ReadAsStringAsync(ct);
+        if ((int)resp.StatusCode == 401)
+        {
+            // Token unknown (PC deleted on the web, or DB reset) → register again.
+            _logger.LogWarning("Machine token rejected — re-registering this PC");
+            try { File.Delete(AuthPath(_cfg)); } catch { /* ignore */ }
+            RestoreInFlight();
+            return null;
+        }
+        if (!resp.IsSuccessStatusCode)
+        {
+            _logger.LogWarning("Machine sync failed ({Code}): {Body}", (int)resp.StatusCode, body);
+            RestoreInFlight();
+            return null;
+        }
+        _inFlightReports.Clear();
+        _inFlightResults.Clear();
+        return JsonSerializer.Deserialize<SyncResponse>(body, JsonOpts);
+    }
+
+    private readonly List<CommandResult> _pendingResults = new();
+    private readonly List<AccountReport> _inFlightReports = new();
+    private readonly List<CommandResult> _inFlightResults = new();
+    private string? _lastHardwareJson;
+    private string? _lastAccountsJson;
+    private DateTimeOffset _hardwareAt;
+    private string? _lastAdminStatus;
+    private string? _adminStatusToSend;
+    private bool _signInListChanged;
+
+    private void AddReport(AccountReport r)
+    {
+        lock (_pendingReports) _pendingReports.Add(r);
+    }
+
+    private AccountReport[] TakeReports()
+    {
+        lock (_pendingReports)
+        {
+            var arr = _pendingReports.ToArray();
+            _pendingReports.Clear();
+            _inFlightReports.AddRange(arr);
+            return arr;
+        }
+    }
+
+    private CommandResult[] TakeResults()
+    {
+        lock (_pendingResults)
+        {
+            var arr = _pendingResults.ToArray();
+            _pendingResults.Clear();
+            _inFlightResults.AddRange(arr);
+            return arr;
+        }
+    }
+
+    private void RestoreInFlight()
+    {
+        lock (_pendingReports) _pendingReports.InsertRange(0, _inFlightReports);
+        lock (_pendingResults) _pendingResults.InsertRange(0, _inFlightResults);
+        _inFlightReports.Clear();
+        _inFlightResults.Clear();
+    }
+
+    // ─── Login code for the pipe ────────────────────────────────────────────
+
+    /// <summary>Exchange a verified Windows SID for a one-time employee-login secret.</summary>
+    internal static async Task<string> RequestLoginCodeAsync(
+        DlpConfig cfg, IHttpClientFactory httpFactory, string windowsSid, CancellationToken ct)
+    {
+        var auth = LoadAuth(cfg);
+        if (auth == null)
+            return JsonSerializer.Serialize(new { ok = false, error = "pc_not_registered" });
+        var client = httpFactory.CreateClient("dlp");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/login-code")
+        {
+            Content = JsonContent.Create(new { windowsSid }),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(10));
+        using var resp = await client.SendAsync(req, cts.Token);
+        var body = await resp.Content.ReadAsStringAsync(cts.Token);
+        if (!resp.IsSuccessStatusCode)
+        {
+            string msg = $"server_{(int)resp.StatusCode}";
+            try { msg = JsonDocument.Parse(body).RootElement.GetProperty("message").GetString() ?? msg; } catch { }
+            return JsonSerializer.Serialize(new { ok = false, error = msg, status = (int)resp.StatusCode });
+        }
+        using var doc = JsonDocument.Parse(body);
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            employeeId = doc.RootElement.GetProperty("employeeId").GetString(),
+            secretKey = doc.RootElement.GetProperty("secretKey").GetString(),
+        });
+    }
+
+    /// <summary>SID of the process on the other end of the pipe (from its own token — cannot be faked).</summary>
+    internal static string? PipeClientSid(System.IO.Pipes.NamedPipeServerStream pipe)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out var pid)) return null;
+        var hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) return null;
+        try
+        {
+            if (!OpenProcessToken(hProc, TOKEN_QUERY, out var hTok)) return null;
+            try
+            {
+                using var id = new WindowsIdentity(hTok);
+                return id.User?.Value;
+            }
+            finally { CloseHandle(hTok); }
+        }
+        finally { CloseHandle(hProc); }
+    }
+
+    // ─── PC info ────────────────────────────────────────────────────────────
+
+    private static MachineInfo CollectInfo()
+    {
+        var ips = new List<string>();
+        var mac = "";
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+                var desc = nic.Description.ToLowerInvariant();
+                if (desc.Contains("virtual") || desc.Contains("hyper-v") || desc.Contains("vmware") ||
+                    desc.Contains("virtualbox") || desc.Contains("wsl") || desc.Contains("docker")) continue;
+                var props = nic.GetIPProperties();
+                var v4 = props.UnicastAddresses
+                    .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork)
+                    .Select(u => u.Address.ToString())
+                    .Where(a => !a.StartsWith("169.254."))
+                    .ToList();
+                if (v4.Count == 0) continue;
+                ips.AddRange(v4);
+                if (mac.Length == 0)
+                {
+                    var b = nic.GetPhysicalAddress().GetAddressBytes();
+                    if (b.Length > 0) mac = string.Join(":", b.Select(x => x.ToString("X2")));
+                }
+            }
+        }
+        catch { /* best effort */ }
+
+        return new MachineInfo(
+            MachineId(),
+            Environment.MachineName,
+            ips.Distinct().ToArray(),
+            mac,
+            RuntimeInformation.OSDescription,
+            Environment.OSVersion.Version.ToString(),
+            typeof(MachineAccountWorker).Assembly.GetName().Version?.ToString() ?? "");
+    }
+
+    // ─── Local Windows accounts (netapi32) ──────────────────────────────────
+
+    private AccountReport EnsureAccount(ServerAccount a)
+    {
+        var name = a.WindowsUser.Trim();
+        var comment = $"{ManagedMarker}:{a.EmployeeId}";
+        try
+        {
+            var existing = GetUser(name);
+            if (existing == null)
+            {
+                var ui = new USER_INFO_1
+                {
+                    usri1_name = name,
+                    usri1_password = null,
+                    usri1_priv = USER_PRIV_USER,
+                    usri1_comment = comment,
+                    usri1_flags = UF_SCRIPT | UF_PASSWD_NOTREQD | UF_DONT_EXPIRE_PASSWD,
+                };
+                var rc = NetUserAdd(null, 1, ref ui, out _);
+                if (rc != 0)
+                    return Fail(a, $"Could not create Windows account '{name}' (error {rc})");
+                _logger.LogInformation("Created Windows account '{User}' for {Employee}", name, a.EmployeeId);
+                _signInListChanged = true;
+            }
+            else
+            {
+                if (existing.Value.comment?.StartsWith(ManagedMarker, StringComparison.Ordinal) != true)
+                    return Fail(a, $"A Windows account named '{name}' already exists and was not created by Alpha");
+                if ((existing.Value.flags & UF_ACCOUNTDISABLE) != 0)
+                {
+                    SetFlags(name, existing.Value.flags & ~UF_ACCOUNTDISABLE);
+                    _logger.LogInformation("Re-enabled Windows account '{User}'", name);
+                    _signInListChanged = true;
+                }
+            }
+
+            SetFullName(name, string.IsNullOrWhiteSpace(a.Name) ? name : a.Name.Trim());
+            AddToUsersGroup(name);
+            var sid = new NTAccount(Environment.MachineName, name).Translate(typeof(SecurityIdentifier)).Value;
+            return new AccountReport(a.EmployeeId, name, sid, "created", "");
+        }
+        catch (Exception ex)
+        {
+            return Fail(a, ex.Message);
+        }
+    }
+
+    private AccountReport DisableAccount(ServerAccount a)
+    {
+        var name = a.WindowsUser.Trim();
+        try
+        {
+            var existing = GetUser(name);
+            if (existing != null && existing.Value.comment?.StartsWith(ManagedMarker, StringComparison.Ordinal) == true &&
+                (existing.Value.flags & UF_ACCOUNTDISABLE) == 0)
+            {
+                var signedOut = SessionGuardEnforcer.LogoffUser(name);
+                if (signedOut > 0)
+                    _logger.LogInformation("Signed out {N} session(s) of '{User}' before disabling it", signedOut, name);
+                SetFlags(name, existing.Value.flags | UF_ACCOUNTDISABLE);
+                _logger.LogInformation("Disabled Windows account '{User}' ({Employee} removed from this PC)", name, a.EmployeeId);
+                _signInListChanged = true;
+            }
+            return new AccountReport(a.EmployeeId, name, "", "removed", "");
+        }
+        catch (Exception ex)
+        {
+            return Fail(a, ex.Message);
+        }
+    }
+
+    private AccountReport Fail(ServerAccount a, string error)
+    {
+        _logger.LogWarning("Windows account for {Employee}: {Error}", a.EmployeeId, error);
+        return new AccountReport(a.EmployeeId, a.WindowsUser, "", "failed", error);
+    }
+
+    private static (string? comment, uint flags)? GetUser(string name)
+    {
+        var rc = NetUserGetInfo(null, name, 1, out var buf);
+        if (rc == NERR_UserNotFound) return null;
+        if (rc != 0) throw new InvalidOperationException($"NetUserGetInfo '{name}' failed (error {rc})");
+        try
+        {
+            var ui = Marshal.PtrToStructure<USER_INFO_1>(buf);
+            return (ui.usri1_comment, ui.usri1_flags);
+        }
+        finally { NetApiBufferFree(buf); }
+    }
+
+    private static void SetFlags(string name, uint flags)
+    {
+        var info = new USER_INFO_1008 { usri1008_flags = flags };
+        var rc = NetUserSetInfo(null, name, 1008, ref info, out _);
+        if (rc != 0) throw new InvalidOperationException($"Could not change account flags (error {rc})");
+    }
+
+    private static void SetFullName(string name, string fullName)
+    {
+        var info = new USER_INFO_1011 { usri1011_full_name = fullName };
+        _ = NetUserSetInfo(null, name, 1011, ref info, out _);
+    }
+
+    private static void AddToUsersGroup(string name)
+    {
+        var group = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null)
+            .Translate(typeof(NTAccount)).Value;
+        var slash = group.LastIndexOf('\\');
+        if (slash >= 0) group = group[(slash + 1)..];
+        var member = new LOCALGROUP_MEMBERS_INFO_3 { lgrmi3_domainandname = $"{Environment.MachineName}\\{name}" };
+        var rc = NetLocalGroupAddMembers(null, group, 3, ref member, 1);
+        if (rc != 0 && rc != ERROR_MEMBER_IN_ALIAS)
+            throw new InvalidOperationException($"Could not add '{name}' to {group} (error {rc})");
+    }
+
+    // ─── DTOs ───────────────────────────────────────────────────────────────
+
+    private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
+
+    private sealed record MachineInfo(string MachineId, string Hostname, string[] IpAddresses,
+        string MacAddress, string OsName, string OsVersion, string ClientVersion);
+    private sealed record ServerAccount(string EmployeeId, string Name, string WindowsUser, bool Present);
+    private sealed record ServerCommand(string Id, string Kind, string User, string? Password);
+    private sealed record AdminSetting(string Account, bool Protect);
+    private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin);
+    private sealed record CommandResult(string id, string status, string error);
+    private sealed record AccountReport(string employeeId, string windowsUser, string windowsSid, string status, string error);
+
+    // ─── P/Invoke ───────────────────────────────────────────────────────────
+
+    private const uint USER_PRIV_USER = 1;
+    private const uint UF_SCRIPT = 0x0001;
+    private const uint UF_ACCOUNTDISABLE = 0x0002;
+    private const uint UF_PASSWD_NOTREQD = 0x0020;
+    private const uint UF_DONT_EXPIRE_PASSWD = 0x10000;
+    private const int NERR_UserNotFound = 2221;
+    private const int ERROR_MEMBER_IN_ALIAS = 1378;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_QUERY = 0x0008;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct USER_INFO_1
+    {
+        public string usri1_name;
+        public string? usri1_password;
+        public uint usri1_password_age;
+        public uint usri1_priv;
+        public string? usri1_home_dir;
+        public string? usri1_comment;
+        public uint usri1_flags;
+        public string? usri1_script_path;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct USER_INFO_1008 { public uint usri1008_flags; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct USER_INFO_1011 { public string usri1011_full_name; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct LOCALGROUP_MEMBERS_INFO_3 { public string lgrmi3_domainandname; }
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserAdd(string? server, int level, ref USER_INFO_1 buf, out int parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserGetInfo(string? server, string user, int level, out IntPtr buf);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserSetInfo(string? server, string user, int level, ref USER_INFO_1008 buf, out int parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserSetInfo(string? server, string user, int level, ref USER_INFO_1011 buf, out int parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetLocalGroupAddMembers(string? server, string group, int level, ref LOCALGROUP_MEMBERS_INFO_3 buf, int count);
+
+    [DllImport("netapi32.dll")]
+    private static extern int NetApiBufferFree(IntPtr buf);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint clientProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr h);
+}

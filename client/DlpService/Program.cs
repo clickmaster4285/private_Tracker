@@ -68,6 +68,8 @@ builder.Services.AddHostedService<SessionSwitchWorker>();
 builder.Services.AddHostedService<LogonHoursWorker>();
 builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
+// PC-first registration + per-employee Windows accounts (server /api/v1/machines).
+builder.Services.AddHostedService<MachineAccountWorker>();
 
 var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("DlpService");

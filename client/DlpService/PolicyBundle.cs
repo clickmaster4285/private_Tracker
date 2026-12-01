@@ -53,6 +53,14 @@ internal sealed class ClientFlags
     public bool PolicyGate { get; init; } = true;
     /// <summary>Hybrid with <c>ALPHA_DLP_ENABLED</c> — both must be true to enforce.</summary>
     public bool DlpEnabled { get; init; } = true;
+
+    // Per-employee / per-PC rule sets (server migration 091). Optional: null = the server
+    // did not send it → keep the local service.env value (older servers never send these).
+    public bool? WebBlock { get; init; }
+    public bool? PortBlock { get; init; }
+    public bool? DeleteBlock { get; init; }
+    public bool? StartupBlock { get; init; }
+    public bool? SingleSession { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -240,7 +248,17 @@ internal static class PolicyBundleParser
             LogonHours = Flag(cf, "logonHours"),
             PolicyGate = Flag(cf, "policyGate"),
             DlpEnabled = Flag(cf, "dlpEnabled"),
+            WebBlock = Optional(cf, "webBlock"),
+            PortBlock = Optional(cf, "portBlock"),
+            DeleteBlock = Optional(cf, "deleteBlock"),
+            StartupBlock = Optional(cf, "startupBlock"),
+            SingleSession = Optional(cf, "singleSession"),
         };
+
+        static bool? Optional(JsonElement o, string name) =>
+            o.TryGetProperty(name, out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)
+                ? p.GetBoolean()
+                : null;
     }
 
     private static void VerifyHash(string bundleJson, string? expectedHash)
