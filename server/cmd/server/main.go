@@ -26,6 +26,8 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/stream"
 	"github.com/alpha-ai-tracker/server/internal/ws"
 	"github.com/labstack/echo/v4"
+
+	appMiddleware "github.com/alpha-ai-tracker/server/internal/middleware"
 )
 
 func main() {
@@ -401,6 +403,19 @@ func main() {
 
 	cctvService.StartHealthSweep(sweepCtx)
 
+	// CIIS → Alpha employee pull (separate system, separate database, API only).
+	var ciisSync *jobs.CIISEmployeeSync
+	switch {
+	case !cfg.CIISSync.Enabled:
+		log.Println("[server] CIIS employee sync off (CIIS_SYNC_ENABLED=false)")
+	case cfg.CIISSync.BaseURL == "" || cfg.CIISSync.APIKey == "":
+		log.Println("[server] WARNING: CIIS_SYNC_ENABLED=true but CIIS_API_URL or CIIS_API_KEY is empty — CIIS sync not started")
+	default:
+		ciisSync = jobs.NewCIISEmployeeSync(pool, cfg.CIISSync, faceService)
+		ciisSync.Start(sweepCtx)
+		log.Printf("[server] CIIS employee sync started (%s every %s)", cfg.CIISSync.BaseURL, cfg.CIISSync.Interval)
+	}
+
 	log.Printf("[server] scale: syncMaxConcurrent=%d loginRPS=%.1f syncRPS=%.1f liveMaxStreams=%d dbPool=%d",
 		cfg.Scale.SyncMaxConcurrent, cfg.Scale.LoginRPS, cfg.Scale.SyncRPS,
 		cfg.LiveStream.MaxStreams, cfg.Database.MaxOpenConns)
@@ -413,6 +428,14 @@ func main() {
 	e.HidePort = true
 
 	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler)
+	// CIIS sync status for the web Employees page (signed-in web users only).
+	e.GET("/api/v1/integration/ciis/status", jobs.StatusHandler(pool, ciisSync != nil), appMiddleware.JWTAuth(authService))
+	if ciisSync != nil {
+		// Live push to open web pages the moment a sync changes employees (SSE, signed-in users).
+		e.GET("/api/v1/integration/ciis/events", ciisSync.EventsHandler, appMiddleware.JWTAuth(authService))
+		// CIIS pings this after a staff change so the sync runs at once (shared-key auth).
+		e.POST("/api/v1/integration/ciis/employees-changed", echo.WrapHandler(http.HandlerFunc(ciisSync.NotifyHandler)))
+	}
 
 	// ────────────────
 	// Graceful Shutdown

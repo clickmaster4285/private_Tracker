@@ -322,6 +322,9 @@ export interface Employee {
   hasUserLogin: boolean;
   /** True when an active face profile exists (enrollment complete). */
   faceEnrolled?: boolean;
+  /** Where the employee came from: "" = created in Alpha, "ciis" = synced from CIIS.
+   *  CIIS owns name, email and department for "ciis" rows (edits here are overwritten). */
+  source?: string;
   /** Extra minutes granted for today ("Give extra time"), list endpoint only. */
   extraBeforeToday?: number;
   extraAfterToday?: number;
@@ -395,6 +398,25 @@ export interface EmployeeExportRow {
   department: string;
   shift: string;
 }
+
+/** CIIS → Alpha employee sync status (GET /integration/ciis/status). */
+export interface CiisSyncStatus {
+  enabled: boolean;
+  ciisEmployees: number;
+  lastRunAt: string | null;
+  lastStatus: '' | 'ok' | 'partial' | 'failed';
+  lastError: string;
+  lastCreated: number;
+  lastUpdated: number;
+  lastDeactivated: number;
+  lastSkipped: number;
+  lastSuccessfulAt: string | null;
+  lastSkippedDetail: { sourceId: string; name: string; reason: string }[];
+}
+
+export const ciisSyncApi = {
+  status: () => request<CiisSyncStatus>('/integration/ciis/status'),
+};
 
 export const employeesApi = {
   list: (params?: { page?: number; perPage?: number; search?: string; department?: string; role?: string; status?: string }) =>

@@ -71,6 +71,8 @@ type EmployeeResponse struct {
 	AvatarColor     string `json:"avatarColor"`
 	HasUserLogin    bool   `json:"hasUserLogin"`
 	FaceEnrolled    bool   `json:"faceEnrolled"`
+	// Source: "" = created in Alpha, "ciis" = synced from CIIS (CIIS owns name/email/department).
+	Source string `json:"source"`
 	// Extra minutes granted for today (Employees list badge).
 	ExtraBeforeToday int        `json:"extraBeforeToday"`
 	ExtraAfterToday  int        `json:"extraAfterToday"`

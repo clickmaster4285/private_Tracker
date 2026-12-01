@@ -93,7 +93,7 @@ func (r *EmployeeRepo) List(ctx context.Context, params EmployeeListParams) (*Em
 		       COALESCE(d.name, '') AS department,
 		       e.department_id, e.shift_id, COALESCE(s.name, '') AS shift,
 		       e.tracking_enabled, e.tracking_status, e.is_online,
-		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color,
+		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color, COALESCE(e.source_system, '') AS source_system,
 		       e.created_at, e.updated_at, e.deleted_at,
 		       COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                 WHERE ed.employee_id = e.employee_id AND ed.revoked_at IS NULL
@@ -136,7 +136,7 @@ func (r *EmployeeRepo) List(ctx context.Context, params EmployeeListParams) (*Em
 			&e.ID, &e.EmployeeID, &e.Name, &e.Email,
 			&e.Department, &e.DepartmentID, &e.ShiftID, &e.Shift,
 			&e.TrackingEnabled, &e.TrackingStatus, &e.IsOnline,
-			&e.Avatar, &e.AvatarColor,
+			&e.Avatar, &e.AvatarColor, &e.Source,
 			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
 			&e.ClientVersion,
 			&e.HasUserLogin,
@@ -173,7 +173,7 @@ func (r *EmployeeRepo) GetByID(ctx context.Context, id string) (*models.Employee
 		       COALESCE(d.name, '') AS department,
 		       e.department_id, e.shift_id, COALESCE(s.name, '') AS shift,
 		       e.tracking_enabled, e.tracking_status, e.is_online,
-		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color,
+		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color, COALESCE(e.source_system, '') AS source_system,
 		       e.created_at, e.updated_at, e.deleted_at,
 		       COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                 WHERE ed.employee_id = e.employee_id AND ed.revoked_at IS NULL
@@ -198,7 +198,7 @@ func (r *EmployeeRepo) GetByEmployeeID(ctx context.Context, employeeID string) (
 		       COALESCE(d.name, '') AS department,
 		       e.department_id, e.shift_id, COALESCE(s.name, '') AS shift,
 		       e.tracking_enabled, e.tracking_status, e.is_online,
-		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color,
+		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color, COALESCE(e.source_system, '') AS source_system,
 		       e.created_at, e.updated_at, e.deleted_at,
 		       COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                 WHERE ed.employee_id = e.employee_id AND ed.revoked_at IS NULL
@@ -223,7 +223,7 @@ func (r *EmployeeRepo) GetByEmail(ctx context.Context, email string) (*models.Em
 		       COALESCE(d.name, '') AS department,
 		       e.department_id, e.shift_id, COALESCE(s.name, '') AS shift,
 		       e.tracking_enabled, e.tracking_status, e.is_online,
-		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color,
+		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color, COALESCE(e.source_system, '') AS source_system,
 		       e.created_at, e.updated_at, e.deleted_at,
 		       COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                 WHERE ed.employee_id = e.employee_id AND ed.revoked_at IS NULL
@@ -258,7 +258,7 @@ func (r *EmployeeRepo) Create(ctx context.Context, e *models.Employee) (*models.
 		          COALESCE((SELECT name FROM departments WHERE id = $4), '') AS department,
 		          $4 AS department_id, shift_id, COALESCE((SELECT name FROM shifts WHERE id = employees.shift_id AND deleted_at IS NULL), '') AS shift,
 		          tracking_enabled, tracking_status, is_online,
-		          COALESCE(avatar, '') AS avatar, COALESCE(avatar_color, '') AS avatar_color,
+		          COALESCE(avatar, '') AS avatar, COALESCE(avatar_color, '') AS avatar_color, COALESCE(source_system, '') AS source_system,
 		          created_at, updated_at, deleted_at,
 		          COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                    WHERE ed.employee_id = employees.employee_id AND ed.revoked_at IS NULL
@@ -295,7 +295,7 @@ func (r *EmployeeRepo) ListAll(ctx context.Context) ([]models.Employee, error) {
 		       COALESCE(d.name, '') AS department,
 		       e.department_id, e.shift_id, COALESCE(s.name, '') AS shift,
 		       e.tracking_enabled, e.tracking_status, e.is_online,
-		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color,
+		           COALESCE(e.avatar, '') AS avatar, COALESCE(e.avatar_color, '') AS avatar_color, COALESCE(e.source_system, '') AS source_system,
 		       e.created_at, e.updated_at, e.deleted_at,
 		       COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                 WHERE ed.employee_id = e.employee_id AND ed.revoked_at IS NULL
@@ -325,7 +325,7 @@ func (r *EmployeeRepo) ListAll(ctx context.Context) ([]models.Employee, error) {
 			&e.ID, &e.EmployeeID, &e.Name, &e.Email,
 			&e.Department, &e.DepartmentID, &e.ShiftID, &e.Shift,
 			&e.TrackingEnabled, &e.TrackingStatus, &e.IsOnline,
-			&e.Avatar, &e.AvatarColor,
+			&e.Avatar, &e.AvatarColor, &e.Source,
 			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
 			&e.ClientVersion,
 			&e.HasUserLogin,
@@ -568,7 +568,7 @@ func (r *EmployeeRepo) Update(ctx context.Context, id string, updates map[string
 		          COALESCE((SELECT name FROM departments WHERE id = employees.department_id), '') AS department,
 		          department_id, shift_id, COALESCE((SELECT name FROM shifts WHERE id = employees.shift_id AND deleted_at IS NULL), '') AS shift,
 		          tracking_enabled, tracking_status, is_online,
-		          COALESCE(avatar, '') AS avatar, COALESCE(avatar_color, '') AS avatar_color,
+		          COALESCE(avatar, '') AS avatar, COALESCE(avatar_color, '') AS avatar_color, COALESCE(source_system, '') AS source_system,
 		          created_at, updated_at, deleted_at,
 		          COALESCE((SELECT ed.client_version FROM employee_devices ed
 		                    WHERE ed.employee_id = employees.employee_id AND ed.revoked_at IS NULL
@@ -657,7 +657,7 @@ func scanEmployeeRow(rows pgx.Rows) (*models.Employee, error) {
 			&e.ID, &e.EmployeeID, &e.Name, &e.Email,
 			&e.Department, &e.DepartmentID, &e.ShiftID, &e.Shift,
 			&e.TrackingEnabled, &e.TrackingStatus, &e.IsOnline,
-			&e.Avatar, &e.AvatarColor,
+			&e.Avatar, &e.AvatarColor, &e.Source,
 			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
 			&e.ClientVersion,
 			&e.HasUserLogin,

@@ -9,3 +9,6 @@
 # Local mkcert TLS material (regenerate with mkcert)
 /certs/*.pem
 
+
+# Local database backups (contain personal and biometric data — never commit)
+db_backups/
