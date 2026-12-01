@@ -134,12 +134,17 @@ internal static class MachineInventory
         var notes = new List<string>();
         try
         {
-            // 1. Enabled.
+            // 1. Enabled. Never switch on Windows' hidden built-in Administrator (RID 500):
+            // it is disabled on purpose and would appear as an extra account on the sign-in screen.
             if (NetUserGetInfo(null, account, 1, out var buf) == 0)
             {
                 uint flags;
                 try { flags = Marshal.PtrToStructure<USER_INFO_1_FLAGS>(buf).flags; }
                 finally { NetApiBufferFree(buf); }
+                if ((flags & UF_ACCOUNTDISABLE) != 0 && sid.EndsWith("-500", StringComparison.Ordinal))
+                {
+                    return "warning — the built-in Administrator is disabled by Windows; choose the PC's own admin account (e.g. the one used to install Windows)";
+                }
                 if ((flags & UF_ACCOUNTDISABLE) != 0)
                 {
                     var f = new USER_INFO_1008 { usri1008_flags = flags & ~UF_ACCOUNTDISABLE };
@@ -191,6 +196,63 @@ internal static class MachineInventory
         }
         var head = notes.Any(n => n.Contains("failed")) ? "warning" : "ok";
         return notes.Count == 0 ? head : head + " — " + string.Join("; ", notes);
+    }
+
+    /// <summary>
+    /// Undo an earlier mistake: versions ≤ 0.0.7 could switch on Windows' hidden built-in
+    /// Administrator when it was picked as the managed account. If it is enabled, has never
+    /// been used (no profile) and is not the account the web manages now, disable it again.
+    /// Returns a note when it changed something.
+    /// </summary>
+    internal static string? RepairBuiltinAdmin(string? managedAccount)
+    {
+        try
+        {
+            string? name = null, sid = null;
+            Wmi("SELECT Name, SID, Disabled FROM Win32_UserAccount WHERE LocalAccount = TRUE", o =>
+            {
+                var s = Str(o["SID"]);
+                if (s.EndsWith("-500", StringComparison.Ordinal) && o["Disabled"] is false)
+                {
+                    name = Str(o["Name"]);
+                    sid = s;
+                }
+            });
+            if (name is null || sid is null) return null; // already disabled
+            if (string.Equals(name, managedAccount?.Trim(), StringComparison.OrdinalIgnoreCase)) return null;
+
+            using (var key = Registry.LocalMachine.OpenSubKey($@"{ProfileListKey}\{sid}"))
+            {
+                if (key != null) return null; // it has been used — someone enabled it on purpose
+            }
+
+            // Never disable it while someone is signed in with it.
+            if (IsSignedIn(name)) return null;
+
+            if (NetUserGetInfo(null, name, 1, out var buf) != 0) return null;
+            uint flags;
+            try { flags = Marshal.PtrToStructure<USER_INFO_1_FLAGS>(buf).flags; }
+            finally { NetApiBufferFree(buf); }
+            var f = new USER_INFO_1008 { usri1008_flags = flags | UF_ACCOUNTDISABLE };
+            return NetUserSetInfo(null, name, 1008, ref f, out _) == 0
+                ? $"disabled the unused built-in '{name}' account (switched on by an earlier version)"
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsSignedIn(string user)
+    {
+        var signedIn = false;
+        Wmi("SELECT UserName FROM Win32_ComputerSystem", o =>
+        {
+            var u = Str(o["UserName"]);
+            if (u.EndsWith("\\" + user, StringComparison.OrdinalIgnoreCase)) signedIn = true;
+        });
+        return signedIn;
     }
 
     /// <summary>Remove the profile protection this service added (admin protect turned off).</summary>

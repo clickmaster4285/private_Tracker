@@ -274,6 +274,13 @@ public sealed class MachineAccountWorker : BackgroundService
         var adminStatus = resp.Admin is { Protect: true, Account.Length: > 0 }
             ? MachineInventory.ProtectAdmin(resp.Admin.Account)
             : MachineInventory.UnprotectAll();
+        var repaired = MachineInventory.RepairBuiltinAdmin(resp.Admin?.Account);
+        if (repaired != null)
+        {
+            _logger.LogWarning("Managed admin: {Note}", repaired);
+            _lastAccountsJson = null; // resend the account list (Administrator now disabled)
+            changed = true;
+        }
         if (adminStatus != _lastAdminStatus)
         {
             _lastAdminStatus = adminStatus;

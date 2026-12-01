@@ -324,12 +324,22 @@ function LocalAccounts({ machine: m }: { machine: Machine }) {
 }
 
 function AdminPanel({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
-  const admins = (m.localAccounts ?? []).filter((a) => a.isAdmin && !a.alphaManaged);
+  // Windows' built-in "Administrator" is hidden and disabled by default — never offer it
+  // unless it is already switched on (or already the managed account).
+  const admins = (m.localAccounts ?? []).filter(
+    (a) =>
+      a.isAdmin &&
+      !a.alphaManaged &&
+      (!a.isBuiltinAdmin || a.enabled || a.name.toLowerCase() === m.adminAccount.toLowerCase()),
+  );
+  // Default to the PC's own, already-used admin account (e.g. the one that installed Windows).
+  const preferred =
+    admins.find((a) => !a.isBuiltinAdmin && a.profilePath) ?? admins.find((a) => !a.isBuiltinAdmin) ?? admins[0];
   const [account, setAccount] = useState(m.adminAccount || '');
   const [password, setPassword] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
   const [busy, setBusy] = useState(false);
-  const firstAdmin = admins[0]?.name ?? '';
+  const firstAdmin = preferred?.name ?? '';
 
   useEffect(() => {
     if (!account && firstAdmin) setAccount(m.adminAccount || firstAdmin);
