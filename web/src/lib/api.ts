@@ -448,10 +448,19 @@ export interface Machine {
   assignments: MachineAssignment[];
   hardware: MachineHardware;
   localAccounts: MachineLocalAccount[];
+  pcStatus: MachinePcStatus;
   adminAccount: string;
   adminProtect: boolean;
   adminStatus: string;
   lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+}
+
+export interface MachinePcStatus {
+  userAtScreen?: string;
+  userAtScreenIsEmployee?: boolean;
+  trackers?: string[];
+  updateInProgress?: boolean;
+  lastAutoLogin?: string;
 }
 
 export interface MachineHardware {

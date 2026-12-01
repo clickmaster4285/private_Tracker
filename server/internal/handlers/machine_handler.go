@@ -46,6 +46,9 @@ type MachineHandler struct {
 	// password, admin setting) wakes its open /self/wait at once instead of the next poll.
 	mu      sync.Mutex
 	waiters map[string][]chan struct{}
+	// dirty: a change happened while the PC was busy (not waiting). Its next /self/wait
+	// returns at once instead of the change being lost until the next heartbeat.
+	dirty map[string]bool
 
 	// Real-time push to open web PCs pages (machine_events.go).
 	events *machineEvents
@@ -54,7 +57,7 @@ type MachineHandler struct {
 // NewMachineHandler creates the handler. installKey empty = PC registration is turned off.
 func NewMachineHandler(pool *pgxpool.Pool, redis *goredis.Client, installKey string) *MachineHandler {
 	return &MachineHandler{pool: pool, redis: redis, installKey: strings.TrimSpace(installKey),
-		waiters: map[string][]chan struct{}{}, events: newMachineEvents()}
+		waiters: map[string][]chan struct{}{}, dirty: map[string]bool{}, events: newMachineEvents()}
 }
 
 // ─── DTOs ───────────────────────────────────────────────────────────────────
@@ -88,6 +91,7 @@ type machineSyncRequest struct {
 	Reports        []machineAccountReport `json:"reports"`
 	Hardware       json.RawMessage        `json:"hardware"`
 	LocalAccounts  json.RawMessage        `json:"localAccounts"`
+	PcStatus       json.RawMessage        `json:"pcStatus"`
 	CommandResults []machineCommandResult `json:"commandResults"`
 	AdminStatus    *string                `json:"adminStatus"`
 }
@@ -132,6 +136,7 @@ type machineView struct {
 	Assignments   []machineAssignmentView `json:"assignments"`
 	Hardware      json.RawMessage         `json:"hardware"`
 	LocalAccounts json.RawMessage         `json:"localAccounts"`
+	PcStatus      json.RawMessage         `json:"pcStatus"`
 	AdminAccount  string                  `json:"adminAccount"`
 	AdminProtect  bool                    `json:"adminProtect"`
 	AdminStatus   string                  `json:"adminStatus"`
@@ -278,6 +283,15 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 		clip(req.OsName, 128), clip(req.OsVersion, 128), clip(req.ClientVersion, 50)).Scan(&prevSeen); err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to update PC info")
 	}
+	// The Employees page shows each login's tracker version. A login is made once, so after
+	// the PC auto-updates that number went stale — keep it equal to the PC's version.
+	if v := strings.TrimSuffix(strings.TrimSpace(req.ClientVersion), ".0"); strings.Count(v, ".") == 2 {
+		_, _ = h.pool.Exec(ctx, `
+			UPDATE employee_devices d SET client_version = $2
+			FROM machines m
+			WHERE m.id = $1 AND d.revoked_at IS NULL AND lower(d.device_name) = lower(m.hostname)
+			  AND d.client_version <> $2`, mid, clip(v, 50))
+	}
 
 	for _, r := range req.Reports {
 		switch r.Status {
@@ -300,6 +314,7 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 				WHERE machine_uuid=$1 AND employee_id=$2 AND lower(windows_user)=lower($3)
 				  AND status <> 'removed'`,
 				mid, r.EmployeeID, r.WindowsUser)
+			_ = h.endTrackingOnMachine(ctx, mid, r.EmployeeID)
 		}
 	}
 
@@ -311,6 +326,9 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	}
 	if req.AdminStatus != nil {
 		_, _ = h.pool.Exec(ctx, `UPDATE machines SET admin_status = $2 WHERE id = $1`, mid, clip(*req.AdminStatus, 300))
+	}
+	if raw := req.PcStatus; len(raw) > 2 && string(raw) != "null" {
+		_, _ = h.pool.Exec(ctx, `UPDATE machines SET pc_status = $2 WHERE id = $1`, mid, []byte(raw))
 	}
 	for _, r := range req.CommandResults {
 		if r.Status == "applied" || r.Status == "failed" {
@@ -324,6 +342,7 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	if len(req.Reports) > 0 || len(req.CommandResults) > 0 || req.AdminStatus != nil ||
 		(len(req.Hardware) > 2 && string(req.Hardware) != "null") ||
 		(len(req.LocalAccounts) > 1 && string(req.LocalAccounts) != "null") ||
+		(len(req.PcStatus) > 2 && string(req.PcStatus) != "null") ||
 		time.Since(prevSeen) > 90*time.Second {
 		h.events.broadcast(mid)
 	}
@@ -384,6 +403,11 @@ func (h *MachineHandler) Wait(c echo.Context) error {
 	mid := c.Get("machineUuid").(string)
 	ch := make(chan struct{}, 1)
 	h.mu.Lock()
+	if h.dirty[mid] {
+		delete(h.dirty, mid)
+		h.mu.Unlock()
+		return c.JSON(http.StatusOK, map[string]bool{"changed": true})
+	}
 	h.waiters[mid] = append(h.waiters[mid], ch)
 	h.mu.Unlock()
 	defer func() {
@@ -415,6 +439,10 @@ func (h *MachineHandler) notify(mid string) {
 	h.events.broadcast(mid)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if len(h.waiters[mid]) == 0 {
+		h.dirty[mid] = true // PC is busy syncing — its next wait returns at once
+		return
+	}
 	for _, ch := range h.waiters[mid] {
 		select {
 		case ch <- struct{}{}:
@@ -530,7 +558,7 @@ func (h *MachineHandler) List(c echo.Context) error {
 	rows, err := h.pool.Query(ctx, `
 		SELECT id, machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
 		       client_version, status, registered_at, last_seen_at,
-		       hardware, local_accounts, admin_account, admin_protect, admin_status
+		       hardware, local_accounts, admin_account, admin_protect, admin_status, pc_status
 		FROM machines ORDER BY lower(hostname), registered_at`)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
@@ -540,15 +568,15 @@ func (h *MachineHandler) List(c echo.Context) error {
 	for rows.Next() {
 		m := &machineView{Assignments: []machineAssignmentView{}}
 		var ips string
-		var hw, accts []byte
+		var hw, accts, pcs []byte
 		if err := rows.Scan(&m.ID, &m.MachineID, &m.Hostname, &ips, &m.MacAddress, &m.OsName,
 			&m.OsVersion, &m.ClientVersion, &m.Status, &m.RegisteredAt, &m.LastSeenAt,
-			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus); err != nil {
+			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus, &pcs); err != nil {
 			rows.Close()
 			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
 		}
 		m.IPAddresses = splitIPs(ips)
-		m.Hardware, m.LocalAccounts = json.RawMessage(hw), json.RawMessage(accts)
+		m.Hardware, m.LocalAccounts, m.PcStatus = json.RawMessage(hw), json.RawMessage(accts), json.RawMessage(pcs)
 		m.Online = time.Since(m.LastSeenAt) < 90*time.Second
 		machines = append(machines, m)
 		byID[m.ID] = m
@@ -659,8 +687,36 @@ func (h *MachineHandler) Unassign(c echo.Context) error {
 	if tag.RowsAffected() == 0 {
 		return apiErr(c, http.StatusNotFound, "Assignment not found")
 	}
+	if err := h.endTrackingOnMachine(c.Request().Context(), c.Param("id"), c.Param("employeeId")); err != nil {
+		c.Logger().Errorf("end tracking after unassign: %v", err)
+	}
 	h.notify(c.Param("id"))
 	return c.JSON(http.StatusOK, map[string]string{"status": "removing"})
+}
+
+// endTrackingOnMachine: an employee removed from a PC must stop being tracked there.
+// Revokes their Alpha login(s) made on that PC, marks the machine record old, and — when
+// they have no login left anywhere — sets them untracked / offline.
+func (h *MachineHandler) endTrackingOnMachine(ctx context.Context, machineUUID, employeeID string) error {
+	_, err := h.pool.Exec(ctx, `
+		WITH revoked AS (
+			UPDATE employee_devices d SET revoked_at = NOW()
+			FROM machines m
+			WHERE m.id = $1 AND d.employee_id = $2 AND d.revoked_at IS NULL
+			  AND lower(d.device_name) = lower(m.hostname)
+			RETURNING d.machine_id)
+		UPDATE employee_machines em SET status = 'old', updated_at = NOW()
+		WHERE em.employee_id = $2 AND em.machine_id IN (SELECT machine_id FROM revoked)`,
+		machineUUID, employeeID)
+	if err != nil {
+		return err
+	}
+	_, err = h.pool.Exec(ctx, `
+		UPDATE employees SET tracking_status = 'untracked', is_online = FALSE
+		WHERE employee_id = $1
+		  AND NOT EXISTS (SELECT 1 FROM employee_devices d WHERE d.employee_id = $1 AND d.revoked_at IS NULL)`,
+		employeeID)
+	return err
 }
 
 // Delete handles DELETE /api/v1/machines/:id (forget a PC; it must re-register).

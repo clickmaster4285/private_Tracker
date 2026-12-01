@@ -344,11 +344,95 @@ internal static class MachineInventory
     /// </summary>
     internal static bool ActiveUserIsAlphaManaged(string managedMarker)
     {
+        var session = WTSGetActiveConsoleSessionId();
+        return session != 0xFFFFFFFF && SessionUserIsAlphaManaged((int)session, managedMarker);
+    }
+
+    /// <summary>Session id of the user at the PC's screen (-1 when none).</summary>
+    internal static int ActiveConsoleSessionId()
+    {
+        var s = WTSGetActiveConsoleSessionId();
+        return s == 0xFFFFFFFF ? -1 : (int)s;
+    }
+
+    /// <summary>
+    /// The tracker follows the person at the screen: when an Alpha employee account is the
+    /// active user, close trackers left running in OTHER (background / switched-away)
+    /// sessions — only one tracker can run per PC, so a leftover one (e.g. started by the
+    /// installer in the admin's session) would stop the employee's tracker from starting.
+    /// Returns how many were closed.
+    /// </summary>
+    internal static int CloseTrackersOutsideActiveSession(string exeName)
+    {
+        var active = ActiveConsoleSessionId();
+        if (active < 0) return 0;
+        var n = 0;
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(exeName))
+        {
+            using (p)
+            {
+                try
+                {
+                    if (p.SessionId == active || p.SessionId == 0) continue;
+                    p.Kill();
+                    n++;
+                }
+                catch { /* already gone / access */ }
+            }
+        }
+        return n;
+    }
+
+    /// <summary>Windows user signed in to a session ("" when none).</summary>
+    internal static string SessionUserName(int session)
+    {
         try
         {
-            var session = WTSGetActiveConsoleSessionId();
-            if (session == 0xFFFFFFFF) return false;
-            if (!WTSQuerySessionInformationW(IntPtr.Zero, (int)session, 5 /* WTSUserName */, out var buf, out _))
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 5 /* WTSUserName */, out var buf, out _))
+                return "";
+            try { return Marshal.PtrToStringUni(buf) ?? ""; }
+            finally { WTSFreeMemory(buf); }
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>
+    /// What the web shows under "Status on the PC": who is at the screen, where trackers
+    /// run, whether an update is in progress. Lets an admin see why a PC is not tracking
+    /// without running anything on it.
+    /// </summary>
+    internal static Dictionary<string, object?> TrackerStatus(string exeName, string managedMarker)
+    {
+        var active = ActiveConsoleSessionId();
+        var activeUser = active >= 0 ? SessionUserName(active) : "";
+        var trackers = new List<string>();
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(exeName))
+        {
+            using (p)
+            {
+                try
+                {
+                    var u = SessionUserName(p.SessionId);
+                    trackers.Add((u.Length > 0 ? u : "session " + p.SessionId) + (p.SessionId == active ? " (at screen)" : " (background)"));
+                }
+                catch { /* gone */ }
+            }
+        }
+        return new Dictionary<string, object?>
+        {
+            ["userAtScreen"] = activeUser,
+            ["userAtScreenIsEmployee"] = active >= 0 && activeUser.Length > 0 && SessionUserIsAlphaManaged(active, managedMarker),
+            ["trackers"] = trackers.Distinct().OrderBy(x => x).ToList(),
+            ["updateInProgress"] = UpdatePaths.IsUpdateInProgress(),
+            ["lastAutoLogin"] = MachineAccountWorker.LastAutoLogin,
+        };
+    }
+
+    internal static bool SessionUserIsAlphaManaged(int session, string managedMarker)
+    {
+        try
+        {
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, session, 5 /* WTSUserName */, out var buf, out _))
                 return false;
             string user;
             try { user = Marshal.PtrToStringUni(buf) ?? ""; }
@@ -369,45 +453,102 @@ internal static class MachineInventory
         }
     }
 
+    // The sign-in screen (LogonUI) is never restarted by this service any more: restarting it
+    // made the screen blink in a loop (Windows re-writes the selected user each time it opens)
+    // and could abort a sign-in in progress. New / removed accounts appear the next time the
+    // sign-in screen opens on its own (sign-out, lock, restart).
+
+    private const string LogonUiKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI";
+    private static readonly string[] LastUserValues =
+        ["LastLoggedOnUser", "LastLoggedOnSAMUser", "LastLoggedOnDisplayName", "LastLoggedOnUserSID", "SelectedUserSID"];
+
     /// <summary>
-    /// The Windows sign-in screen (LogonUI) reads its list of accounts only when it starts.
-    /// When nobody is signed in at the PC's screen, restart LogonUI so a just-created (or
-    /// just-disabled) employee account shows up / disappears at once. Winlogon restarts it
-    /// immediately. Never touches a signed-in (or locked) user's session.
-    /// Off with ALPHA_MACHINE_REFRESH_SIGNIN=false.
+    /// Employee accounts have no password, so a pre-selected "last signed-in user" on the
+    /// sign-in screen is signed in by a single click / Enter. When nobody is signed in at
+    /// the screen, forget the last user and refresh the sign-in screen so nobody is
+    /// pre-selected — each employee clicks their own name. Off with
+    /// ALPHA_MACHINE_NO_LAST_USER=false. Returns a note when it changed something.
     /// </summary>
-    internal static string RefreshSignInScreen()
+    internal static string? ForgetLastSignedInUser()
     {
-        if (string.Equals(Environment.GetEnvironmentVariable("ALPHA_MACHINE_REFRESH_SIGNIN"), "false",
+        if (string.Equals(Environment.GetEnvironmentVariable("ALPHA_MACHINE_NO_LAST_USER"), "false",
                 StringComparison.OrdinalIgnoreCase))
-            return "off";
+            return null;
         try
         {
-            var session = WTSGetActiveConsoleSessionId();
-            if (session == 0xFFFFFFFF) return "no console session";
-            if (WTSQuerySessionInformationW(IntPtr.Zero, (int)session, 5 /* WTSUserName */, out var buf, out _))
+            var notes = new List<string>();
+            if (DisableAutoSignIn() is { } auto) notes.Add(auto);
+
+            // Forget the last user right after every sign-in too (not only at the sign-in
+            // screen): after a restart Windows would otherwise sign that passwordless user in
+            // before this service even starts. Nobody remembered = the user list is shown.
+            using var key = Registry.LocalMachine.OpenSubKey(LogonUiKey, writable: true);
+            var removed = 0;
+            if (key != null)
             {
-                string user;
-                try { user = Marshal.PtrToStringUni(buf) ?? ""; }
-                finally { WTSFreeMemory(buf); }
-                if (user.Length > 0) return "user signed in — list refreshes on next lock / switch user";
-            }
-            var n = 0;
-            foreach (var p in System.Diagnostics.Process.GetProcessesByName("LogonUI"))
-            {
-                using (p)
+                foreach (var v in LastUserValues)
                 {
-                    if (p.SessionId != (int)session) continue;
-                    p.Kill();
-                    n++;
+                    if (key.GetValue(v) is string s && s.Length > 0)
+                    {
+                        key.DeleteValue(v, throwOnMissingValue: false);
+                        removed++;
+                    }
                 }
             }
-            return n > 0 ? "sign-in screen refreshed" : "sign-in screen not open";
+            // Never restart the sign-in screen here: a sign-in can be in progress (password
+            // being typed, "Welcome") while no user is reported yet — restarting LogonUI then
+            // aborts that sign-in. Clearing is enough; the next sign-in screen shows the list.
+            if (removed > 0)
+                notes.Add("forgot the last signed-in user (no auto sign-in after restart)");
+            return notes.Count > 0 ? string.Join("; ", notes) : null;
         }
         catch (Exception ex)
         {
-            return "refresh failed: " + ex.Message;
+            return "could not clear the last signed-in user: " + ex.Message;
         }
+    }
+
+    /// <summary>
+    /// No automatic sign-in at boot: turn off Windows' "sign in automatically after a
+    /// restart / update" (ARSO policy) and classic auto-logon (Winlogon AutoAdminLogon).
+    /// Returns a note only when something was changed.
+    /// </summary>
+    private static string? DisableAutoSignIn()
+    {
+        var changed = new List<string>();
+        try
+        {
+            using var pol = Registry.LocalMachine.CreateSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", writable: true);
+            var current = pol?.GetValue("DisableAutomaticRestartSignOn") as int?;
+            if (pol != null && current != 1)
+            {
+                pol.SetValue("DisableAutomaticRestartSignOn", 1, RegistryValueKind.DWord);
+                changed.Add("automatic sign-in after restart turned off");
+            }
+            // "Interactive logon: Don't display last signed-in": Windows no longer remembers /
+            // pre-selects the last user, so a passwordless employee account is never signed in
+            // by itself after a restart — the sign-in screen waits for someone to pick a user.
+            var dontShowLast = pol?.GetValue("DontDisplayLastUserName") as int?;
+            if (pol != null && dontShowLast != 1)
+            {
+                pol.SetValue("DontDisplayLastUserName", 1, RegistryValueKind.DWord);
+                changed.Add("sign-in screen no longer pre-selects the last user");
+            }
+        }
+        catch { /* best effort */ }
+        try
+        {
+            using var wl = Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", writable: true);
+            if (wl?.GetValue("AutoAdminLogon") is string a && a.Trim() == "1")
+            {
+                wl.SetValue("AutoAdminLogon", "0", RegistryValueKind.String);
+                changed.Add("Windows auto-logon turned off");
+            }
+        }
+        catch { /* best effort */ }
+        return changed.Count > 0 ? string.Join("; ", changed) : null;
     }
 
     [DllImport("kernel32.dll")]

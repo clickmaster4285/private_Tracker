@@ -448,10 +448,26 @@ public partial class MainViewModel : ViewModelBase
         {
             IsLoggedIn = false;
             CurrentPermissionStep = PermissionStep.None;
-            // Background: right after boot the service may still be starting or the PC not
-            // yet registered — keep trying instead of leaving the employee on the login page.
-            _ = MachineAutoLoginLoopAsync(ct);
+            // The separate --gui window never signs in by itself: the tracker process that
+            // owns the machine lock does (headless: Program.cs → HeadlessAutoLoginAsync).
+            // Two processes asking at once would invalidate each other's one-time code.
+            if (!App.GuiAgentMode)
+                _ = MachineAutoLoginLoopAsync(maxMinutes: 3, ct);
         }
+    }
+
+    /// <summary>
+    /// Headless tracker (client --background, started by the DLP service in an employee's
+    /// Windows session): sign the employee in automatically. There is no window here, so
+    /// without this nothing would ever log in. Keeps trying until it works, unless this
+    /// Windows account is not one Alpha created for an employee.
+    /// </summary>
+    public async Task HeadlessAutoLoginAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var info = await _store.GetEmployeeInfoAsync(ct);
+        if (info != null) return; // already signed in — the tracker restores that session itself
+        await MachineAutoLoginLoopAsync(maxMinutes: 0, ct);
     }
 
     /// <summary>
@@ -463,25 +479,52 @@ public partial class MainViewModel : ViewModelBase
     /// </summary>
     private enum AutoLoginResult { LoggedIn, NotEmployeeAccount, TryAgain }
 
-    /// <summary>Retry automatic sign-in every 5 s for up to 3 minutes (boot / registration race).</summary>
-    private async Task MachineAutoLoginLoopAsync(CancellationToken ct)
+    /// <summary>
+    /// Retry automatic sign-in (boot / registration race). maxMinutes 0 = until it works.
+    /// Every step that touches bound properties runs on the UI thread when a window exists.
+    /// </summary>
+    private async Task MachineAutoLoginLoopAsync(int maxMinutes, CancellationToken ct)
     {
         if (!OperatingSystem.IsWindows()) return;
+        var until = maxMinutes > 0 ? DateTimeOffset.UtcNow.AddMinutes(maxMinutes) : DateTimeOffset.MaxValue;
+        var showedStatus = false;
         try
         {
-            for (var attempt = 0; attempt < 36 && !IsLoggedIn && !ct.IsCancellationRequested; attempt++)
+            for (var attempt = 0; DateTimeOffset.UtcNow < until && !IsLoggedIn && !ct.IsCancellationRequested; attempt++)
             {
                 var r = await TryMachineAutoLoginAsync(ct);
                 if (r != AutoLoginResult.TryAgain || IsLoggedIn) break;
                 // The employee may type a manual login meanwhile — never overwrite their input.
-                if (attempt == 0 && string.IsNullOrEmpty(EmployeeId))
-                    StatusMessage = "Signing in automatically…";
-                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                if (!showedStatus)
+                {
+                    showedStatus = true;
+                    await OnUiAsync(() =>
+                    {
+                        if (string.IsNullOrEmpty(EmployeeId)) StatusMessage = "Signing in automatically…";
+                        return Task.CompletedTask;
+                    });
+                }
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, 5 + attempt * 2)), ct);
             }
         }
         catch (OperationCanceledException) { /* app closing */ }
-        if (!IsLoggedIn && StatusMessage == "Signing in automatically…")
-            StatusMessage = string.Empty;
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[client] automatic sign-in loop stopped: {ex.Message}");
+        }
+        await OnUiAsync(() =>
+        {
+            if (!IsLoggedIn && StatusMessage == "Signing in automatically…") StatusMessage = string.Empty;
+            return Task.CompletedTask;
+        });
+    }
+
+    /// <summary>Run on the Avalonia UI thread when a window app is running; inline when headless.</summary>
+    private static Task OnUiAsync(Func<Task> action)
+    {
+        if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            return action();
+        return Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
     }
 
     private async Task<AutoLoginResult> TryMachineAutoLoginAsync(CancellationToken ct)
@@ -495,31 +538,42 @@ public partial class MainViewModel : ViewModelBase
                 ct: ct);
             if (!ok || string.IsNullOrWhiteSpace(body)) return AutoLoginResult.TryAgain; // service not up yet
 
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.True)
+            string employeeId, secret;
+            using (var doc = JsonDocument.Parse(body))
             {
-                var status = root.TryGetProperty("status", out var st) && st.TryGetInt32(out var code) ? code : 0;
-                var msg = root.TryGetProperty("error", out var err) ? err.GetString() ?? "" : "";
-                // 404 = this Windows account is not one Alpha created → normal login page.
-                if (status == 404) return AutoLoginResult.NotEmployeeAccount;
-                // Older service without the op → manual login.
-                if (msg == "unknown_op") return AutoLoginResult.NotEmployeeAccount;
-                // Not registered yet / server unreachable / 5xx → retry.
-                return AutoLoginResult.TryAgain;
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("ok", out var okEl) || okEl.ValueKind != JsonValueKind.True)
+                {
+                    var status = root.TryGetProperty("status", out var st) && st.TryGetInt32(out var code) ? code : 0;
+                    var msg = root.TryGetProperty("error", out var err) ? err.GetString() ?? "" : "";
+                    Console.Error.WriteLine($"[client] automatic sign-in: {msg} (status {status})");
+                    // 404 = this Windows account is not one Alpha created → normal login page.
+                    if (status == 404) return AutoLoginResult.NotEmployeeAccount;
+                    // Older service without the op → manual login.
+                    if (msg == "unknown_op") return AutoLoginResult.NotEmployeeAccount;
+                    // Not registered yet / server unreachable / 5xx → retry.
+                    return AutoLoginResult.TryAgain;
+                }
+                employeeId = root.GetProperty("employeeId").GetString() ?? string.Empty;
+                secret = root.GetProperty("secretKey").GetString() ?? string.Empty;
             }
+            if (employeeId.Length == 0 || secret.Length == 0) return AutoLoginResult.TryAgain;
 
-            EmployeeId = root.GetProperty("employeeId").GetString() ?? string.Empty;
-            SecretKey = root.GetProperty("secretKey").GetString() ?? string.Empty;
-            if (EmployeeId.Length == 0 || SecretKey.Length == 0) return AutoLoginResult.TryAgain;
-
-            await LoginAsync();
-            SecretKey = string.Empty;
+            await OnUiAsync(async () =>
+            {
+                EmployeeId = employeeId;
+                SecretKey = secret;
+                await LoginAsync();
+                SecretKey = string.Empty;
+            });
+            if (!IsLoggedIn)
+                Console.Error.WriteLine($"[client] automatic sign-in for {employeeId} failed: {StatusMessage}");
             return IsLoggedIn ? AutoLoginResult.LoggedIn : AutoLoginResult.TryAgain;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch
+        catch (Exception ex)
         {
+            Console.Error.WriteLine($"[client] automatic sign-in error: {ex.Message}");
             return AutoLoginResult.TryAgain;
         }
     }

@@ -1,0 +1,497 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import { KeyRound, Layers, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
+import { toast } from 'sonner';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+import {
+  ApiError,
+  machinesApi,
+  ruleSetsApi,
+  type Employee,
+  type Machine,
+  type MachineAssignmentStatus,
+  type RuleSet,
+} from '@/lib/api';
+import { formatDateTime } from '@/lib/format';
+
+export const STATUS_LABEL: Record<MachineAssignmentStatus, string> = {
+  pending: 'Waiting for PC',
+  created: 'Account ready',
+  failed: 'Failed',
+  removing: 'Removing',
+};
+
+export const STATUS_CLASS: Record<MachineAssignmentStatus, string> = {
+  pending: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  created: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  failed: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30',
+  removing: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+};
+
+export function errMsg(e: unknown) {
+  return e instanceof ApiError ? e.message : e instanceof Error ? e.message : 'Request failed';
+}
+
+export function OnlineBadge({ online }: { online: boolean }) {
+  return online ? (
+    <Badge variant="outline" className="gap-1 border-emerald-500/30 text-emerald-600">
+      <Wifi className="h-3 w-3" /> Online
+    </Badge>
+  ) : (
+    <Badge variant="outline" className="gap-1 text-muted-foreground">
+      <WifiOff className="h-3 w-3" /> Offline
+    </Badge>
+  );
+}
+
+export function LiveBadge({ live }: { live: boolean }) {
+  return (
+    <Badge
+      variant="outline"
+      className={live ? 'border-emerald-500/30 text-emerald-600' : 'text-muted-foreground'}
+      title={live ? 'Changes appear instantly (WebSocket)' : 'Reconnecting… (refreshing every 30 s)'}
+    >
+      <span className={`mr-1.5 inline-block h-2 w-2 rounded-full ${live ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+      {live ? 'Live' : 'Connecting'}
+    </Badge>
+  );
+}
+
+function Section({ title, icon, children, action }: { title: string; icon?: React.ReactNode; children: React.ReactNode; action?: React.ReactNode }) {
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            {icon}
+            {title}
+          </CardTitle>
+          {action}
+        </div>
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
+
+// ─── Overview + hardware ──────────────────────────────────────────────────────
+
+export function OverviewSection({ machine: m }: { machine: Machine }) {
+  const hw = m.hardware ?? {};
+  const rows: [string, React.ReactNode][] = [
+    ['IP address', <span key="ip" className="font-mono">{m.ipAddresses.length ? m.ipAddresses.join(', ') : '—'}</span>],
+    ['MAC address', <span key="mac" className="font-mono">{m.macAddress || '—'}</span>],
+    ['Windows', hw.os || m.osName || '—'],
+    ['Computer', [hw.manufacturer, hw.model].filter(Boolean).join(' ') || '—'],
+    ['Serial number', <span key="sn" className="font-mono">{hw.serial || '—'}</span>],
+    ['CPU', hw.cpu ? `${hw.cpu}${hw.cores ? ` · ${hw.cores} cores` : ''}` : '—'],
+    ['Memory', hw.ramMb ? `${(hw.ramMb / 1024).toFixed(1)} GB` : '—'],
+    ['Disk', hw.diskGb ? `${hw.diskGb} GB (${hw.diskFreeGb ?? 0} GB free)` : '—'],
+    ['Alpha version', m.clientVersion || '—'],
+    ['Registered', formatDateTime(m.registeredAt)],
+    ['Last seen', formatDateTime(m.lastSeenAt)],
+  ];
+  return (
+    <Section title="Overview">
+      <dl className="grid grid-cols-[130px_1fr] gap-x-3 gap-y-1.5 text-sm">
+        {rows.map(([k, v]) => (
+          <div key={k} className="contents">
+            <dt className="text-muted-foreground">{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </Section>
+  );
+}
+
+// ─── Status on the PC ─────────────────────────────────────────────────────────
+
+export function PcStatusSection({ machine: m }: { machine: Machine }) {
+  const s = m.pcStatus ?? {};
+  if (!m.online) {
+    return (
+      <Section title="Status on the PC">
+        <p className="text-sm text-amber-700 dark:text-amber-300">
+          The Alpha service on this PC is not reporting. Check the PC is on and connected, and that the
+          &quot;Alpha AI Tracker DLP&quot; service is running.
+        </p>
+      </Section>
+    );
+  }
+  const trackers = s.trackers ?? [];
+  const employeeAtScreen = !!s.userAtScreenIsEmployee;
+  const trackerAtScreen = trackers.some((t) => t.endsWith('(at screen)'));
+  let hint = '';
+  if (s.updateInProgress) hint = 'An update is being installed — the tracker restarts when it finishes.';
+  else if (employeeAtScreen && !trackerAtScreen)
+    hint = 'An employee is at the screen but their tracker is not running yet — it starts within ~10 s.';
+  return (
+    <Section title="Status on the PC">
+      <dl className="grid grid-cols-[160px_1fr] gap-x-3 gap-y-1.5 text-sm">
+        <dt className="text-muted-foreground">At the screen</dt>
+        <dd>
+          {s.userAtScreen ? (
+            <>
+              {s.userAtScreen}{' '}
+              <span className="text-xs text-muted-foreground">
+                ({employeeAtScreen ? 'employee' : 'not an employee account'})
+              </span>
+            </>
+          ) : (
+            <span className="text-muted-foreground">nobody signed in</span>
+          )}
+        </dd>
+        <dt className="text-muted-foreground">Tracker running for</dt>
+        <dd>{trackers.length ? trackers.join(', ') : <span className="text-muted-foreground">not running</span>}</dd>
+        <dt className="text-muted-foreground">Last automatic sign-in</dt>
+        <dd>{s.lastAutoLogin || <span className="text-muted-foreground">none yet</span>}</dd>
+      </dl>
+      {hint && <p className="mt-2 text-xs text-amber-600">{hint}</p>}
+    </Section>
+  );
+}
+
+// ─── Windows accounts ─────────────────────────────────────────────────────────
+
+export function AccountsSection({ machine: m }: { machine: Machine }) {
+  const accounts = m.localAccounts ?? [];
+  return (
+    <Section title="Windows accounts on this PC">
+      {accounts.length === 0 ? (
+        <p className="text-sm text-muted-foreground">Not reported yet.</p>
+      ) : (
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b text-left text-xs text-muted-foreground">
+              <th className="py-1.5 font-medium">Account</th>
+              <th className="py-1.5 font-medium">Profile folder</th>
+              <th className="py-1.5 font-medium">Last used</th>
+              <th className="py-1.5 text-right font-medium">Type</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y">
+            {accounts.map((a) => {
+              const protectedAdmin =
+                m.adminProtect && m.adminAccount.toLowerCase() === a.name.toLowerCase();
+              return (
+                <tr key={a.sid} className={a.enabled ? '' : 'text-muted-foreground'}>
+                  <td className="py-1.5 font-medium">{a.name}</td>
+                  <td className="py-1.5 font-mono text-xs">{a.profilePath || '—'}</td>
+                  <td className="py-1.5 text-xs">{a.lastUse ? formatDateTime(a.lastUse) : '—'}</td>
+                  <td className="py-1.5">
+                    <span className="flex justify-end gap-1">
+                      {a.isAdmin && <Badge variant="secondary">Admin</Badge>}
+                      {a.alphaManaged && <Badge variant="outline">Employee</Badge>}
+                      {protectedAdmin && (
+                        <Badge variant="outline" className="border-emerald-500/30 text-emerald-600">
+                          Protected
+                        </Badge>
+                      )}
+                      {!a.enabled && <Badge variant="outline">Disabled</Badge>}
+                    </span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </Section>
+  );
+}
+
+// ─── Employees on this PC ─────────────────────────────────────────────────────
+
+export function EmployeesSection({
+  machine: m,
+  employees,
+  onChanged,
+}: {
+  machine: Machine;
+  employees: Employee[];
+  onChanged: () => void;
+}) {
+  const [pick, setPick] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const assignedIds = new Set(m.assignments.map((a) => a.employeeId));
+  const options = useMemo(
+    () => [...employees].filter((e) => !assignedIds.has(e.employeeId)).sort((a, b) => a.name.localeCompare(b.name)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [employees, m.assignments],
+  );
+
+  async function assign() {
+    if (!pick) return;
+    setBusy('assign');
+    try {
+      const r = await machinesApi.assign(m.id, pick);
+      toast.success(r.windowsUser ? `Assigned — Windows user "${r.windowsUser}"` : 'Assigned');
+      setPick('');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function unassign(employeeId: string, name: string) {
+    if (!confirm(`Remove ${name} from ${m.hostname}? Their Windows account is disabled (files are kept) and they are signed out.`))
+      return;
+    setBusy(employeeId);
+    try {
+      await machinesApi.unassign(m.id, employeeId);
+      toast.success('Removed');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Section title="Employees on this PC" icon={<UserPlus className="h-4 w-4" />}>
+      {m.assignments.length === 0 ? (
+        <p className="mb-3 text-sm text-muted-foreground">Nobody assigned yet.</p>
+      ) : (
+        <ul className="mb-3 divide-y rounded-md border">
+          {m.assignments.map((a) => (
+            <li key={a.employeeId} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+              <div className="min-w-0">
+                <div className="font-medium">
+                  {a.employeeName || a.employeeId}{' '}
+                  <span className="text-xs text-muted-foreground">({a.employeeId})</span>
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  Windows user: <span className="font-mono">{a.windowsUser}</span>
+                </div>
+                {a.status === 'failed' && a.lastError && <div className="mt-1 text-xs text-red-600">{a.lastError}</div>}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Badge variant="outline" className={STATUS_CLASS[a.status]}>
+                  {STATUS_LABEL[a.status] ?? a.status}
+                </Badge>
+                {a.status !== 'removing' && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title="Remove from this PC"
+                    disabled={busy === a.employeeId}
+                    onClick={() => unassign(a.employeeId, a.employeeName || a.employeeId)}
+                  >
+                    <UserMinus className="h-4 w-4" />
+                  </Button>
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex gap-2">
+        <select
+          className="h-9 flex-1 rounded-md border bg-background px-3 text-sm"
+          value={pick}
+          onChange={(e) => setPick(e.target.value)}
+        >
+          <option value="">Choose an employee…</option>
+          {options.map((e) => (
+            <option key={e.employeeId} value={e.employeeId}>
+              {e.name} ({e.employeeId})
+            </option>
+          ))}
+        </select>
+        <Button size="sm" onClick={assign} disabled={!pick || busy === 'assign'}>
+          <UserPlus className="mr-2 h-4 w-4" /> Assign
+        </Button>
+      </div>
+    </Section>
+  );
+}
+
+// ─── Managed administrator ────────────────────────────────────────────────────
+
+export function AdminSection({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
+  // Windows' built-in "Administrator" is hidden and disabled by default — never offer it
+  // unless it is already switched on (or already the managed account).
+  const admins = (m.localAccounts ?? []).filter(
+    (a) =>
+      a.isAdmin &&
+      !a.alphaManaged &&
+      (!a.isBuiltinAdmin || a.enabled || a.name.toLowerCase() === m.adminAccount.toLowerCase()),
+  );
+  const preferred =
+    admins.find((a) => !a.isBuiltinAdmin && a.profilePath) ?? admins.find((a) => !a.isBuiltinAdmin) ?? admins[0];
+  const [account, setAccount] = useState(m.adminAccount || '');
+  const [password, setPassword] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const firstAdmin = preferred?.name ?? '';
+
+  useEffect(() => {
+    if (!account && firstAdmin) setAccount(m.adminAccount || firstAdmin);
+  }, [account, firstAdmin, m.adminAccount]);
+
+  async function toggleProtect(protect: boolean) {
+    if (!account) {
+      toast.error('Choose the administrator account first');
+      return;
+    }
+    setBusy(true);
+    try {
+      await machinesApi.setAdmin(m.id, account, protect);
+      toast.success(protect ? `"${account}" is now protected` : 'Protection turned off');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePassword() {
+    if (password.length < 8) {
+      toast.error('Password must be at least 8 characters');
+      return;
+    }
+    if (password !== confirmPw) {
+      toast.error('Passwords do not match');
+      return;
+    }
+    setBusy(true);
+    try {
+      await machinesApi.setPassword(m.id, account, password);
+      toast.success(`Password sent to ${m.hostname} — applied within seconds`);
+      setPassword('');
+      setConfirmPw('');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const lp = m.lastPassword;
+  return (
+    <Section
+      title="Managed administrator"
+      icon={<ShieldCheck className="h-4 w-4" />}
+      action={
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          Protect
+          <Switch checked={m.adminProtect} disabled={busy || !account} onCheckedChange={toggleProtect} />
+        </label>
+      }
+    >
+      <p className="mb-3 text-xs text-muted-foreground">
+        Protected: the PC keeps this account enabled and an administrator, and its profile can&apos;t be deleted.
+      </p>
+      <select
+        className="mb-2 h-9 w-full rounded-md border bg-background px-3 text-sm"
+        value={account}
+        onChange={(e) => setAccount(e.target.value)}
+      >
+        {admins.length === 0 && <option value="">No administrator accounts reported yet</option>}
+        {admins.map((a) => (
+          <option key={a.sid} value={a.name}>
+            {a.name}
+            {a.isBuiltinAdmin ? ' (built-in Administrator)' : ''}
+            {!a.enabled ? ' — disabled' : ''}
+          </option>
+        ))}
+      </select>
+      {m.adminProtect && m.adminStatus && (
+        <p className={`mb-3 text-xs ${m.adminStatus.startsWith('ok') ? 'text-emerald-600' : 'text-amber-600'}`}>
+          {m.adminStatus}
+        </p>
+      )}
+      <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+        <Input
+          type="password"
+          autoComplete="new-password"
+          placeholder="New password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+        />
+        <Input
+          type="password"
+          autoComplete="new-password"
+          placeholder="Confirm password"
+          value={confirmPw}
+          onChange={(e) => setConfirmPw(e.target.value)}
+        />
+        <Button size="sm" onClick={savePassword} disabled={busy || !account || !password}>
+          <KeyRound className="mr-2 h-4 w-4" /> Set password
+        </Button>
+      </div>
+      {lp && (
+        <p
+          className={`mt-2 text-xs ${
+            lp.status === 'applied' ? 'text-emerald-600' : lp.status === 'failed' ? 'text-red-600' : 'text-muted-foreground'
+          }`}
+        >
+          Last password change for &quot;{lp.user}&quot;:{' '}
+          {lp.status === 'applied' ? 'applied' : lp.status === 'failed' ? `failed — ${lp.error}` : 'waiting for the PC'} ·{' '}
+          {formatDateTime(lp.updatedAt)}
+        </p>
+      )}
+    </Section>
+  );
+}
+
+// ─── Rule set for this PC ─────────────────────────────────────────────────────
+
+export function RuleSetSection({ machine: m }: { machine: Machine }) {
+  const [sets, setSets] = useState<RuleSet[]>([]);
+  const [current, setCurrent] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    Promise.all([ruleSetsApi.list(), ruleSetsApi.assignments()])
+      .then(([s, a]) => {
+        setSets(s.ruleSets);
+        setCurrent(a.machines.find((x) => x.id === m.id)?.ruleSetId ?? null);
+      })
+      .catch(() => {})
+      .finally(() => setLoaded(true));
+  }, [m.id]);
+
+  async function change(value: string) {
+    const id = value ? Number(value) : null;
+    try {
+      await ruleSetsApi.assignMachine(m.id, id);
+      setCurrent(id);
+      toast.success('Rule set updated');
+    } catch (e) {
+      toast.error(errMsg(e));
+    }
+  }
+
+  return (
+    <Section title="Rule set for this PC" icon={<Layers className="h-4 w-4" />}>
+      <p className="mb-3 text-xs text-muted-foreground">
+        Used when the signed-in employee has no rule set of their own. No rule set = nothing blocked.
+      </p>
+      <select
+        className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+        value={current ?? ''}
+        disabled={!loaded}
+        onChange={(e) => change(e.target.value)}
+      >
+        <option value="">No rules (nothing blocked)</option>
+        {sets.map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.name}
+          </option>
+        ))}
+      </select>
+    </Section>
+  );
+}

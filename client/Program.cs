@@ -1171,6 +1171,24 @@ try
                 LaunchSeparateGuiProcess();
             });
         };
+        // Headless tracker in a Windows account Alpha created for an employee (started by the
+        // DLP service): sign that employee in automatically — there is no window to do it.
+        if (OperatingSystem.IsWindows())
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var vm = host.Services.GetRequiredService<client.ViewModels.MainViewModel>();
+                    await vm.HeadlessAutoLoginAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[client] headless automatic sign-in failed to start: {ex.Message}");
+                }
+            });
+        }
+
         // WaitForShutdownAsync is tied to IHostApplicationLifetime. The previous
         // uncancellable Task.Delay kept the process alive after SIGTERM even though
         // ConsoleLifetime had fired ApplicationStopping; systemd eventually had to

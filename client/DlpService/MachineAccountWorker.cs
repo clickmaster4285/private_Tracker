@@ -151,6 +151,20 @@ public sealed class MachineAccountWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// PC shutting down / restarting (users are already signed out by now): forget the last
+    /// signed-in user once more so the next boot shows the user list instead of signing the
+    /// last (passwordless) employee in automatically.
+    /// </summary>
+    public override Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try { MachineInventory.ForgetLastSignedInUser(); } catch { /* best effort */ }
+        }
+        return base.StopAsync(cancellationToken);
+    }
+
     private void LogOnce(string msg)
     {
         if (_loggedOff) return;
@@ -219,6 +233,9 @@ public sealed class MachineAccountWorker : BackgroundService
         }
         var accountsJson = JsonSerializer.Serialize(MachineInventory.LocalAccounts(ManagedMarker));
         var sendAccounts = accountsJson != _lastAccountsJson;
+        // "Status on the PC" for the web: who is at the screen, where trackers run, last auto sign-in.
+        var statusJson = JsonSerializer.Serialize(MachineInventory.TrackerStatus(ServiceIdentity.ExecutableName, ManagedMarker));
+        var sendStatus = statusJson != _lastStatusJson;
 
         var resp = await PostSyncAsync(auth, new
         {
@@ -228,11 +245,13 @@ public sealed class MachineAccountWorker : BackgroundService
             commandResults = TakeResults(),
             hardware = hardwareJson is null ? null : JsonDocument.Parse(hardwareJson).RootElement as object,
             localAccounts = sendAccounts ? JsonDocument.Parse(accountsJson).RootElement as object : null,
+            pcStatus = sendStatus ? JsonDocument.Parse(statusJson).RootElement as object : null,
             adminStatus = _adminStatusToSend,
         }, ct);
         if (resp is null) return false;
         if (hardwareJson != null) _lastHardwareJson = hardwareJson;
         if (sendAccounts) _lastAccountsJson = accountsJson;
+        if (sendStatus) _lastStatusJson = statusJson;
         _adminStatusToSend = null;
 
         var changed = false;
@@ -249,7 +268,8 @@ public sealed class MachineAccountWorker : BackgroundService
         if (_signInListChanged)
         {
             _signInListChanged = false;
-            _logger.LogInformation("Sign-in screen: {Result}", MachineInventory.RefreshSignInScreen());
+            _logger.LogInformation("Sign-in screen: {Result}",
+                MachineInventory.ForgetLastSignedInUser() ?? "account list updates the next time the sign-in screen opens");
         }
 
         // 2. One-shot commands (administrator password from the web).
@@ -347,6 +367,7 @@ public sealed class MachineAccountWorker : BackgroundService
     private string? _lastAdminStatus;
     private string? _adminStatusToSend;
     private bool _signInListChanged;
+    private string? _lastStatusJson;
 
     private void AddReport(AccountReport r)
     {
@@ -389,9 +410,13 @@ public sealed class MachineAccountWorker : BackgroundService
     internal static async Task<string> RequestLoginCodeAsync(
         DlpConfig cfg, IHttpClientFactory httpFactory, string windowsSid, CancellationToken ct)
     {
+        var who = SidToName(windowsSid);
         var auth = LoadAuth(cfg);
         if (auth == null)
+        {
+            NoteAutoLogin(who, "PC not registered with the server yet");
             return JsonSerializer.Serialize(new { ok = false, error = "pc_not_registered" });
+        }
         var client = httpFactory.CreateClient("dlp");
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/login-code")
         {
@@ -406,15 +431,33 @@ public sealed class MachineAccountWorker : BackgroundService
         {
             string msg = $"server_{(int)resp.StatusCode}";
             try { msg = JsonDocument.Parse(body).RootElement.GetProperty("message").GetString() ?? msg; } catch { }
+            NoteAutoLogin(who, msg);
             return JsonSerializer.Serialize(new { ok = false, error = msg, status = (int)resp.StatusCode });
         }
         using var doc = JsonDocument.Parse(body);
+        NoteAutoLogin(who, "sign-in code issued for " + doc.RootElement.GetProperty("employeeId").GetString());
         return JsonSerializer.Serialize(new
         {
             ok = true,
             employeeId = doc.RootElement.GetProperty("employeeId").GetString(),
             secretKey = doc.RootElement.GetProperty("secretKey").GetString(),
         });
+    }
+
+    /// <summary>Last automatic sign-in request (shown on the web under "Status on the PC").</summary>
+    internal static string LastAutoLogin { get; private set; } = "";
+
+    private static void NoteAutoLogin(string who, string result) =>
+        LastAutoLogin = $"{DateTimeOffset.Now:HH:mm:ss} {who}: {result}";
+
+    private static string SidToName(string sid)
+    {
+        try
+        {
+            var n = new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
+            return n[(n.LastIndexOf('\\') + 1)..];
+        }
+        catch { return sid; }
     }
 
     /// <summary>SID of the process on the other end of the pipe (from its own token — cannot be faked).</summary>

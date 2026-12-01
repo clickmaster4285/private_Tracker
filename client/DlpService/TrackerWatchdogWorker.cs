@@ -73,6 +73,14 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
         if (File.Exists(TeardownGate.PathIn(_cfg.DataDir)))
             return;
 
+        // (One user at a time is enforced by SessionSwitchWorker every 2 s.)
+
+        // Nobody signed in at the screen (sign-out / restart): forget the last user so the
+        // sign-in screen pre-selects nobody — employee accounts have no password.
+        var forgot = MachineInventory.ForgetLastSignedInUser();
+        if (forgot != null)
+            _log.LogInformation("Sign-in screen: {Note}", forgot);
+
         // Stale update_in_progress (failed helper) must not park relaunch forever.
         if (UpdatePaths.IsUpdateInProgressBlocking())
             return;
@@ -81,8 +89,23 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
         // screen is signed into a Windows account Alpha created for an employee — start the
         // tracker there so it signs that employee in automatically (fresh PC, first sign-in).
         var hasLogin = DeviceCredentialStore.TryLoad(out _, out var tok) && !string.IsNullOrWhiteSpace(tok);
-        if (!hasLogin && !MachineInventory.ActiveUserIsAlphaManaged(MachineAccountWorker.ManagedMarker))
+        var employeeAtScreen = MachineInventory.ActiveUserIsAlphaManaged(MachineAccountWorker.ManagedMarker);
+        if (!hasLogin && !employeeAtScreen)
             return;
+
+        // The tracker follows the employee at the screen: a tracker left running in another
+        // (switched-away) session — e.g. the admin's, started by the installer — holds the
+        // one-per-PC lock and would keep this employee's tracker from ever starting.
+        if (employeeAtScreen)
+        {
+            var closed = MachineInventory.CloseTrackersOutsideActiveSession(ServiceIdentity.ExecutableName);
+            if (closed > 0)
+            {
+                _log.LogWarning("Watchdog: closed {N} tracker(s) in other sessions — starting it for the employee at the screen", closed);
+                _lastLaunchAttempt = DateTimeOffset.MinValue;
+                Thread.Sleep(1500); // let the old instance release its lock
+            }
+        }
 
         var path = ResolveClientExe();
         if (path is null)
