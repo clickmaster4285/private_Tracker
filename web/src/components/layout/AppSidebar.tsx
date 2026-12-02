@@ -380,26 +380,28 @@ const navSections: NavSection[] = [
             path: "/dlp-alerts",
             module: "dlp-alerts",
           },
-          {
-            label: "DLP Rules",
-            path: "/dlp-rules",
-            module: "dlp-rules",
-          },
+          // DLP Rules removed — its switches are in Settings → Runtime Policies.
+          // {
+          //   label: "DLP Rules",
+          //   path: "/dlp-rules",
+          //   module: "dlp-rules",
+          // },
           {
             label: "Rule Sets (per employee / PC)",
             path: "/dlp-rules/rule-sets",
             module: "dlp-rules",
           },
-          {
-            label: "Web Blocker",
-            path: "/web-blocker",
-            module: "web-blocker",
-          },
-          {
-            label: "Shadow IT",
-            path: "/shadow-it",
-            module: "shadow-it",
-          },
+          // Web Blocker / Shadow IT removed — "Internet block" in Runtime Policies does this.
+          // {
+          //   label: "Web Blocker",
+          //   path: "/web-blocker",
+          //   module: "web-blocker",
+          // },
+          // {
+          //   label: "Shadow IT",
+          //   path: "/shadow-it",
+          //   module: "shadow-it",
+          // },
           {
             label: "Antivirus",
             path: "/antivirus",

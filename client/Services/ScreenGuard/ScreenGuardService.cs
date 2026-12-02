@@ -235,13 +235,19 @@ public sealed class ScreenGuardService : BackgroundService
             return 100;
         }
 
+        using var bgr = ToBgr(frame);
+
+        // Camera covered (hand / tape / paper on the lens): lock at once, only an admin unlocks.
+        // Checked before the face-lock pause and the phone check - a covered camera blinds both.
+        if (CheckCameraBlocked(bgr, yielding))
+            return 500;
+
         if (yielding && _warmedUp)
         {
             _liveStatus = "SCREENGUARD: loaded — waiting for the face lock to finish";
             return 2000;
         }
 
-        using var bgr = ToBgr(frame);
         var started = Environment.TickCount64;
         var (annotated, status) = _engine!.ProcessFrame(bgr);
         annotated.Dispose();
@@ -431,6 +437,72 @@ public sealed class ScreenGuardService : BackgroundService
         }
         catch { /* unreadable: treat as none */ }
         return list;
+    }
+
+    private DateTime? _coveredSinceUtc;
+    private bool _blockedArmed = true;
+    private DateTime _nextCoverLogUtc = DateTime.MinValue;
+
+    /// <summary>
+    /// True while the camera picture is covered. Covered = very dark, or almost no detail (a hand
+    /// pressed on the lens is one smooth, blurry colour). After ALPHA_SCREENGUARD_CAMERA_BLOCKED_SEC
+    /// of that: PERSON_ALERT reason "camera_blocked" -> ScreenGuard lock (admin unlock) + alert with
+    /// the picture and the desktop. Fires once; re-arms when the camera sees again.
+    /// </summary>
+    private bool CheckCameraBlocked(Mat bgr, bool faceLockOpen)
+    {
+        if (!_config.ScreenGuardLockOnCameraBlocked || _engine is null) return false;
+        double mean, detail;
+        try
+        {
+            using var gray = new Mat();
+            Cv2.CvtColor(bgr, gray, ColorConversionCodes.BGR2GRAY);
+            using var small = new Mat();
+            Cv2.Resize(gray, small, new OpenCvSharp.Size(160, 120), 0, 0, InterpolationFlags.Area);
+            mean = Cv2.Mean(small).Val0;
+            using var lap = new Mat();
+            Cv2.Laplacian(small, lap, MatType.CV_64F);
+            Cv2.MeanStdDev(lap, out _, out var lapStd);
+            detail = lapStd.Val0 * lapStd.Val0 / 10.0; // Laplacian variance, scaled down
+        }
+        catch
+        {
+            return false;
+        }
+
+        var covered = mean < _config.ScreenGuardCameraDarkMean || detail < _config.ScreenGuardCameraBlurMax;
+        if (DateTime.UtcNow >= _nextCoverLogUtc && (covered || detail < _config.ScreenGuardCameraBlurMax * 3))
+        {
+            _nextCoverLogUtc = DateTime.UtcNow.AddSeconds(5);
+            _logger.LogInformation("ScreenGuard camera picture: brightness={Mean:F0} detail={Detail:F1} covered={Covered}",
+                mean, detail, covered);
+        }
+        if (!covered)
+        {
+            _coveredSinceUtc = null;
+            _blockedArmed = true;
+            return false;
+        }
+        _coveredSinceUtc ??= DateTime.UtcNow;
+        _liveStatus = "SCREENGUARD: camera covered";
+        // While the face lock is open the desktop is already covered and the camera may be just
+        // starting (first frames can be black) - lock only once it has stayed covered a while.
+        var needSec = faceLockOpen ? Math.Max(5, _config.ScreenGuardCameraBlockedSec) : _config.ScreenGuardCameraBlockedSec;
+        if (!_blockedArmed || (DateTime.UtcNow - _coveredSinceUtc.Value).TotalSeconds < needSec)
+            return true;
+
+        _blockedArmed = false;
+        byte[]? jpeg = null;
+        try { Cv2.ImEncode(".jpg", bgr, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 85)); }
+        catch { /* the alert still goes out without the picture */ }
+        _logger.LogWarning("ScreenGuard: camera covered (brightness {Mean:F0}, detail {Detail:F1}) - locking the PC", mean, detail);
+        _engine.Session.LogPersonAlert("camera_blocked", 0, "", 0, jpeg, new Dictionary<string, double>
+        {
+            ["brightness"] = mean,
+            ["detail"] = detail,
+            ["covered_s"] = (DateTime.UtcNow - _coveredSinceUtc.Value).TotalSeconds,
+        });
+        return true;
     }
 
     /// <summary>

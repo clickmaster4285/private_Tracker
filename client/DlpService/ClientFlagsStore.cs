@@ -74,6 +74,8 @@ internal static class ClientFlagsStore
         public bool LogonHours { get; set; } = true;
         public bool PolicyGate { get; set; } = true;
         public bool DlpEnabled { get; set; } = true;
+        public bool? DownloadBlock { get; set; }
+        public bool? UploadBlock { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -92,6 +94,8 @@ internal static class ClientFlagsStore
             LogonHours = f.LogonHours,
             PolicyGate = f.PolicyGate,
             DlpEnabled = f.DlpEnabled,
+            DownloadBlock = f.DownloadBlock,
+            UploadBlock = f.UploadBlock,
         };
 
         public ClientFlags ToFlags() => new()
@@ -111,6 +115,8 @@ internal static class ClientFlagsStore
             LogonHours = LogonHours,
             PolicyGate = PolicyGate,
             DlpEnabled = DlpEnabled,
+            DownloadBlock = DownloadBlock,
+            UploadBlock = UploadBlock,
         };
     }
 }

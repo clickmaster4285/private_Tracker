@@ -58,6 +58,10 @@ public sealed class DlpConfig
     /// false = never applied on this PC; leftovers we wrote are cleared.
     /// </summary>
     public bool FileTransferBlock { get; private set; } = true;
+    /// <summary>Runtime Policies "Block file downloads (browser)". null = server did not send it → DLP Rules decide.</summary>
+    public bool? DownloadBlock { get; private set; }
+    /// <summary>Runtime Policies "Block file uploads (browser)". null = server did not send it → DLP Rules decide.</summary>
+    public bool? UploadBlock { get; private set; }
     /// <summary>
     /// Startup apps (Run keys + Startup folders) default OFF; only product, Windows
     /// components and published allow.apps stay on. false = restore what we turned off.
@@ -341,6 +345,8 @@ public sealed class DlpConfig
         if (flags.DeleteBlock is bool del) DeleteBlock = del;
         if (flags.StartupBlock is bool startup) StartupBlock = startup;
         if (flags.SingleSession is bool single) SingleSession = single;
+        DownloadBlock = flags.DownloadBlock;
+        UploadBlock = flags.UploadBlock;
 
         Enabled = Enabled && flags.DlpEnabled;
         AvEnforce = AvEnforce && flags.Antivirus;

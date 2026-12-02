@@ -206,6 +206,14 @@ public class AppConfig
     public bool ScreenGuardLockOnMultipleFaces { get; init; } = true;
     /// <summary>Lock when the face in front is not the logged-in employee (needs the login face templates).</summary>
     public bool ScreenGuardLockOnUnknownPerson { get; init; } = true;
+    /// <summary>Camera covered (hand / tape / paper on the lens) -> admin-unlock ScreenGuard lock + alert.</summary>
+    public bool ScreenGuardLockOnCameraBlocked { get; init; } = true;
+    /// <summary>Picture must stay covered this long (seconds) - skips one dark frame while the camera adjusts.</summary>
+    public double ScreenGuardCameraBlockedSec { get; init; } = 1.0;
+    /// <summary>Average brightness (0-255) below this = covered / black picture.</summary>
+    public double ScreenGuardCameraDarkMean { get; init; } = 35;
+    /// <summary>Picture detail (edge strength) below this = covered (a hand on the lens is one smooth blur).</summary>
+    public double ScreenGuardCameraBlurMax { get; init; } = 6;
     public int ScreenGuardStreakOn { get; init; } = 3;
     public int ScreenGuardStreakOff { get; init; } = 3;
     /// <summary>Seconds the phone must stay in capture position before alerting (converted to frames by real speed).</summary>
@@ -366,6 +374,10 @@ public class AppConfig
             ScreenGuardMinDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MIN_DISTANCE_CM"), 50), 0, 500),
             ScreenGuardLockOnMultipleFaces = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES") is not ("0" or "false" or "False"),
             ScreenGuardLockOnUnknownPerson = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_UNKNOWN_PERSON") is not ("0" or "false" or "False"),
+            ScreenGuardLockOnCameraBlocked = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_CAMERA_BLOCKED") is not ("0" or "false" or "False"),
+            ScreenGuardCameraBlockedSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_CAMERA_BLOCKED_SEC"), 1.0), 0, 30),
+            ScreenGuardCameraDarkMean = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_CAMERA_DARK_MEAN"), 35), 0, 255),
+            ScreenGuardCameraBlurMax = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_CAMERA_BLUR_MAX"), 6), 0, 1000),
             ScreenGuardStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_ON"), out var sgOn) ? sgOn : 3, 1, 20),
             ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 0), 0, 255),
             ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),

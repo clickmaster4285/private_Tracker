@@ -1974,7 +1974,7 @@ export interface ScreenGuardLock {
   unlockNote: string;
   hasSnapshot: boolean;
   hasScreen: boolean;
-  /** Why the PC locked: capture | multiple_persons | unknown_person. */
+  /** Why the PC locked: capture | multiple_persons | unknown_person | camera_blocked. */
   reason: string;
 }
 
@@ -3177,6 +3177,8 @@ export interface RuntimeSettings {
   logonHours: boolean;
   policyGate: boolean;
   dlpEnabled: boolean;
+  downloadBlock: boolean;
+  uploadBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

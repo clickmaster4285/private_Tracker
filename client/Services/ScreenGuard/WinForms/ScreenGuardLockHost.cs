@@ -249,6 +249,8 @@ public static class ScreenGuardLockHost
                 {
                     "multiple_persons" => ("⚠  MORE THAN ONE PERSON DETECTED",
                         "More than one person is in front of this screen. Only you may sit at this PC."),
+                    "camera_blocked" => ("⚠  CAMERA BLOCKED",
+                        "The camera was covered. The camera must see you at all times while you work at this PC."),
                     "unknown_person" => ("⚠  UNAUTHORISED PERSON DETECTED",
                         "The person in front of this screen is not the employee signed in to this PC."),
                     _ => ("⚠  SCREEN CAPTURE DETECTED",

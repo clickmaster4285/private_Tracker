@@ -22,7 +22,7 @@ const runtimeSettingsSelect = `
 	SELECT usb_block, file_transfer_block, network_lockdown, app_block,
 	       face_verify, screen_guard, webcam, screenshots, live_stream,
 	       antivirus, camera_gate, login_reboot, logon_hours, policy_gate,
-	       dlp_enabled, updated_at, updated_by::text
+	       dlp_enabled, download_block, upload_block, updated_at, updated_by::text
 	FROM org_runtime_settings WHERE id = 1`
 
 func scanRuntimeSettings(row pgx.Row) (models.OrgRuntimeSettings, error) {
@@ -32,7 +32,7 @@ func scanRuntimeSettings(row pgx.Row) (models.OrgRuntimeSettings, error) {
 		&s.UsbBlock, &s.FileTransferBlock, &s.NetworkLockdown, &s.AppBlock,
 		&s.FaceVerify, &s.ScreenGuard, &s.Webcam, &s.Screenshots, &s.LiveStream,
 		&s.Antivirus, &s.CameraGate, &s.LoginReboot, &s.LogonHours, &s.PolicyGate,
-		&s.DlpEnabled, &s.UpdatedAt, &updatedBy,
+		&s.DlpEnabled, &s.DownloadBlock, &s.UploadBlock, &s.UpdatedAt, &updatedBy,
 	)
 	if err != nil {
 		return s, err
@@ -78,18 +78,22 @@ func (r *RuntimeSettingsRepo) Update(ctx context.Context, patch map[string]bool,
 	apply(&cur.LogonHours, "logonHours")
 	apply(&cur.PolicyGate, "policyGate")
 	apply(&cur.DlpEnabled, "dlpEnabled")
+	apply(&cur.DownloadBlock, "downloadBlock")
+	apply(&cur.UploadBlock, "uploadBlock")
+	// The old "file transfer" switch follows the two new ones (older trackers still read it).
+	cur.FileTransferBlock = cur.DownloadBlock || cur.UploadBlock
 
 	_, err = r.pool.Exec(ctx, `
 		UPDATE org_runtime_settings SET
 			usb_block=$1, file_transfer_block=$2, network_lockdown=$3, app_block=$4,
 			face_verify=$5, screen_guard=$6, webcam=$7, screenshots=$8, live_stream=$9,
 			antivirus=$10, camera_gate=$11, login_reboot=$12, logon_hours=$13, policy_gate=$14,
-			dlp_enabled=$15, updated_at=now(), updated_by=$16::uuid
+			dlp_enabled=$15, download_block=$17, upload_block=$18, updated_at=now(), updated_by=$16::uuid
 		WHERE id = 1`,
 		cur.UsbBlock, cur.FileTransferBlock, cur.NetworkLockdown, cur.AppBlock,
 		cur.FaceVerify, cur.ScreenGuard, cur.Webcam, cur.Screenshots, cur.LiveStream,
 		cur.Antivirus, cur.CameraGate, cur.LoginReboot, cur.LogonHours, cur.PolicyGate,
-		cur.DlpEnabled, updatedBy,
+		cur.DlpEnabled, updatedBy, cur.DownloadBlock, cur.UploadBlock,
 	)
 	if err != nil {
 		return cur, err
@@ -103,8 +107,9 @@ func (r *DlpRepo) SnapshotClientFlags(ctx context.Context, version int64, flags 
 		INSERT INTO dlp_policy_client_flags (
 			policy_version, usb_block, file_transfer_block, network_lockdown, app_block,
 			face_verify, screen_guard, webcam, screenshots, live_stream,
-			antivirus, camera_gate, login_reboot, logon_hours, policy_gate, dlp_enabled
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			antivirus, camera_gate, login_reboot, logon_hours, policy_gate, dlp_enabled,
+			download_block, upload_block
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		ON CONFLICT (policy_version) DO UPDATE SET
 			usb_block=EXCLUDED.usb_block, file_transfer_block=EXCLUDED.file_transfer_block,
 			network_lockdown=EXCLUDED.network_lockdown, app_block=EXCLUDED.app_block,
@@ -112,12 +117,13 @@ func (r *DlpRepo) SnapshotClientFlags(ctx context.Context, version int64, flags 
 			webcam=EXCLUDED.webcam, screenshots=EXCLUDED.screenshots, live_stream=EXCLUDED.live_stream,
 			antivirus=EXCLUDED.antivirus, camera_gate=EXCLUDED.camera_gate,
 			login_reboot=EXCLUDED.login_reboot, logon_hours=EXCLUDED.logon_hours,
-			policy_gate=EXCLUDED.policy_gate, dlp_enabled=EXCLUDED.dlp_enabled`,
+			policy_gate=EXCLUDED.policy_gate, dlp_enabled=EXCLUDED.dlp_enabled,
+			download_block=EXCLUDED.download_block, upload_block=EXCLUDED.upload_block`,
 		version,
 		flags.UsbBlock, flags.FileTransferBlock, flags.NetworkLockdown, flags.AppBlock,
 		flags.FaceVerify, flags.ScreenGuard, flags.Webcam, flags.Screenshots, flags.LiveStream,
 		flags.Antivirus, flags.CameraGate, flags.LoginReboot, flags.LogonHours, flags.PolicyGate,
-		flags.DlpEnabled,
+		flags.DlpEnabled, flags.DownloadBlock, flags.UploadBlock,
 	)
 	return err
 }
@@ -128,12 +134,13 @@ func (r *DlpRepo) GetPolicyClientFlags(ctx context.Context, version int64) (mode
 	err := r.db().QueryRow(ctx, `
 		SELECT usb_block, file_transfer_block, network_lockdown, app_block,
 		       face_verify, screen_guard, webcam, screenshots, live_stream,
-		       antivirus, camera_gate, login_reboot, logon_hours, policy_gate, dlp_enabled
+		       antivirus, camera_gate, login_reboot, logon_hours, policy_gate, dlp_enabled,
+		       download_block, upload_block
 		FROM dlp_policy_client_flags WHERE policy_version=$1`, version).Scan(
 		&f.UsbBlock, &f.FileTransferBlock, &f.NetworkLockdown, &f.AppBlock,
 		&f.FaceVerify, &f.ScreenGuard, &f.Webcam, &f.Screenshots, &f.LiveStream,
 		&f.Antivirus, &f.CameraGate, &f.LoginReboot, &f.LogonHours, &f.PolicyGate,
-		&f.DlpEnabled,
+		&f.DlpEnabled, &f.DownloadBlock, &f.UploadBlock,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return f, false, nil

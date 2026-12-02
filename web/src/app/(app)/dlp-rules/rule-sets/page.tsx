@@ -19,12 +19,12 @@ import {
 } from '@/lib/api';
 
 const SWITCH_INFO: Record<string, { label: string; hint: string; group: 'Blocking' | 'Monitoring' }> = {
-  networkLockdown: { label: 'Internet lockdown', hint: 'Only the allowed websites below can be reached', group: 'Blocking' },
-  webBlock: { label: 'Website blocker', hint: 'Apply the Web Blocker rules', group: 'Blocking' },
+  networkLockdown: { label: 'Internet block', hint: 'Only the allowed websites below can be reached', group: 'Blocking' },
   appBlock: { label: 'App blocking', hint: 'Only the allowed apps below can run', group: 'Blocking' },
   usbBlock: { label: 'USB storage block', hint: 'Block USB drives', group: 'Blocking' },
   portBlock: { label: 'Port / device control', hint: 'Apply Ports Control rules', group: 'Blocking' },
-  fileTransferBlock: { label: 'File transfer block', hint: 'Block uploads / file pickers in browsers', group: 'Blocking' },
+  downloadBlock: { label: 'Block file downloads', hint: 'No downloads in Chrome / Edge / Brave', group: 'Blocking' },
+  uploadBlock: { label: 'Block file uploads', hint: 'No "Choose file" in Chrome / Edge / Brave', group: 'Blocking' },
   deleteBlock: { label: 'Delete block', hint: 'Stop deleting files on drives', group: 'Blocking' },
   startupBlock: { label: 'Startup apps block', hint: 'Stop apps adding themselves to startup', group: 'Blocking' },
   singleSession: { label: 'Single Windows session', hint: 'Sign out other users on the PC', group: 'Blocking' },

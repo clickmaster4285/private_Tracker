@@ -77,7 +77,7 @@ const CLASS_INFO: Record<string, ClassInfo> = {
     label: 'Network adapters',
     desc: 'Ethernet, Wi-Fi and VPN adapters. Shown for visibility — never disabled here (that would take the PC offline).',
     icon: Network,
-    risky: 'To block internet while keeping the management server reachable, use Allowlists → Web (Network Lockdown).',
+    risky: 'To block internet while keeping the management server reachable, use Allowlists → Web (Internet block).',
   },
   Bluetooth: { label: 'Bluetooth', desc: 'Bluetooth radios and paired devices.', icon: Bluetooth, risky: 'Bluetooth keyboards, mice and headsets will stop working.' },
   Modem: { label: 'Mobile broadband', desc: 'Modems and 4G / 5G adapters.', icon: Network },
@@ -179,7 +179,7 @@ function PortsBody({
     queryKey: ['device-control-rules'],
     queryFn: () => portControlApi.listRules(),
   });
-  // Same Network Lockdown switch as Allowlists → Web (blocks internet, keeps server/LAN).
+  // Same Internet block switch as Allowlists → Web (blocks internet, keeps server/LAN).
   const lockdownQ = useQuery({
     queryKey: ['dlp-lockdown'],
     queryFn: () => dlpApi.lockdown.get(),
@@ -651,7 +651,7 @@ function ClassGroup({
           {isNet && (
             <p className="text-xs text-amber-700 dark:text-amber-400 mt-1.5 flex flex-wrap items-center gap-x-1 gap-y-0.5">
               <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
-              Adapters stay enabled. Internet lock uses Network Lockdown (same as{' '}
+              Adapters stay enabled. Internet lock uses Internet block (same as{' '}
               <Link href="/allowlists/web" className="underline font-medium inline-flex items-center gap-0.5">
                 Allowlists → Web
                 <ExternalLink className="w-3 h-3" />

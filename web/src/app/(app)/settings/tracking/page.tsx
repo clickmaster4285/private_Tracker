@@ -29,8 +29,9 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
       // Master first: everything below (and the blockers in other sections) depends on it.
       { key: 'dlpEnabled', label: 'DLP master enable', description: 'Main switch for all blocking. Off = every switch that needs it goes off too. Hybrid: also needs ALPHA_DLP_ENABLED on the PC.', hybrid: true },
       { key: 'usbBlock', label: 'USB storage blocking', description: 'Block USB drives (mass storage) on every PC.' },
-      { key: 'fileTransferBlock', label: 'File transfer blocking', description: 'Block browser downloads/uploads when rules require it.' },
-      { key: 'networkLockdown', label: 'Network lockdown', description: 'Default-deny internet; only allowlisted hosts.' },
+      { key: 'downloadBlock', label: 'Block file downloads (browser)', description: 'Stops every download in Chrome, Edge and Brave. Allow only those browsers in App Allow List so others cannot bypass it.' },
+      { key: 'uploadBlock', label: 'Block file uploads (browser)', description: 'Disables the "Choose file" box in Chrome, Edge and Brave, so files cannot be attached to any website.' },
+      { key: 'networkLockdown', label: 'Internet block', description: 'No internet except the allowlisted websites.' },
       { key: 'appBlock', label: 'Application blocking', description: 'AppLocker: only allowlisted apps may run.' },
     ],
   },
@@ -72,7 +73,8 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
  */
 const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
   usbBlock: ['dlpEnabled'],
-  fileTransferBlock: ['dlpEnabled'],
+  downloadBlock: ['dlpEnabled'],
+  uploadBlock: ['dlpEnabled'],
   networkLockdown: ['dlpEnabled'],
   appBlock: ['dlpEnabled'],
   logonHours: ['dlpEnabled'],

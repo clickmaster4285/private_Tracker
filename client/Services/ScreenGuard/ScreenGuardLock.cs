@@ -12,7 +12,7 @@ public sealed class ScreenGuardLockState
     public string EmployeeId { get; set; } = "";
     public DateTimeOffset LockedAt { get; set; }
     public double? CaptureProb { get; set; }
-    /// <summary>capture | multiple_persons | unknown_person - picks the lock screen's wording.</summary>
+    /// <summary>capture | multiple_persons | unknown_person | camera_blocked - picks the lock screen's wording.</summary>
     public string Reason { get; set; } = "capture";
 }
 
