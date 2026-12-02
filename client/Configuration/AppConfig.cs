@@ -107,7 +107,7 @@ public class AppConfig
     /// While soft-lock is open, kill non-critical user-session apps so CPU/GPU go to verify.
     /// Never kills shell / DLP / tracker. Default true.
     /// </summary>
-    public bool FaceVerifyKillApps { get; init; } = true;
+    public bool FaceVerifyKillApps { get; init; } = false;
     /// <summary>Face soft-lock only unlocks inside the employee's shift (ALPHA_FACE_SHIFT_GATE).</summary>
     public bool FaceShiftGate { get; init; } = true;
     /// <summary>Minutes before shift start that unlock is allowed (ALPHA_FACE_SHIFT_EARLY_MIN, 0–240).</summary>
@@ -329,7 +329,7 @@ public class AppConfig
                 double.TryParse(GetEnv("ALPHA_FACE_MATCH_THRESHOLD"), System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var faceTh) ? faceTh : 0.8,
                 0.05, 0.99)),
-            FaceVerifyKillApps = GetEnv("ALPHA_FACE_VERIFY_KILL_APPS") is not ("0" or "false" or "False"),
+            FaceVerifyKillApps = GetEnv("ALPHA_FACE_VERIFY_KILL_APPS") is "1" or "true" or "True",
             FaceShiftGate = GetEnv("ALPHA_FACE_SHIFT_GATE") is not ("0" or "false" or "False"),
             ShiftEndSignOut = GetEnv("ALPHA_SHIFT_END_SIGNOUT") is not ("0" or "false" or "False"),
             FaceShiftEarlyMinutes = int.TryParse(GetEnv("ALPHA_FACE_SHIFT_EARLY_MIN"), out var earlyMin)

@@ -17,8 +17,9 @@ public static class FaceVerifyAppKiller
     public static void StartIfEnabled()
     {
         if (!OperatingSystem.IsWindows()) return;
+        // Opt-in only: apps are never closed unless ALPHA_FACE_VERIFY_KILL_APPS=true is set on purpose.
         var env = Environment.GetEnvironmentVariable("ALPHA_FACE_VERIFY_KILL_APPS");
-        if (env is "0" or "false" or "False") return;
+        if (env is not ("1" or "true" or "True")) return;
 
         lock (Gate)
         {

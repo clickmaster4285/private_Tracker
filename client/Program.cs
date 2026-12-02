@@ -414,9 +414,7 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
         client.Core.FaceCameraHandoff.Clear(); // a crashed earlier check must not keep the camera away
         // Preload CPU onnxruntime.dll (+ CRT) before any ORT type touch.
         client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
-        // Away lock (employee stepped away): keep their apps and unsaved work open.
-        if (client.Services.FaceVerify.FaceVerifySession.TryRead()?.Trigger is not ("away" or "update"))
-            client.Services.FaceVerify.FaceVerifyAppKiller.StartIfEnabled();
+        // Locks never close the employee's apps: everything keeps running behind the lock screen.
         // Soft-lock stays at Normal priority (High pegged weak office CPUs).
 #if FACE_WINFORMS_LOCKER
         client.Services.FaceVerify.WinForms.FaceVerifyLockerHost.Run();
