@@ -356,6 +356,9 @@ public sealed class NamedPipeHost : BackgroundService
                 // Never gated by DLP on/off: the server's "policy_changed" push must always reach
                 // the pull, or a PC with DLP off would never get the policy that changes it.
                 "RequestPolicyPull" => RequestPolicyPullJson(),
+                // Tracker security alert (camera turned off, phone at the screen, …): sent to the
+                // server with the PC's own token, so it arrives whoever is signed in.
+                "SecurityAlert" => MachineAccountWorker.QueueSecurityAlert(doc.RootElement),
                 // Independent of ALPHA_DLP_ENABLED: the soft-lock calls this when Defender
                 // blocks loading the product's own natives (onnxruntime.dll).
                 "EnsureAvSelfProtection" => await EnsureAvSelfProtectionJson(ct),

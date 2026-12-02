@@ -14,11 +14,36 @@ namespace client.Services.ScreenGuard.WinForms;
 [SupportedOSPlatform("windows")]
 public static class ScreenGuardLockHost
 {
-    public static void Run()
+    private static bool _appInit;
+
+    private static void InitApp()
     {
+        if (_appInit) return;
+        _appInit = true;
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+    }
+
+    /// <summary>
+    /// Standby process: load WinForms, fonts and the lock form once (off-screen, never shown), so the
+    /// real warning appears without the start-up delay.
+    /// </summary>
+    public static void Warmup()
+    {
+        try
+        {
+            InitApp();
+            using var f = new LockForm(Screen.PrimaryScreen ?? Screen.AllScreens[0], true, null);
+            f.CreateControl();
+            f.AllowClose();
+        }
+        catch { /* the warning still works, just a bit slower */ }
+    }
+
+    public static void Run()
+    {
+        InitApp();
         Application.Run(new LockContext());
     }
 
@@ -32,6 +57,23 @@ public static class ScreenGuardLockHost
         private readonly DateTime _pulseStart = DateTime.UtcNow;
 
         private bool _messageMode;
+        // Same protection as the face lock: taskbar hidden, Windows key / Alt+Tab / Ctrl+Esc
+        // blocked, pushed back to the front 4× a second.
+        private client.Services.FaceVerify.WinForms.LockScreenShield? _shield;
+
+        private void EngageShield()
+        {
+            if (_main is null) return;
+            _shield?.Dispose();
+            _shield = new client.Services.FaceVerify.WinForms.LockScreenShield(_main, coverOtherScreens: false);
+            _shield.Engage();
+        }
+
+        private void ReleaseShield()
+        {
+            try { _shield?.Dispose(); } catch { /* ignore */ }
+            _shield = null;
+        }
         // While the admin's message is shown, a new capture (tracker writes lock.json again) re-locks at once.
         private readonly System.Windows.Forms.Timer _relockWatch = new() { Interval = 300 };
         private bool _relocking;
@@ -73,6 +115,7 @@ public static class ScreenGuardLockHost
             }
             _main ??= _forms.FirstOrDefault();
             _main?.Activate();
+            EngageShield();
             _pulse.Start();
             _timer.Start();
         }
@@ -103,6 +146,7 @@ public static class ScreenGuardLockHost
             _messageMode = true;
             _timer.Stop();
             _pulse.Stop();
+            ReleaseShield(); // unlocked: taskbar and keys back; the message needs the OK click
             var msg = ScreenGuardLock.ReadUnlockMessage() ?? new ScreenGuardUnlockMessage();
             foreach (var f in _forms.Where(f => f != _main).ToList())
             {
@@ -138,6 +182,7 @@ public static class ScreenGuardLockHost
                 }
                 _timer.Stop();
                 _pulse.Stop();
+                ReleaseShield();
                 foreach (var f in _forms) f.AllowClose();
                 ExitThread();
                 return;
@@ -168,7 +213,7 @@ public static class ScreenGuardLockHost
             StartPosition = FormStartPosition.Manual;
             Bounds = screen.Bounds;
             TopMost = true;
-            ShowInTaskbar = primary;
+            ShowInTaskbar = false; // the taskbar is hidden while locked
             KeyPreview = true;
             BackColor = DarkRed;
             DoubleBuffered = true;

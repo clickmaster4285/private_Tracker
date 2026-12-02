@@ -254,7 +254,10 @@ public sealed class EnforceWorker : BackgroundService
     {
         var bundle = PolicyBundleParser.Parse(bundleJson);
         var now = DateTimeOffset.UtcNow;
-        var wantUsbBlock = _cfg.UsbBlock && PolicyBundleParser.WantsUsbStorageBlock(bundle);
+        // "USB storage blocking" in Settings → Runtime Policies is the switch: on = USB mass storage is
+        // blocked on every PC. Before, it also needed a separate USB DLP rule, so the switch alone did
+        // nothing (PC reported usb "off / no_usb_rule"). A USB rule / port-control "block" still blocks too.
+        var wantUsbBlock = _cfg.UsbBlock;
         var wantDomains = _cfg.WebBlock
             ? PolicyBundleParser.ActiveWebBlockDomains(bundle, now)
             : Array.Empty<string>();

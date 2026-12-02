@@ -342,6 +342,26 @@ if (args.Contains("--screenguard-lock"))
     }
     try
     {
+        // Standby: started by the tracker in advance, fully loaded and hidden. Waits for a lock and
+        // shows the warning at once (a cold start of client.exe took seconds). Exits with the tracker.
+        if (args.Contains("--standby"))
+        {
+#if FACE_WINFORMS_LOCKER
+            client.Services.ScreenGuard.WinForms.ScreenGuardLockHost.Warmup();
+#endif
+            var parentArg = args.FirstOrDefault(a => a.StartsWith("--standby-parent=", StringComparison.Ordinal));
+            System.Diagnostics.Process? parent = null;
+            if (parentArg != null && int.TryParse(parentArg["--standby-parent=".Length..], out var ppid))
+            {
+                try { parent = System.Diagnostics.Process.GetProcessById(ppid); } catch { parent = null; }
+            }
+            while (!client.Services.ScreenGuard.ScreenGuardLock.IsLocked
+                   && !client.Services.ScreenGuard.ScreenGuardLock.HasUnlockMessage)
+            {
+                if (parent is null || parent.HasExited) return; // tracker gone: it starts a new standby
+                Thread.Sleep(100);
+            }
+        }
         if (client.Services.ScreenGuard.ScreenGuardLock.IsLocked || client.Services.ScreenGuard.ScreenGuardLock.HasUnlockMessage)
         {
 #if FACE_WINFORMS_LOCKER
@@ -709,6 +729,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
+// Sign-in face lock waits for this: tracker signed in, camera running, ScreenGuard models present.
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.FaceVerify.TrackerReadySignal>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.4): IdleDetector polls the OS idle source

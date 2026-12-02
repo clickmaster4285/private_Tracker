@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	"github.com/alpha-ai-tracker/server/internal/services"
@@ -77,6 +78,50 @@ func (h *MachineHandler) DlpPolicyAck(c echo.Context) error {
 		return apiErr(c, http.StatusInternalServerError, "Failed to acknowledge policy")
 	}
 	return c.JSON(http.StatusOK, resp)
+}
+
+// SecurityAlert handles POST /api/v1/machines/self/alerts (machine token): a security event the
+// PC raised itself (camera turned off, phone pointed at the screen, …). Stored as a DLP alert so
+// it shows under Security & DLP → DLP Alerts. The PC has already locked the screen.
+func (h *MachineHandler) SecurityAlert(c echo.Context) error {
+	var req struct {
+		Type       string     `json:"type"`
+		Severity   string     `json:"severity"`
+		EmployeeID string     `json:"employeeId"`
+		Detail     string     `json:"detail"`
+		OccurredAt *time.Time `json:"occurredAt"`
+	}
+	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.Type) == "" {
+		return apiErr(c, http.StatusBadRequest, "type is required")
+	}
+	sev := strings.ToLower(strings.TrimSpace(req.Severity))
+	if sev != "critical" && sev != "high" && sev != "medium" && sev != "low" {
+		sev = "high"
+	}
+	at := time.Now()
+	if req.OccurredAt != nil && !req.OccurredAt.IsZero() && req.OccurredAt.Before(time.Now().Add(5*time.Minute)) {
+		at = *req.OccurredAt
+	}
+	ctx := c.Request().Context()
+	screenEmp, deviceMachineID, regMachineID := h.currentDevice(ctx, c.Get("machineUuid").(string))
+	emp := strings.TrimSpace(req.EmployeeID)
+	if emp == "" {
+		emp = screenEmp
+	}
+	machineID := deviceMachineID
+	if machineID == "" {
+		machineID = regMachineID
+	}
+	var id string
+	err := h.pool.QueryRow(ctx, `
+		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
+		VALUES (gen_random_uuid(), $1, $2, $3, $4, 'blocked', $5, 'open', $6)
+		RETURNING id::text`,
+		clip(emp, 50), machineID, clip(strings.TrimSpace(req.Type), 64), sev, at, clip(req.Detail, 1000)).Scan(&id)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to save alert")
+	}
+	return c.JSON(http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
 // currentDevice: the employee at this PC's screen (their Windows account, from the PC's last

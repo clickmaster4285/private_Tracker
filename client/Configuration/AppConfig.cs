@@ -194,6 +194,10 @@ public class AppConfig
     /// <summary>Also run the big COCO yolo11x phone detector (217 MB, slow on CPU).</summary>
     public bool ScreenGuardCocoFallback { get; init; } = true;
     public double ScreenGuardThreshold { get; init; } = 0.50;
+    /// <summary>Phone model (stage 1) detection confidence.</summary>
+    public double ScreenGuardPhoneConf { get; init; } = 0.20;
+    /// <summary>Backup COCO phone model detection confidence.</summary>
+    public double ScreenGuardCocoPhoneConf { get; init; } = 0.25;
     /// <summary>Phones further than this from the webcam are ignored (cm, from the face size like the face lock). 0 = off.</summary>
     public double ScreenGuardMaxDistanceCm { get; init; } = 70;
     /// <summary>People / phones closer than this (cm) are ignored too. 0 = no near limit.</summary>
@@ -215,6 +219,11 @@ public class AppConfig
     public int ScreenGuardOpenCvThreads { get; init; } = 1;
     /// <summary>On a capture alert lock the screen with a warning; only an admin can unlock (web).</summary>
     public bool ScreenGuardLockOnAlert { get; init; } = true;
+    /// <summary>
+    /// Any phone seen by the webcam (within the detection area) is an alert on the FIRST check —
+    /// no "is it pointed at the screen" score, no streak. <c>ALPHA_SCREENGUARD_LOCK_ON_ANY_PHONE</c>.
+    /// </summary>
+    public bool ScreenGuardLockOnAnyPhone { get; init; } = true;
     public double ScreenGuardSnapshotCooldownSec { get; init; } = 3.0;
     public double ScreenGuardPrimaryMinHFrac { get; init; } = 0.14;
     public double ScreenGuardAbsentGraceSec { get; init; } = 1.5;
@@ -222,7 +231,11 @@ public class AppConfig
     public bool ScreenGuardRecordSession { get; init; }
     public bool ScreenGuardSaveClips { get; init; } = true;
     public bool ScreenGuardPoseOverlay { get; init; } = true;
-    public int ScreenGuardOrtThreads { get; init; } = 2;
+    /// <summary>
+    /// Phone worker CPU threads. 0 = auto: half of this PC's logical processors
+    /// (<c>ALPHA_SCREENGUARD_ORT_THREADS=auto</c>, the default). A number = exactly that many.
+    /// </summary>
+    public int ScreenGuardOrtThreads { get; init; }
     /// <summary>No webcam frame for this long (shift ended / camera off) closes the session.</summary>
     public int ScreenGuardSessionIdleSec { get; init; } = 60;
     public int ScreenGuardLocalRetentionDays { get; init; } = 7;
@@ -347,6 +360,8 @@ public class AppConfig
             // Handover parity: config.yaml use_coco_fallback: true (COCO phones + pose faces in the geometry).
             ScreenGuardCocoFallback = GetEnv("ALPHA_SCREENGUARD_COCO_FALLBACK") is "1" or "true" or "True",
             ScreenGuardThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_THRESHOLD"), 0.50), 0.05, 0.95),
+            ScreenGuardPhoneConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PHONE_CONF"), 0.20), 0.01, 0.95),
+            ScreenGuardCocoPhoneConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_COCO_PHONE_CONF"), 0.25), 0.01, 0.95),
             ScreenGuardMaxDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_DISTANCE_CM"), 70), 0, 500),
             ScreenGuardMinDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MIN_DISTANCE_CM"), 50), 0, 500),
             ScreenGuardLockOnMultipleFaces = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES") is not ("0" or "false" or "False"),
@@ -356,6 +371,7 @@ public class AppConfig
             ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),
             ScreenGuardMaxCpuDuty = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_CPU_DUTY"), 0.5), 0.1, 1.0),
             ScreenGuardLockOnAlert = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ALERT") is not ("0" or "false" or "False"),
+            ScreenGuardLockOnAnyPhone = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ANY_PHONE") is not ("0" or "false" or "False"),
             ScreenGuardOpenCvThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_OPENCV_THREADS"), out var sgCv) ? sgCv : 1, 1, 8),
             ScreenGuardAlertHoldSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ALERT_HOLD_SEC"), 0), 0, 30),
             ScreenGuardStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_OFF"), out var sgOff) ? sgOff : 3, 1, 20),
@@ -366,7 +382,9 @@ public class AppConfig
             ScreenGuardRecordSession = GetEnv("ALPHA_SCREENGUARD_RECORD_SESSION") is "1" or "true" or "True",
             ScreenGuardSaveClips = GetEnv("ALPHA_SCREENGUARD_SAVE_CLIPS") is not ("0" or "false" or "False"),
             ScreenGuardPoseOverlay = GetEnv("ALPHA_SCREENGUARD_POSE_OVERLAY") is not ("0" or "false" or "False"),
-            ScreenGuardOrtThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_ORT_THREADS"), out var sgThr) ? sgThr : 2, 1, 8),
+            ScreenGuardOrtThreads = int.TryParse(GetEnv("ALPHA_SCREENGUARD_ORT_THREADS"), out var sgThr) && sgThr > 0
+                ? Math.Clamp(sgThr, 1, 64)
+                : 0, // "auto" / unset → half of the PC's threads
             ScreenGuardSessionIdleSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SESSION_IDLE_SEC"), out var sgIdle) ? sgIdle : 60, 10, 3600),
             ScreenGuardLocalRetentionDays = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_LOCAL_RETENTION_DAYS"), out var sgRet) ? sgRet : 7, 1, 365),
             ScreenGuardSyncPollSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SYNC_POLL_SEC"), out var sgPoll) ? sgPoll : 15, 5, 300),

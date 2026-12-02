@@ -67,8 +67,11 @@
     <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.0" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />
-    <!-- Face verify: CPU ORT on all TFMs (fleet-reliable; matches working f960fca — no DirectML.dll). -->
-    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+    <!-- ORT with DirectML: the phone worker (ScreenGuard) runs strictly on an NVIDIA card when the PC
+         has one; everything else (face lock, Face Gate) stays on the CPU provider of the same runtime.
+         onnxruntime.dll of this package NEEDS DirectML.dll beside it — publish/ensure-ort-native.ps1
+         refuses to build an installer without it (2.4.0 broke the face lock fleet-wide that way). -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.20.1" />
     <!-- 4.13+ required for FaceDetectorYN (YuNet) — matches face_worker cv2.FaceDetectorYN -->
     <PackageReference Include="OpenCvSharp4" Version="4.13.0.20261107" />
     <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.13.0.20261107" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />

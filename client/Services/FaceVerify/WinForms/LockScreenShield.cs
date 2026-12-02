@@ -25,8 +25,30 @@ internal sealed class LockScreenShield : IDisposable
     private IntPtr _hook = IntPtr.Zero;
     private LowLevelKeyboardProc? _proc; // keep the delegate alive while hooked
     private bool _engaged;
+    private readonly bool _coverOtherScreens;
+    private readonly Func<bool>? _yieldTo;
 
-    public LockScreenShield(Form main) => _main = main;
+    /// <param name="coverOtherScreens">false when the caller already puts its own window on every monitor.</param>
+    /// <param name="yieldTo">
+    /// True while a more important lock is up (the ScreenGuard warning over the face lock): this one
+    /// then stays behind it instead of both pushing to the front 4× a second (they flickered).
+    /// </param>
+    public LockScreenShield(Form main, bool coverOtherScreens = true, Func<bool>? yieldTo = null)
+    {
+        _main = main;
+        _coverOtherScreens = coverOtherScreens;
+        _yieldTo = yieldTo;
+    }
+
+    /// <summary>A more important lock is on top right now — do not fight it.</summary>
+    public bool Yielding
+    {
+        get
+        {
+            try { return _yieldTo?.Invoke() == true; }
+            catch { return false; }
+        }
+    }
 
     public void Engage()
     {
@@ -43,7 +65,7 @@ internal sealed class LockScreenShield : IDisposable
 
         foreach (var s in Screen.AllScreens)
         {
-            if (s.Primary) continue;
+            if (s.Primary || !_coverOtherScreens) continue;
             var f = new Form
             {
                 FormBorderStyle = FormBorderStyle.None,
@@ -78,6 +100,7 @@ internal sealed class LockScreenShield : IDisposable
         try
         {
             TaskbarControl.Hide(); // Explorer restarts / re-shows it sometimes
+            if (Yielding) return;  // the more important lock stays in front (no flicker)
             foreach (var f in _covers)
                 if (!f.IsDisposed) SetWindowPos(f.Handle, HwndTopmost, 0, 0, 0, 0, SwpFlags | SwpNoActivate);
             if (_main.IsDisposed) return;

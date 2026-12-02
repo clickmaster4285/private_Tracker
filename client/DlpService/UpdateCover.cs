@@ -80,6 +80,35 @@ internal static class UpdateCover
             [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
             '@
+            # Block the keys that leave a full-screen window (Windows key, Alt+Tab, Alt+Esc, Alt+F4,
+            # Alt+Space, Ctrl+Esc) while the update runs. Ctrl+Alt+Del cannot be blocked by any program.
+            Add-Type -TypeDefinition @'
+            using System;
+            using System.Runtime.InteropServices;
+            public static class AlphaKeyBlock {
+              delegate IntPtr Proc(int n, IntPtr w, IntPtr l);
+              static readonly Proc P = Hook;
+              static IntPtr h = IntPtr.Zero;
+              [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, Proc fn, IntPtr mod, uint tid);
+              [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hk);
+              [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hk, int n, IntPtr w, IntPtr l);
+              [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string m);
+              [DllImport("user32.dll")] static extern short GetAsyncKeyState(int k);
+              public static void Start() { if (h == IntPtr.Zero) h = SetWindowsHookEx(13, P, GetModuleHandle(null), 0); }
+              public static void Stop() { if (h != IntPtr.Zero) { UnhookWindowsHookEx(h); h = IntPtr.Zero; } }
+              static IntPtr Hook(int n, IntPtr w, IntPtr l) {
+                if (n >= 0) {
+                  int vk = Marshal.ReadInt32(l);
+                  bool alt = (Marshal.ReadInt32(l, 8) & 0x20) != 0;
+                  bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+                  if (vk == 0x5B || vk == 0x5C || vk == 0x5D
+                      || (alt && (vk == 0x09 || vk == 0x1B || vk == 0x73 || vk == 0x20))
+                      || (ctrl && vk == 0x1B)) return (IntPtr)1;
+                }
+                return CallNextHookEx(h, n, w, l);
+              }
+            }
+            '@
             function Set-Taskbar([int]$cmd) {
               $t = [AlphaCover.Win]::FindWindow('Shell_TrayWnd', $null)
               if ($t -ne [IntPtr]::Zero) { [AlphaCover.Win]::ShowWindow($t, $cmd) | Out-Null }
@@ -144,6 +173,7 @@ internal static class UpdateCover
                 if (((Get-Date) - $script:seenAt).TotalSeconds -ge 2) {
                   $script:closing = $true
                   $timer.Stop()
+                  [AlphaKeyBlock]::Stop()
                   foreach ($f in $forms) { $f.Close() }
                   Set-Taskbar 5
                   [System.Windows.Forms.Application]::Exit()
@@ -154,7 +184,8 @@ internal static class UpdateCover
             Set-Taskbar 0
             foreach ($f in $forms) { $f.Show() }
             $forms[0].Activate()
-            try { [System.Windows.Forms.Application]::Run() } finally { Set-Taskbar 5 }
+            try { [AlphaKeyBlock]::Start() } catch {}
+            try { [System.Windows.Forms.Application]::Run() } finally { [AlphaKeyBlock]::Stop(); Set-Taskbar 5 }
             """;
     }
 }

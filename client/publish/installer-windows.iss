@@ -42,9 +42,8 @@ UninstallDisplayName={#MyAppName}
 CreateUninstallRegKey=yes
 ; Force silent kill before any install steps
 
-; Remove DirectML leftovers from 2.4.0 DirectML ORT builds on upgrade.
-[InstallDelete]
-Type: files; Name: "{app}\DirectML.dll"
+; DirectML.dll is now REQUIRED (DirectML ORT build: the phone worker runs on the NVIDIA card).
+; It ships with the publish output — never delete it here.
 
 [Languages]
 

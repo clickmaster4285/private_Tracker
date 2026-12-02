@@ -139,6 +139,33 @@ public static class ScreenGuardLock
         return false;
     }
 
+    /// <summary>
+    /// Keep the lock window pre-loaded and hidden ("standby"): a fresh client.exe takes seconds to
+    /// start, so the warning used to appear long after the phone was seen. The standby process holds
+    /// the lock mutex, waits for lock.json and shows the warning at once. It exits with the tracker.
+    /// Cheap to call often (mutex check only).
+    /// </summary>
+    public static void EnsureStandby()
+    {
+        if (!OperatingSystem.IsWindows() || IsWindowRunning()) return;
+        try
+        {
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe)) return;
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = $"--screenguard-lock --standby --standby-parent={Environment.ProcessId}",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[client] Failed to start the standby lock window: {ex.Message}");
+        }
+    }
+
     public static void LaunchWindow()
     {
         if (!OperatingSystem.IsWindows() || IsWindowRunning()) return;

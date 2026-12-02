@@ -463,6 +463,7 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
+	machineSelf.POST("/alerts", machineHandler.SecurityAlert) // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)

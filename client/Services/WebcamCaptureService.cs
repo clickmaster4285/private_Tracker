@@ -104,11 +104,16 @@ public sealed class WebcamCaptureService : BackgroundService
             return;
         }
 
+        // Webcam monitoring off (Settings → Runtime Policies / env): wait instead of stopping for
+        // good, so switching it on in the web starts the camera without restarting the tracker
+        // (and ScreenGuard / live view / the away lock get their picture).
         if (!RuntimeFeatureFlags.Webcam(_config))
         {
-            _logger.LogInformation("WebcamCaptureService parked (ALPHA_WEBCAM_ENABLED=false)");
-            try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
-            return;
+            _logger.LogInformation("WebcamCaptureService: webcam monitoring off — waiting for it to be switched on");
+            while (!RuntimeFeatureFlags.Webcam(_config))
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { return; }
+            }
         }
 
         _logger.LogInformation("WebcamCaptureService started (fps={Fps})", _config.WebcamFps);
@@ -116,6 +121,17 @@ public sealed class WebcamCaptureService : BackgroundService
 
         while (!ct.IsCancellationRequested)
         {
+            // 0. Switched off in the web while running → free the camera and wait (no restart).
+            if (!RuntimeFeatureFlags.Webcam(_config))
+            {
+                if (_isWebcamActive)
+                    CloseCamera("webcam_switched_off");
+                IsCameraOwner = false;
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
+            IsCameraOwner = true;
+
             // 1. Camera hand-off to the face check (fallback when shared frames are unavailable).
             // FaceVerifyYield is intentionally NOT a camera kill trigger anymore because
             // the soft-lock process consumes frames from shared memory without opening the camera.
@@ -217,6 +233,7 @@ public sealed class WebcamCaptureService : BackgroundService
                 _isWebcamActive = false;
                 _isWebcamAvailable = false;
                 _lastError = "Could not open webcam device 0";
+                ClosedOnPurpose = false; // wanted it on but the camera is not there
                 return false;
             }
 
@@ -227,6 +244,7 @@ public sealed class WebcamCaptureService : BackgroundService
 
             _isWebcamAvailable = true;
             _isWebcamActive = true;
+            ClosedOnPurpose = false;
             _lastError = null;
             _logger.LogInformation("WebcamCaptureService: webcam opened successfully (DirectShow 640x480)");
             return true;
@@ -238,6 +256,7 @@ public sealed class WebcamCaptureService : BackgroundService
             _isWebcamActive = false;
             _isWebcamAvailable = false;
             _lastError = ex.Message;
+            ClosedOnPurpose = false;
             _logger.LogWarning(ex, "WebcamCaptureService: error opening webcam");
             return false;
         }
@@ -267,6 +286,13 @@ public sealed class WebcamCaptureService : BackgroundService
             if (Environment.TickCount64 >= nextShiftCheckAt)
             {
                 nextShiftCheckAt = Environment.TickCount64 + shiftRecheckInterval;
+
+                // Webcam monitoring switched off in the web → close; the outer loop waits.
+                if (!RuntimeFeatureFlags.Webcam(_config))
+                {
+                    CloseCamera("webcam_switched_off");
+                    return;
+                }
 
                 var curEmp = await _store.GetEmployeeInfoAsync(ct);
                 if (curEmp == null || curEmp.EmployeeId != employeeId)
@@ -366,8 +392,23 @@ public sealed class WebcamCaptureService : BackgroundService
         }
     }
 
+    /// <summary>Reasons this service closes the camera itself (everything else = the camera failed).</summary>
+    private static readonly HashSet<string> OnPurposeReasons = new(StringComparer.Ordinal)
+    {
+        "no_employee_logged_in", "outside_shift", "employee_changed_or_signed_out", "webcam_switched_off",
+        "face_check_direct_camera", "service_stopping", "service_disposed",
+    };
+
+    /// <summary>
+    /// The camera is off because this service closed it on purpose (no employee, outside the shift,
+    /// switched off in the web, handed to the face check, shutting down) — not because it failed.
+    /// The away lock only raises a "camera turned off" alert when this is false.
+    /// </summary>
+    public bool ClosedOnPurpose { get; private set; } = true;
+
     private void CloseCamera(string reason)
     {
+        ClosedOnPurpose = OnPurposeReasons.Contains(reason);
         lock (_frameGate)
         {
             _latestFrame = null;

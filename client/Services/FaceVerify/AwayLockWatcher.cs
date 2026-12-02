@@ -31,12 +31,20 @@ public sealed class AwayLockWatcher : BackgroundService
     /// <summary>No shared frame for this long → "camera unreadable": never lock blindly.</summary>
     private static readonly TimeSpan FrameLiveFor = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// The picture stopped this long while the camera should be on (unplugged, disabled, privacy
+    /// switch, taken by another app) → lock the screen at once and raise a "camera off" alert.
+    /// </summary>
+    private static readonly TimeSpan CameraLostAfter = TimeSpan.FromSeconds(3);
+
     /// <summary>The employee's own face: same bar as the Face Gate / face lock.</summary>
     private const double OwnerThreshold = 0.6;
     /// <summary>Below this the face is clearly someone else (the employee's own frames score above ~0.4).</summary>
     private const double StrangerBelow = 0.35;
-    /// <summary>Consecutive one-second checks of a different face before locking.</summary>
-    private const int StrangerChecks = 6;
+    /// <summary>Checks of a clearly different face before locking: 1 = lock on the first one, no wait.</summary>
+    private const int StrangerChecks = 1;
+    /// <summary>How often the camera picture is checked for who is there.</summary>
+    private static readonly TimeSpan CheckEvery = TimeSpan.FromMilliseconds(500);
 
     private enum Seen { NoFace, Owner, Stranger, Unknown }
 
@@ -99,6 +107,7 @@ public sealed class AwayLockWatcher : BackgroundService
         var forcedDirect = false;     // the shared picture never came → we opened the camera ourselves
         var forcedAt = DateTime.MinValue;
         var lastOwnerAt = DateTime.UtcNow; // the employee's OWN face last confirmed
+        var cameraAlerted = false;         // this camera outage was already locked + reported
         try
         {
             while (!ct.IsCancellationRequested)
@@ -180,6 +189,29 @@ public sealed class AwayLockWatcher : BackgroundService
                     _logger.LogInformation("Away lock: waiting for the tracker's webcam frames (not locking meanwhile)");
                 }
 
+                // Camera lost while the employee works (unplugged, disabled, privacy switch, another
+                // app took it): lock at once + alert. Not before the first picture, not when the
+                // tracker closed it on purpose (no employee, outside shift, switched off in the web,
+                // handed to the face check) and not during an update.
+                if (frameLive)
+                {
+                    cameraAlerted = false;
+                }
+                else if (!cameraAlerted && lastFrameAt != DateTime.MinValue
+                         && DateTime.UtcNow - lastFrameAt >= CameraLostAfter
+                         && !(engineSharedOnly && _webcam.ClosedOnPurpose)
+                         && !UpdatePriority.ShouldYield)
+                {
+                    cameraAlerted = true;
+                    var secs = (int)(DateTime.UtcNow - lastFrameAt).TotalSeconds;
+                    _logger.LogWarning("Away lock: camera picture stopped for {Sec}s — locking the screen and raising an alert", secs);
+                    WriteStatus("LOCKED — camera turned off", force: true);
+                    await LockAsync(ct, trigger: "camera_off");
+                    _ = ReportCameraOffAsync(employeeId,
+                        $"The camera stopped while {(string.IsNullOrEmpty(employeeId) ? "an employee" : employeeId)} was signed in " +
+                        $"(no picture for {secs} s{(engineSharedOnly && !string.IsNullOrEmpty(_webcam.LastError) ? "; " + _webcam.LastError : "")}). Screen locked.");
+                }
+
                 // The tracker's webcam picture is not coming (camera busy / failed to open): don't
                 // wait forever without locking — open the camera ourselves.
                 if (sharedOnly && !frameLive
@@ -201,7 +233,7 @@ public sealed class AwayLockWatcher : BackgroundService
                     WriteStatus(FaceVerifySession.IsVerifyProcessRunning() ? "lock screen is up" : "Windows is locked");
                     lastFace = DateTime.UtcNow; // start counting again afterwards
                 }
-                else if (DateTime.UtcNow - lastCheck >= TimeSpan.FromSeconds(1))
+                else if (DateTime.UtcNow - lastCheck >= CheckEvery)
                 {
                     lastCheck = DateTime.UtcNow;
                     // No lock screen up: a lock that died without restoring the taskbar → show it.
@@ -360,17 +392,37 @@ public sealed class AwayLockWatcher : BackgroundService
         }
     }
 
-    private async Task LockAsync(CancellationToken ct)
+    private async Task LockAsync(CancellationToken ct, string trigger = "away")
     {
         try
         {
             var info = await _store.GetEmployeeInfoAsync(ct);
             if (info == null || string.IsNullOrWhiteSpace(info.EmployeeId)) return;
-            FaceVerifyLauncher.TryLaunchOnSessionStart(_config, info, trigger: "away");
+            FaceVerifyLauncher.TryLaunchOnSessionStart(_config, info, trigger: trigger);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Away lock: could not show the face lock");
+        }
+    }
+
+    /// <summary>
+    /// "Camera turned off" alert → the DLP service, which posts it with the PC's own token
+    /// (works whoever is signed in). It shows in the web under Security &amp; DLP → DLP Alerts.
+    /// </summary>
+    private async Task ReportCameraOffAsync(string employeeId, string detail)
+    {
+        try
+        {
+            var (ok, body) = await DlpPipeClient.SendAsync(
+                new { op = "SecurityAlert", type = "camera_off", severity = "high", employeeId, detail },
+                connectTimeoutMs: 3_000, responseTimeoutMs: 10_000);
+            if (!ok || !body.Contains("\"ok\":true", StringComparison.Ordinal))
+                _logger.LogWarning("Camera-off alert not accepted by the DLP service: {Body}", body);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Camera-off alert could not be sent");
         }
     }
 

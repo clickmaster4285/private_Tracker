@@ -226,8 +226,8 @@ public sealed class FaceRecognitionEngine : IDisposable
         if (!File.Exists(FacePaths.RecPath))
             throw new FileNotFoundException("buffalo_l w600k_r50 missing", FacePaths.RecPath);
 
-        // Fleet-reliable CPU ORT (same as working f960fca). DirectML was dropped —
-        // its native hard-depends on DirectML.dll and fails type-init before any EP try/catch.
+        // Face models stay on the CPU provider. The runtime is the DirectML build (the phone worker
+        // uses the NVIDIA card); its onnxruntime.dll needs DirectML.dll beside it (installer ships it).
         var probe = OrtNativeBootstrap.ProbeWindowsLoadError();
         if (probe != null)
             throw new InvalidOperationException(probe);

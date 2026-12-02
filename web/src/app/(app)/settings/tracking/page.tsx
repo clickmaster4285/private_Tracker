@@ -26,11 +26,12 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
     title: 'Protection (DLP)',
     hint: 'Applied on each Windows PC after tracker login via the published policy.',
     flags: [
-      { key: 'usbBlock', label: 'USB storage blocking', description: 'Block USB mass storage when DLP rules require it.' },
+      // Master first: everything below (and the blockers in other sections) depends on it.
+      { key: 'dlpEnabled', label: 'DLP master enable', description: 'Main switch for all blocking. Off = every switch that needs it goes off too. Hybrid: also needs ALPHA_DLP_ENABLED on the PC.', hybrid: true },
+      { key: 'usbBlock', label: 'USB storage blocking', description: 'Block USB drives (mass storage) on every PC.' },
       { key: 'fileTransferBlock', label: 'File transfer blocking', description: 'Block browser downloads/uploads when rules require it.' },
       { key: 'networkLockdown', label: 'Network lockdown', description: 'Default-deny internet; only allowlisted hosts.' },
       { key: 'appBlock', label: 'Application blocking', description: 'AppLocker: only allowlisted apps may run.' },
-      { key: 'dlpEnabled', label: 'DLP master enable', description: 'Hybrid: also needs ALPHA_DLP_ENABLED on the PC.', hybrid: true },
     ],
   },
   {
@@ -48,8 +49,9 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
     title: 'Monitoring',
     hint: 'What the tracker captures while the employee is signed in.',
     flags: [
+      // Webcam first: ScreenGuard needs it.
+      { key: 'webcam', label: 'Webcam monitoring', description: 'Capture webcam frames for live view / ScreenGuard. Off = ScreenGuard goes off too.' },
       { key: 'screenGuard', label: 'ScreenGuard', description: 'Hybrid: phone-capture + person detection / lock.', hybrid: true },
-      { key: 'webcam', label: 'Webcam monitoring', description: 'Capture webcam frames for live view / ScreenGuard.' },
       { key: 'screenshots', label: 'Screenshots', description: 'Periodic desktop screenshots synced to the server.' },
       { key: 'liveStream', label: 'Live streaming', description: 'Hybrid: WebRTC desktop/webcam when an admin watches.', hybrid: true },
     ],
@@ -62,6 +64,39 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
     ],
   },
 ];
+
+/**
+ * What each switch needs to do anything on the PC. Switching one on also switches on what it needs
+ * (and what that needs). Mirrors the PC: every blocker runs only with DLP master on, and ScreenGuard
+ * reads the webcam monitoring's camera picture. The server applies the same rule on save.
+ */
+const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
+  usbBlock: ['dlpEnabled'],
+  fileTransferBlock: ['dlpEnabled'],
+  networkLockdown: ['dlpEnabled'],
+  appBlock: ['dlpEnabled'],
+  logonHours: ['dlpEnabled'],
+  loginReboot: ['dlpEnabled'],
+  policyGate: ['dlpEnabled'],
+  cameraGate: ['dlpEnabled'],
+  screenGuard: ['webcam'],
+};
+
+/** key plus everything it needs, recursively. */
+function withDependencies(key: FlagKey, seen = new Set<FlagKey>()): FlagKey[] {
+  if (seen.has(key)) return [];
+  seen.add(key);
+  return [key, ...(DEPENDS_ON[key] ?? []).flatMap((d) => withDependencies(d, seen))];
+}
+
+/** Switches that need key (directly or through another switch). */
+function dependents(key: FlagKey): FlagKey[] {
+  return (Object.keys(DEPENDS_ON) as FlagKey[]).filter((k) => k !== key && withDependencies(k).includes(key));
+}
+
+const LABELS = Object.fromEntries(
+  SECTIONS.flatMap((s) => s.flags).map((f) => [f.key, f.label]),
+) as Record<FlagKey, string>;
 
 export default function RuntimePoliciesPage() {
   const router = useRouter();
@@ -107,7 +142,29 @@ export default function RuntimePoliciesPage() {
   });
 
   const setFlag = (key: FlagKey, value: boolean) => {
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    if (!draft) return;
+    if (value) {
+      // On → also switch on everything this needs.
+      const keys = withDependencies(key);
+      const added = keys.filter((k) => k !== key && !draft[k]);
+      setDraft((prev) => (prev ? { ...prev, ...Object.fromEntries(keys.map((k) => [k, true])) } : prev));
+      if (added.length > 0) {
+        toast.info(`Also switched on: ${added.map((k) => LABELS[k] ?? k).join(', ')}`, {
+          description: `${LABELS[key] ?? key} needs ${added.length === 1 ? 'it' : 'them'} to work.`,
+        });
+      }
+      return;
+    }
+    // Off → everything that needs it goes off too (e.g. DLP master off = every blocker off).
+    const affected = dependents(key).filter((k) => draft[k]);
+    setDraft((prev) =>
+      prev ? { ...prev, [key]: false, ...Object.fromEntries(affected.map((k) => [k, false])) } : prev,
+    );
+    if (affected.length > 0) {
+      toast.warning(`Also switched off: ${affected.map((k) => LABELS[k] ?? k).join(', ')}`, {
+        description: `They need ${LABELS[key] ?? key}.`,
+      });
+    }
   };
 
   return (
@@ -196,6 +253,18 @@ export default function RuntimePoliciesPage() {
                         )}
                       </div>
                       <p className="text-xs text-muted-foreground mt-0.5">{f.description}</p>
+                      {(DEPENDS_ON[f.key] ?? []).length > 0 && (
+                        <p
+                          className={`text-[11px] mt-0.5 ${
+                            draft[f.key] && (DEPENDS_ON[f.key] ?? []).some((d) => !draft[d])
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-muted-foreground/80'
+                          }`}
+                        >
+                          Needs: {(DEPENDS_ON[f.key] ?? []).map((d) => LABELS[d] ?? d).join(', ')}
+                          {draft[f.key] && (DEPENDS_ON[f.key] ?? []).some((d) => !draft[d]) && ' — off, so this does nothing'}
+                        </p>
+                      )}
                     </div>
                     <Switch
                       checked={!!draft[f.key]}

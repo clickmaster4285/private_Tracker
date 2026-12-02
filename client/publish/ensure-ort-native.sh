@@ -35,9 +35,14 @@ if [ ! -f "$SHARED" ] && [ -f "$OUT_DIR/runtimes/win-x64/native/onnxruntime_prov
   cp "$OUT_DIR/runtimes/win-x64/native/onnxruntime_providers_shared.dll" "$SHARED"
 fi
 
-if [ -f "$OUT_DIR/DirectML.dll" ]; then
-  rm -f "$OUT_DIR/DirectML.dll"
-  echo "  removed DirectML.dll (CPU ORT only)"
+# DirectML ORT build: DirectML.dll is REQUIRED beside onnxruntime.dll (never remove it).
+if [ ! -f "$OUT_DIR/DirectML.dll" ]; then
+  DML_SRC=$(ls -d "${NUGET_PACKAGES:-$HOME/.nuget/packages}"/microsoft.ai.directml/*/bin/x64-win/DirectML.dll 2>/dev/null | sort | tail -1)
+  [ -n "$DML_SRC" ] && cp "$DML_SRC" "$OUT_DIR/DirectML.dll" && echo "  copied DirectML.dll"
+fi
+if [ ! -f "$OUT_DIR/DirectML.dll" ]; then
+  echo "ERROR: ensure-ort-native: DirectML.dll missing — the DirectML onnxruntime.dll would not load." >&2
+  exit 1
 fi
 
 if [ ! -f "$ORT" ]; then
@@ -45,14 +50,8 @@ if [ ! -f "$ORT" ]; then
   echo "  Windows face soft-lock needs Microsoft.ML.OnnxRuntime natives in the publish output." >&2
   exit 1
 fi
-if [ ! -f "$SHARED" ]; then
-  echo "ERROR: ensure-ort-native: onnxruntime_providers_shared.dll missing at $SHARED" >&2
-  echo "  Both ORT natives must sit next to client.exe." >&2
-  exit 1
-fi
+# onnxruntime_providers_shared.dll: not used by the DirectML ORT build (optional).
 
 SIZE=$(wc -c < "$ORT" | tr -d ' ')
-SSIZE=$(wc -c < "$SHARED" | tr -d ' ')
 echo "  ✓ onnxruntime.dll present ($(numfmt --to=iec "$SIZE" 2>/dev/null || echo "${SIZE} bytes"))"
-echo "  ✓ onnxruntime_providers_shared.dll present ($(numfmt --to=iec "$SSIZE" 2>/dev/null || echo "${SSIZE} bytes"))"
 exit 0

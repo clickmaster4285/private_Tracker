@@ -41,6 +41,7 @@ public sealed class MachineAccountWorker : BackgroundService
     public MachineAccountWorker(DlpConfig cfg, IHttpClientFactory httpFactory, ILogger<MachineAccountWorker> logger)
     {
         _cfg = cfg;
+        _alertCfg = cfg; // security alerts from the pipe use the same PC token
         _httpFactory = httpFactory;
         _logger = logger;
     }
@@ -233,9 +234,64 @@ public sealed class MachineAccountWorker : BackgroundService
         }
     }
 
+    // ─── Security alerts from the tracker (camera off, phone at the screen, …) ──────────
+
+    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt);
+
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<PendingAlert> PendingAlerts = new();
+    private static readonly HttpClient AlertHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly SemaphoreSlim AlertFlushGate = new(1, 1);
+    private static DlpConfig? _alertCfg;
+
+    /// <summary>
+    /// Pipe op "SecurityAlert" {type, severity, employeeId, detail}: queue it and send it now with
+    /// the PC's own token (POST /machines/self/alerts). Kept and retried on every sync while the
+    /// server is unreachable.
+    /// </summary>
+    internal static string QueueSecurityAlert(JsonElement root)
+    {
+        string Str(string name, int max) =>
+            root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                ? (v.GetString() ?? "").Trim() is var s && s.Length > max ? s[..max] : (v.GetString() ?? "").Trim()
+                : "";
+        var type = Str("type", 64);
+        if (type.Length == 0) return JsonSerializer.Serialize(new { ok = false, error = "type required" });
+        if (PendingAlerts.Count < 500)
+            PendingAlerts.Enqueue(new PendingAlert(type, Str("severity", 16), Str("employeeId", 50), Str("detail", 1000), DateTimeOffset.UtcNow));
+        _ = FlushAlertsAsync(CancellationToken.None);
+        return JsonSerializer.Serialize(new { ok = true, queued = true });
+    }
+
+    private static async Task FlushAlertsAsync(CancellationToken ct)
+    {
+        var cfg = _alertCfg;
+        if (cfg == null || PendingAlerts.IsEmpty) return;
+        if (!await AlertFlushGate.WaitAsync(0, ct)) return; // another flush is running
+        try
+        {
+            while (PendingAlerts.TryPeek(out var a))
+            {
+                if (CurrentMachineAuth(cfg) is not { } auth) return; // not registered yet: keep
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/alerts");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                req.Content = JsonContent.Create(new
+                {
+                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt,
+                });
+                using var resp = await AlertHttp.SendAsync(req, ct);
+                if (!resp.IsSuccessStatusCode && (int)resp.StatusCode >= 500) return; // server trouble: retry later
+                PendingAlerts.TryDequeue(out _); // sent (or rejected for good: 4xx)
+            }
+        }
+        catch { /* offline: retry on the next sync */ }
+        finally { AlertFlushGate.Release(); }
+    }
+
     /// <summary>One round: report → receive accounts/commands/admin → apply → report results.</summary>
     private async Task<bool> SyncAsync(MachineAuth auth, CancellationToken ct)
     {
+        _alertCfg = _cfg;
+        await FlushAlertsAsync(ct);
         var info = CollectInfo();
 
         // Hardware rarely changes (hourly); local accounts are sent whenever they differ.

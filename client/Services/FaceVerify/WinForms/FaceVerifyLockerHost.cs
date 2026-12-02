@@ -47,7 +47,9 @@ internal sealed class FaceVerifyLockerForm : Form
         BackColor = Color.FromArgb(18, 18, 22);
         ShowInTaskbar = false;
         KeyPreview = true;
-        _shield = new LockScreenShield(this);
+        // The ScreenGuard warning (phone / other person, admin unlock) outranks the face lock: while
+        // it is up the face lock stays behind it instead of both fighting for the front (flicker).
+        _shield = new LockScreenShield(this, yieldTo: () => client.Services.ScreenGuard.ScreenGuardLock.IsLocked);
         // Cover every monitor, hide the taskbar, block Win / Alt+Tab, stay above every window.
         Shown += (_, _) => _shield.Engage();
         FormClosed += (_, _) => _shield.Dispose();
@@ -133,7 +135,7 @@ internal sealed class FaceVerifyLockerForm : Form
         FormClosing += OnFormClosing;
         Deactivate += (_, _) =>
         {
-            if (_controller is { AllowClose: false })
+            if (_controller is { AllowClose: false } && !_shield.Yielding)
             {
                 BeginInvoke(() =>
                 {

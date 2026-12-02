@@ -39,6 +39,14 @@ public sealed class ScreenGuardService : BackgroundService
     private bool _modelsReady;
     private volatile string _liveStatus = "SCREENGUARD: waiting for login";
     private DateTime _nextLockPollUtc = DateTime.MinValue;
+    private DateTime _nextStandbyCheckUtc = DateTime.MinValue;
+    private volatile bool _warmedUp;
+
+    /// <summary>
+    /// Phone + person detection are running: models loaded, session open, first frame analysed.
+    /// The sign-in face lock does not open the desktop before this (TrackerReadySignal).
+    /// </summary>
+    public bool IsLoaded => _engine is not null && _warmedUp;
 
     public ScreenGuardService(AppConfig config, ILogStore store, WebcamCaptureService webcam,
         HttpClient http, ILogger<ScreenGuardService> logger, IServiceProvider services)
@@ -83,14 +91,26 @@ public sealed class ScreenGuardService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        if (!OperatingSystem.IsWindows() || ClientProcessMode.ParkTrackingWork ||
-            !RuntimeFeatureFlags.ScreenGuard(_config) || !RuntimeFeatureFlags.Webcam(_config))
+        if (!OperatingSystem.IsWindows() || ClientProcessMode.ParkTrackingWork)
         {
-            _liveStatus = "SCREENGUARD: off on this PC (ALPHA_SCREENGUARD_ENABLED=false)";
-            _logger.LogInformation("ScreenGuardService parked (windows={Win} enabled={En} webcam={Cam})",
-                OperatingSystem.IsWindows(), RuntimeFeatureFlags.ScreenGuard(_config), RuntimeFeatureFlags.Webcam(_config));
+            _liveStatus = "SCREENGUARD: off on this PC";
+            _logger.LogInformation("ScreenGuardService parked (windows={Win} guiAgent={Gui})",
+                OperatingSystem.IsWindows(), ClientProcessMode.ParkTrackingWork);
             try { await Task.Delay(Timeout.Infinite, ct); } catch (OperationCanceledException) { }
             return;
+        }
+
+        // ScreenGuard / webcam monitoring off: wait for both to be switched on in the web instead
+        // of stopping until the tracker restarts.
+        if (!SwitchedOn())
+        {
+            _liveStatus = "SCREENGUARD: off (needs ScreenGuard and Webcam monitoring on)";
+            _logger.LogInformation("ScreenGuardService waiting (enabled={En} webcam={Cam})",
+                RuntimeFeatureFlags.ScreenGuard(_config), RuntimeFeatureFlags.Webcam(_config));
+            while (!SwitchedOn())
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { return; }
+            }
         }
 
         _logger.LogInformation("ScreenGuardService started (fps={Fps} cocoFallback={Coco} threshold={Tau})",
@@ -126,8 +146,19 @@ public sealed class ScreenGuardService : BackgroundService
         }
     }
 
+    /// <summary>ScreenGuard needs both its own switch and webcam monitoring (it reads those frames).</summary>
+    private bool SwitchedOn() => RuntimeFeatureFlags.ScreenGuard(_config) && RuntimeFeatureFlags.Webcam(_config);
+
     private async Task<int> TickAsync(int intervalMs, CancellationToken ct)
     {
+        // Switched off in the web while running → end the session and idle (no restart needed).
+        if (!SwitchedOn())
+        {
+            CloseSession("switched_off");
+            _liveStatus = "SCREENGUARD: off (needs ScreenGuard and Webcam monitoring on)";
+            return 5000;
+        }
+
         var emp = await _store.GetEmployeeInfoAsync(ct).ConfigureAwait(false);
         if (emp is null || string.IsNullOrWhiteSpace(emp.EmployeeId) || string.IsNullOrWhiteSpace(emp.DeviceToken))
         {
@@ -141,12 +172,18 @@ public sealed class ScreenGuardService : BackgroundService
         // Capture lock: keep the warning on screen and ask the server whether an admin unlocked it.
         await HandleLockAsync(emp.DeviceToken!, ct).ConfigureAwait(false);
 
-        // The face lock runs: give it the CPU (it reads the same camera via shared memory).
-        if (FaceVerifyYield.ShouldYield)
+        // Keep the warning window pre-loaded so a lock shows at once (not after a cold start).
+        if (_config.ScreenGuardLockOnAlert && DateTime.UtcNow >= _nextStandbyCheckUtc)
         {
-            _liveStatus = "SCREENGUARD: paused while the face lock runs";
-            return 2000;
+            _nextStandbyCheckUtc = DateTime.UtcNow.AddSeconds(10);
+            ScreenGuardLock.EnsureStandby();
         }
+
+        // The face lock runs: ScreenGuard still LOADS (models, session, one warm-up frame) so phone +
+        // person detection are running before the desktop opens — the sign-in lock waits for this
+        // (TrackerReadySignal). Only the continuous frame analysis waits, leaving the CPU to the
+        // face check.
+        var yielding = FaceVerifyYield.ShouldYield;
 
         if (!_modelsReady || DateTime.UtcNow >= _nextModelCheckUtc)
         {
@@ -198,11 +235,22 @@ public sealed class ScreenGuardService : BackgroundService
             return 100;
         }
 
+        if (yielding && _warmedUp)
+        {
+            _liveStatus = "SCREENGUARD: loaded — waiting for the face lock to finish";
+            return 2000;
+        }
+
         using var bgr = ToBgr(frame);
         var started = Environment.TickCount64;
         var (annotated, status) = _engine!.ProcessFrame(bgr);
         annotated.Dispose();
         var spent = (int)(Environment.TickCount64 - started);
+        if (!_warmedUp)
+        {
+            _warmedUp = true; // models in memory, first frame analysed: phone + person checks are live
+            _logger.LogInformation("ScreenGuard loaded and running ({Ms} ms first frame)", spent);
+        }
 
         if (status["alert_active"]?.GetValue<bool>() == true)
             _logger.LogInformation("ScreenGuard ALERT: capture p={P} ({Pid} front {Front})",
@@ -487,13 +535,43 @@ public sealed class ScreenGuardService : BackgroundService
                     // Grab the desktop BEFORE the lock window covers it: this is what was on screen
                     // when the phone was pointed at it / the other person was looking.
                     screen = CaptureDesktopJpeg();
-                    TryLockOnAlert(ev, employeeId);
+                    if (ev.Event == "PERSON_ALERT" && ev.Payload["reason"]?.ToString() == "unknown_person")
+                    {
+                        // Someone who is not the signed-in employee: no admin-only warning — the face
+                        // lock opens at once and the employee unlocks it with their own face. The
+                        // event is still sent to the server below.
+                        OpenFaceLock(employeeId, employeeName);
+                    }
+                    else
+                    {
+                        TryLockOnAlert(ev, employeeId);
+                    }
                 }
                 ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId, screen);
             });
         _sessionEmployee = employeeId;
         _logger.LogInformation("ScreenGuard session started for {Emp} → {Dir} (identity: {Src})",
             employeeId, dir, _engine.IdentitySource);
+    }
+
+    /// <summary>Unknown person at the PC → the face lock (employee unlocks by face), immediately.</summary>
+    private void OpenFaceLock(string employeeId, string employeeName)
+    {
+        try
+        {
+            if (!RuntimeFeatureFlags.FaceVerify(_config))
+            {
+                _logger.LogWarning("ScreenGuard: unknown person, but face lock is off in Runtime Policies — not locking");
+                return;
+            }
+            _logger.LogWarning("ScreenGuard: unknown person at the PC — opening the face lock");
+            client.Services.FaceVerify.FaceVerifyLauncher.TryLaunchOnSessionStart(_config,
+                new client.Core.Models.EmployeeInfo { EmployeeId = employeeId, Name = employeeName }, trigger: "stranger");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ScreenGuard: could not open the face lock");
+        }
     }
 
     private void CloseSession(string reason)
@@ -513,6 +591,7 @@ public sealed class ScreenGuardService : BackgroundService
             _engine.Dispose();
             _engine = null;
             _sessionEmployee = null;
+            _warmedUp = false; // the next session loads + warms up again
         }
     }
 }
