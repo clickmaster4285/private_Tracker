@@ -12,9 +12,11 @@ import {
   AccountsSection,
   AdminSection,
   EmployeesSection,
+  FaceGateSection,
   LiveBadge,
   OnlineBadge,
   OverviewSection,
+  PcSettingsSection,
   PcStatusSection,
   RuleSetSection,
   errMsg,
@@ -127,6 +129,8 @@ export default function PcDetailPage() {
           <AccountsSection machine={m} />
         </div>
         <div className="space-y-6">
+          <FaceGateSection machine={m} onChanged={() => load(true)} />
+          <PcSettingsSection machine={m} onChanged={() => load(true)} />
           <OverviewSection machine={m} />
           <AdminSection machine={m} onChanged={() => load(true)} />
           <RuleSetSection machine={m} />

@@ -15,6 +15,8 @@ public sealed class FaceMatchResult
     public int MatchStreak { get; init; }
     /// <summary>This frame alone cleared the cosine threshold (before streak/PAD).</summary>
     public bool FrameAboveThreshold { get; init; }
+    /// <summary>Face gate (1:N): employee whose template scored best on this frame.</summary>
+    public string MatchedEmployeeId { get; init; } = "";
 }
 
 /// <summary>
@@ -62,7 +64,16 @@ public sealed class FaceRecognitionEngine : IDisposable
     private bool _useKps = true;
     private readonly Dictionary<(int, int, int), float[,]> _centerCache = new();
     private readonly List<(string? PoseId, float[] Vector)> _templates = new();
+    /// <summary>EmployeeId of each entry in <see cref="_templates"/> (face gate identifies 1:N).</summary>
+    private readonly List<string> _templateOwners = new();
+    /// <summary>The streak (consecutive frames + motion PAD) only counts frames of ONE person.</summary>
+    private string _streakOwner = "";
     private double _threshold = 0.8;
+    /// <summary>
+    /// Face Gate (1:N): the best employee must beat every OTHER employee on this PC by this much,
+    /// so two similar-looking employees are never confused. 0 = off (1:1 face lock).
+    /// </summary>
+    private double _ownerMargin;
     private bool _disposed;
     private int _matchStreak;
     private double _motionAccum;
@@ -77,17 +88,49 @@ public sealed class FaceRecognitionEngine : IDisposable
 
     public bool ModelsReady => _rec != null && _det != null;
 
+    /// <summary>True while frames come from the tracker's shared memory (camera owned elsewhere).</summary>
+    public bool UsingSharedFrames => _useSharedMemory;
+
+    /// <summary>
+    /// Never open the webcam: only read the tracker's shared frames, and just wait while they are
+    /// late (no hand-off, so the tracker's webcam monitoring is never switched off). Set before
+    /// <see cref="Initialize(IReadOnlyList{LocalFaceTemplate}, double)"/>. Used by the away lock.
+    /// </summary>
+    public bool SharedFramesOnly { get; set; }
+
+    /// <summary>
+    /// Skip the 50-70 cm distance rule (the away lock only asks WHO is there: people at work
+    /// often sit closer or lean back, and that must not count as "nobody").
+    /// </summary>
+    public bool IgnoreDistance { get; set; }
+
+    /// <summary>
+    /// Open the webcam at once without waiting for shared frames: nothing publishes them in this
+    /// Windows session (the Face Gate screen). Set before Initialize.
+    /// </summary>
+    public bool DirectCameraOnly { get; set; }
+
     public void Initialize(IReadOnlyList<LocalFaceTemplate> templates, double threshold)
+        => Initialize(templates, threshold, floor: 0.8, ownerMargin: 0);
+
+    /// <param name="floor">Lowest threshold allowed (face lock keeps 0.8; the Face Gate passes its own).</param>
+    /// <param name="ownerMargin">Face Gate: required lead of the best employee over the next one.</param>
+    public void Initialize(IReadOnlyList<LocalFaceTemplate> templates, double threshold, double floor, double ownerMargin)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("Face verify is Windows-only.");
 
-        _threshold = Math.Max(0.8, threshold);
+        _threshold = Math.Max(floor, threshold);
+        _ownerMargin = Math.Max(0, ownerMargin);
         _templates.Clear();
+        _templateOwners.Clear();
         foreach (var t in templates)
         {
             if (t.Vector is { Length: > 0 })
+            {
                 _templates.Add((t.PoseId, L2Normalize(t.Vector)));
+                _templateOwners.Add(t.EmployeeId ?? "");
+            }
         }
 
         LoadModels();
@@ -101,12 +144,18 @@ public sealed class FaceRecognitionEngine : IDisposable
         // Preferred: read the tracker's frames from shared memory (camera already running, no
         // second open). The tracker may still be starting / reopening the camera right after
         // sign-in, so give it a few seconds before falling back.
-        if (WebcamSharedMemoryReader.WaitForProducer(SharedFrameWaitMs))
+        if (DirectCameraOnly)
+        {
+            OpenCameraDirect();
+        }
+        else if (SharedFramesOnly || WebcamSharedMemoryReader.WaitForProducer(SharedFrameWaitMs))
         {
             _shmReader = new WebcamSharedMemoryReader();
             _useSharedMemory = true;
             _lastSharedFrameAt = Environment.TickCount64;
-            Console.Error.WriteLine("[face] Using the tracker's shared webcam frames");
+            Console.Error.WriteLine(SharedFramesOnly
+                ? "[face] Shared webcam frames only (the tracker owns the camera)"
+                : "[face] Using the tracker's shared webcam frames");
         }
         else
         {
@@ -116,8 +165,14 @@ public sealed class FaceRecognitionEngine : IDisposable
 
     /// <summary>How long to wait for the tracker's shared frames before opening the camera ourselves.</summary>
     private const int SharedFrameWaitMs = 4000;
-    /// <summary>No new shared frame for this long → switch to the camera directly.</summary>
-    private const int SharedFrameLostMs = 3000;
+    /// <summary>
+    /// No new shared frame for this long → switch to the camera directly (not in
+    /// <see cref="SharedFramesOnly"/> mode). Long enough to ride out a short hiccup of the
+    /// tracker's capture instead of taking the camera away from it (camera off → on).
+    /// </summary>
+    private const int SharedFrameLostMs = 8000;
+    /// <summary>SharedFramesOnly: a frame older than this is no longer used for face checks.</summary>
+    private const int SharedFrameStaleMs = 1500;
     private long _lastSharedFrameAt;
     private long _handoffRefreshedAt;
 
@@ -268,6 +323,7 @@ public sealed class FaceRecognitionEngine : IDisposable
 
     public void ResetMatchStreak()
     {
+        _streakOwner = "";
         _matchStreak = 0;
         _motionAccum = 0;
         _prevCenter = null;
@@ -295,6 +351,20 @@ public sealed class FaceRecognitionEngine : IDisposable
                     previewBgr = _latestBgr.Clone();
                 }
                 return true;
+            }
+            if (SharedFramesOnly)
+            {
+                // Wait for the tracker. Drop the old frame so nobody judges "no face" from a
+                // picture that is no longer live (CompareLatest then says camera_frame_empty).
+                if (Environment.TickCount64 - _lastSharedFrameAt > SharedFrameStaleMs)
+                {
+                    lock (_frameGate)
+                    {
+                        _latestBgr?.Dispose();
+                        _latestBgr = null;
+                    }
+                }
+                return false;
             }
             // Tracker stopped publishing (restart, camera unplugged/reopened): recover on our own.
             if (Environment.TickCount64 - _lastSharedFrameAt > SharedFrameLostMs)
@@ -385,7 +455,7 @@ public sealed class FaceRecognitionEngine : IDisposable
             }
 
             var best = faces[0];
-            var dist = CheckFaceDistance(best, frame.Height);
+            var dist = IgnoreDistance ? null : CheckFaceDistance(best, frame.Height);
             if (dist != null)
             {
                 ResetMatchStreak();
@@ -426,13 +496,42 @@ public sealed class FaceRecognitionEngine : IDisposable
                     return new FaceMatchResult { PreviewBgr = preview, Detail = "no_templates", Score = 0 };
 
                 var score = 0.0;
-                foreach (var t in candidates)
+                var owner = "";
+                var bestPerOwner = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                if (string.IsNullOrWhiteSpace(poseId))
                 {
-                    var s = Dot(emb, t);
-                    if (s > score) score = s;
+                    for (var i = 0; i < _templates.Count; i++)
+                    {
+                        var s = Dot(emb, _templates[i].Vector);
+                        var o = i < _templateOwners.Count ? _templateOwners[i] : "";
+                        if (!bestPerOwner.TryGetValue(o, out var prevBest) || s > prevBest) bestPerOwner[o] = s;
+                        if (s > score)
+                        {
+                            score = s;
+                            owner = o;
+                        }
+                    }
                 }
+                else
+                {
+                    foreach (var t in candidates)
+                    {
+                        var s = Dot(emb, t);
+                        if (s > score) score = s;
+                    }
+                }
+                // A different person than the running streak restarts it (no mixing two faces).
+                if (owner.Length > 0 && _streakOwner.Length > 0 && owner != _streakOwner)
+                    ResetMatchStreak();
 
                 var above = score >= _threshold;
+                // Face Gate: too close to another employee's face → don't guess, keep looking.
+                if (above && _ownerMargin > 0 && owner.Length > 0)
+                {
+                    var runnerUp = bestPerOwner.Where(kv => !string.Equals(kv.Key, owner, StringComparison.OrdinalIgnoreCase))
+                        .Select(kv => kv.Value).DefaultIfEmpty(0).Max();
+                    if (score - runnerUp < _ownerMargin) above = false;
+                }
                 var center = new Point2f(best.X + best.W / 2f, best.Y + best.H / 2f);
                 var now = DateTime.UtcNow;
 
@@ -485,6 +584,7 @@ public sealed class FaceRecognitionEngine : IDisposable
                 _prevCenter = center;
                 _lastStreakUtc = now;
                 _matchStreak++;
+                _streakOwner = owner;
 
                 var padOk = _matchStreak < RequiredMatchStreak
                     || _motionAccum >= MinMotionPx;
@@ -524,6 +624,7 @@ public sealed class FaceRecognitionEngine : IDisposable
                     PreviewBgr = preview,
                     FrameAboveThreshold = true,
                     MatchStreak = _matchStreak,
+                    MatchedEmployeeId = owner,
                 };
             }
         }

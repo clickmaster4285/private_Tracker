@@ -425,7 +425,37 @@ internal static class MachineInventory
             ["trackers"] = trackers.Distinct().OrderBy(x => x).ToList(),
             ["updateInProgress"] = UpdatePaths.IsUpdateInProgress(),
             ["lastAutoLogin"] = MachineAccountWorker.LastAutoLogin,
+            ["faceGate"] = FaceGate.Enabled ? FaceGate.Status : "",
+            ["awayLock"] = AwayLockStatus(activeUser),
         };
+    }
+
+    /// <summary>The away lock's own status line, written by the tracker in the user's profile.</summary>
+    private static string AwayLockStatus(string user)
+    {
+        try
+        {
+            if (user.Length == 0 || FaceGate.IsGate(user)) return "";
+            var sid = ((System.Security.Principal.SecurityIdentifier)new System.Security.Principal.NTAccount(user)
+                .Translate(typeof(System.Security.Principal.SecurityIdentifier))).Value;
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid);
+            var profile = key?.GetValue("ProfileImagePath") as string;
+            if (string.IsNullOrEmpty(profile)) return "";
+            var path = Path.Combine(Environment.ExpandEnvironmentVariables(profile), "AppData", "Local", "AlphaAITracker", "away_lock_status.json");
+            if (!File.Exists(path)) return "no status yet (tracker not running the away lock)";
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var state = doc.RootElement.GetProperty("state").GetString() ?? "";
+            var at = doc.RootElement.GetProperty("at").GetDateTimeOffset();
+            var age = DateTimeOffset.UtcNow - at;
+            return age > TimeSpan.FromSeconds(45)
+                ? $"{state} (last update {(int)age.TotalSeconds} s ago — away lock may be stuck)"
+                : state;
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     internal static bool SessionUserIsAlphaManaged(int session, string managedMarker)
@@ -541,7 +571,7 @@ internal static class MachineInventory
         {
             using var wl = Registry.LocalMachine.OpenSubKey(
                 @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", writable: true);
-            if (wl?.GetValue("AutoAdminLogon") is string a && a.Trim() == "1")
+            if (!FaceGate.Enabled && wl?.GetValue("AutoAdminLogon") is string a && a.Trim() == "1")
             {
                 wl.SetValue("AutoAdminLogon", "0", RegistryValueKind.String);
                 changed.Add("Windows auto-logon turned off");

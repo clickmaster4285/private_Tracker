@@ -31,6 +31,7 @@ import (
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	goredis "github.com/alpha-ai-tracker/server/internal/redis"
+	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v4"
@@ -52,6 +53,12 @@ type MachineHandler struct {
 
 	// Real-time push to open web PCs pages (machine_events.go).
 	events *machineEvents
+
+	// Face Gate templates (machine_face_gate.go).
+	faces *services.FaceService
+
+	// DLP policy pull / ack with the PC's own token (machine_dlp.go).
+	dlp *services.DlpService
 }
 
 // NewMachineHandler creates the handler. installKey empty = PC registration is turned off.
@@ -137,6 +144,9 @@ type machineView struct {
 	Hardware      json.RawMessage         `json:"hardware"`
 	LocalAccounts json.RawMessage         `json:"localAccounts"`
 	PcStatus      json.RawMessage         `json:"pcStatus"`
+	FaceGate      bool                    `json:"faceGate"`
+	AwayLockSec   int                     `json:"awayLockSec"`
+	WebcamAlways  bool                    `json:"webcamAlwaysOn"`
 	AdminAccount  string                  `json:"adminAccount"`
 	AdminProtect  bool                    `json:"adminProtect"`
 	AdminStatus   string                  `json:"adminStatus"`
@@ -387,13 +397,25 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	}
 
 	var adminAccount string
-	var adminProtect bool
-	_ = h.pool.QueryRow(ctx, `SELECT admin_account, admin_protect FROM machines WHERE id = $1`, mid).
-		Scan(&adminAccount, &adminProtect)
+	var adminProtect, faceGate, webcamAlways bool
+	var awayLockSec int
+	_ = h.pool.QueryRow(ctx, `SELECT admin_account, admin_protect, face_gate, away_lock_sec, webcam_always_on
+		FROM machines WHERE id = $1`, mid).
+		Scan(&adminAccount, &adminProtect, &faceGate, &awayLockSec, &webcamAlways)
+	// Latest published DLP policy version: the PC pulls the policy as soon as this changes
+	// (NotifyAll wakes its long-poll on publish), even when no tracker socket is connected.
+	var policyVersion int64
+	_ = h.pool.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM dlp_policy_versions`).Scan(&policyVersion)
 	return c.JSON(http.StatusOK, map[string]any{
 		"accounts": accounts,
 		"commands": commands,
 		"admin":    map[string]any{"account": adminAccount, "protect": adminProtect},
+		"faceGate": faceGate,
+		"pcSettings": map[string]any{
+			"awayLockSec":    awayLockSec,
+			"webcamAlwaysOn": webcamAlways,
+		},
+		"policyVersion": policyVersion,
 	})
 }
 
@@ -449,6 +471,25 @@ func (h *MachineHandler) notify(mid string) {
 		default:
 		}
 	}
+}
+
+// NotifyAll wakes every PC for a fleet-wide change (a new DLP / runtime policy version).
+// Waiting PCs sync at once and see the new policyVersion; a PC that is busy syncing sees it
+// on its next sync (≤ ~25 s). Returns the number of PCs woken.
+func (h *MachineHandler) NotifyAll() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, list := range h.waiters {
+		for _, ch := range list {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+		n++
+	}
+	return n
 }
 
 // SetAdmin handles PUT /api/v1/machines/:id/admin {account, protect}: which local account
@@ -558,7 +599,8 @@ func (h *MachineHandler) List(c echo.Context) error {
 	rows, err := h.pool.Query(ctx, `
 		SELECT id, machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
 		       client_version, status, registered_at, last_seen_at,
-		       hardware, local_accounts, admin_account, admin_protect, admin_status, pc_status
+		       hardware, local_accounts, admin_account, admin_protect, admin_status, pc_status, face_gate,
+		       away_lock_sec, webcam_always_on
 		FROM machines ORDER BY lower(hostname), registered_at`)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
@@ -571,7 +613,8 @@ func (h *MachineHandler) List(c echo.Context) error {
 		var hw, accts, pcs []byte
 		if err := rows.Scan(&m.ID, &m.MachineID, &m.Hostname, &ips, &m.MacAddress, &m.OsName,
 			&m.OsVersion, &m.ClientVersion, &m.Status, &m.RegisteredAt, &m.LastSeenAt,
-			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus, &pcs); err != nil {
+			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus, &pcs, &m.FaceGate,
+			&m.AwayLockSec, &m.WebcamAlways); err != nil {
 			rows.Close()
 			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
 		}

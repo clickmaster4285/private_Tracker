@@ -8,10 +8,15 @@ namespace AlphaAITracker.Service;
 public sealed class DlpConfig
 {
     public bool Enabled { get; private set; }
+
     public string ServerUrl { get; private set; } = "";
     public string DeviceToken { get; private set; } = "";
     public string DataDir { get; init; } = "";
-    public int PolicyPollSec { get; private set; } = 300;
+    /// <summary>
+    /// Backup policy poll. New versions normally arrive within seconds (tracker socket push, or
+    /// the machine long-poll seeing a new policyVersion); this only covers a missed push.
+    /// </summary>
+    public int PolicyPollSec { get; private set; } = 60;
     /// <summary>
     /// Idle EnforceWorker pass interval (seconds). Independent of <see cref="PolicyPollSec"/>.
     /// Policy publish still wakes immediately via <c>DlpSignals</c>. Clamped 5–120.
@@ -171,7 +176,7 @@ public sealed class DlpConfig
             DataDir = Environment.GetEnvironmentVariable("ALPHA_DLP_DATA_DIR") is { Length: > 0 } d
                 ? d
                 : defaultDir,
-            PolicyPollSec = GetInt("ALPHA_DLP_POLICY_POLL_SEC", 300),
+            PolicyPollSec = GetInt("ALPHA_DLP_POLICY_POLL_SEC", 60),
             EnforceTickSec = Math.Clamp(GetInt("ALPHA_DLP_ENFORCE_TICK_SEC", 60), 5, 120),
             AppSweepSec = Math.Max(5, GetInt("ALPHA_DLP_APP_SWEEP_SEC", 120)),
             DnsPinSec = Math.Max(1, GetInt("ALPHA_DLP_DNS_PIN_SEC", 10)),

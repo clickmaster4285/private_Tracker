@@ -36,6 +36,7 @@ internal sealed class FaceVerifyLockerForm : Form
     private readonly Label _refLabel;
     private FaceVerifyController? _controller;
     private Bitmap? _previewBitmap;
+    private readonly LockScreenShield _shield;
 
     public FaceVerifyLockerForm()
     {
@@ -44,8 +45,12 @@ internal sealed class FaceVerifyLockerForm : Form
         WindowState = FormWindowState.Maximized;
         TopMost = true;
         BackColor = Color.FromArgb(18, 18, 22);
-        ShowInTaskbar = true;
+        ShowInTaskbar = false;
         KeyPreview = true;
+        _shield = new LockScreenShield(this);
+        // Cover every monitor, hide the taskbar, block Win / Alt+Tab, stay above every window.
+        Shown += (_, _) => _shield.Engage();
+        FormClosed += (_, _) => _shield.Dispose();
 
         _title = new Label
         {
@@ -132,7 +137,6 @@ internal sealed class FaceVerifyLockerForm : Form
             {
                 BeginInvoke(() =>
                 {
-                    WindowState = FormWindowState.Maximized;
                     TopMost = true;
                     Activate();
                 });
@@ -240,6 +244,7 @@ internal sealed class FaceVerifyLockerForm : Form
             if (IsDisposed) return;
             BeginInvoke(() =>
             {
+                _shield.Release(); // taskbar + other monitors back before the desktop shows
                 TopMost = false;
                 Close();
             });
@@ -253,7 +258,6 @@ internal sealed class FaceVerifyLockerForm : Form
         if (_controller is { AllowClose: false })
         {
             e.Cancel = true;
-            WindowState = FormWindowState.Maximized;
             TopMost = true;
             return;
         }

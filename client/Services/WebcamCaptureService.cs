@@ -56,6 +56,12 @@ public sealed class WebcamCaptureService : BackgroundService
     /// <summary>Whether the camera is currently open and capturing frames.</summary>
     public bool IsActive => _isWebcamActive;
 
+    /// <summary>
+    /// True once this service runs its capture loop (not parked). It then owns the camera and
+    /// shares every frame, so the away lock only reads those frames and never opens the camera.
+    /// </summary>
+    public bool IsCameraOwner { get; private set; }
+
     public int FrameWidth => _frameWidth;
     public int FrameHeight => _frameHeight;
     public long FramesCaptured => Interlocked.Read(ref _framesCaptured);
@@ -106,6 +112,7 @@ public sealed class WebcamCaptureService : BackgroundService
         }
 
         _logger.LogInformation("WebcamCaptureService started (fps={Fps})", _config.WebcamFps);
+        IsCameraOwner = true;
 
         while (!ct.IsCancellationRequested)
         {
@@ -144,7 +151,7 @@ public sealed class WebcamCaptureService : BackgroundService
 
             // 3. Shift gate check: webcam only remains on while inside the employee's shift
             var inShift = false;
-            if (_config.WebcamAlwaysOn)
+            if (RuntimeFeatureFlags.WebcamAlwaysOn(_config))
             {
                 inShift = true; // 24/7: on whenever an employee is logged in
             }
@@ -269,7 +276,7 @@ public sealed class WebcamCaptureService : BackgroundService
                 }
 
                 // 24/7 mode (ALPHA_WEBCAM_ALWAYS_ON) or active soft-lock verification: keep camera active.
-                if (!_config.WebcamAlwaysOn && !FaceVerifyYield.ShouldYield)
+                if (!RuntimeFeatureFlags.WebcamAlwaysOn(_config) && !FaceVerifyYield.ShouldYield)
                 {
                     var decision = ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow,
                         (await ShiftSource.LoadAsync(employeeId, _config, ct)).Schedule, _config.FaceShiftEarlyMinutes);

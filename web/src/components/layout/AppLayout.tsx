@@ -21,7 +21,7 @@ const pageTitles: Record<string, string> = {
   "/charts/productivity": "Productivity Chart",
   "/charts/activity": "Activity Chart",
   "/departments": "Departments",
-  "/kpis": "KPIs & KRAs",
+  // "/kpis": "KPIs & KRAs",
   "/roles": "Roles",
   "/live-stream": "Live Stream",
   "/emails": "Emails & Alerts",

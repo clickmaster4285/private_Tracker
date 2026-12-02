@@ -356,6 +356,25 @@ if (args.Contains("--screenguard-lock"))
     return;
 }
 
+// Face Gate screen: the only program of the hidden AlphaGate account (its Windows shell).
+// Recognises the employee at the camera and asks the DLP service to open their profile.
+if (args.Contains("--face-gate"))
+{
+    client.Services.CliConsole.DetachForGui();
+    if (!OperatingSystem.IsWindows())
+        return;
+    EnvLoader.Load();
+    // Models + faces.json are prepared by the service under ProgramData (the gate has no login).
+    client.Services.FaceVerify.FacePaths.RootDirectoryOverride = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        AppInfo.AppMutex, "gate", "face");
+    client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
+#if FACE_WINFORMS_LOCKER
+    client.Services.FaceVerify.WinForms.FaceGateHost.Run();
+#endif
+    return;
+}
+
 if (args.Contains("--face-verify") && !args.Contains("--background"))
 {
     client.Services.CliConsole.DetachForGui();
@@ -375,7 +394,9 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
         client.Core.FaceCameraHandoff.Clear(); // a crashed earlier check must not keep the camera away
         // Preload CPU onnxruntime.dll (+ CRT) before any ORT type touch.
         client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
-        client.Services.FaceVerify.FaceVerifyAppKiller.StartIfEnabled();
+        // Away lock (employee stepped away): keep their apps and unsaved work open.
+        if (client.Services.FaceVerify.FaceVerifySession.TryRead()?.Trigger is not ("away" or "update"))
+            client.Services.FaceVerify.FaceVerifyAppKiller.StartIfEnabled();
         // Soft-lock stays at Normal priority (High pegged weak office CPUs).
 #if FACE_WINFORMS_LOCKER
         client.Services.FaceVerify.WinForms.FaceVerifyLockerHost.Run();
@@ -685,6 +706,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // ────────────────────────────────────────────────────────────────────────────
 builder.Services.AddSingleton<client.Services.Watchers.SystemEventWatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Watchers.SystemEventWatcher>());
+// Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.4): IdleDetector polls the OS idle source

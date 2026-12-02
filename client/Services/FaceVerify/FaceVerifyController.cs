@@ -24,6 +24,7 @@ public sealed class FaceVerifyController : IDisposable
     private int _poseFailStreak;
     private bool _frontVerifiedThisRun;
     private double _effectiveThreshold = 0.8;
+    private const double FaceGateUnlockThreshold = 0.6;
     private IReadOnlyList<LocalFaceSample> _samples = Array.Empty<LocalFaceSample>();
     private bool _allowClose;
     private bool _running;
@@ -128,7 +129,11 @@ public sealed class FaceVerifyController : IDisposable
             }
 
             // Same floor for first-local and simple verify (no first-mode +0.05 bump).
-            _effectiveThreshold = Math.Max(0.8, _session.MatchThreshold);
+            // Face Gate PCs: same bar as the gate (real CIIS enrolments score 0.6–0.8 for the
+            // right person and ~0.1–0.3 for others; 0.8 kept the employee locked out).
+            _effectiveThreshold = RuntimeFeatureFlags.FaceGateOn
+                ? FaceGateUnlockThreshold
+                : Math.Max(0.8, _session.MatchThreshold);
 
             StatusDetail += $" (threshold {_effectiveThreshold:0.00})";
             UpdateReferencePath();
@@ -140,7 +145,8 @@ public sealed class FaceVerifyController : IDisposable
             await EnsureOrtLoadableAsync(_cts.Token);
 
             _engine = new FaceRecognitionEngine();
-            await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold), _cts.Token);
+            await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold,
+                floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0), _cts.Token);
 
             StatusDetail = _mode == "first"
                 ? $"Step {_poseIndex + 1} of {_poseQueue.Count}: {FacePoseCatalog.Label(CurrentPoseId() ?? "front")}"
@@ -175,6 +181,8 @@ public sealed class FaceVerifyController : IDisposable
         try { config = AppConfig.FromEnv(); }
         catch { return; }
         if (!config.FaceShiftGate) return;
+        // Face Gate PCs: the face alone decides (no shift rule for now).
+        if (RuntimeFeatureFlags.FaceGateOn) return;
 
         // A just-logged-in tracker pulls the schedule within seconds; give it up to ~60 s.
         var source = await ShiftSource.LoadAsync(employeeId, config, ct);

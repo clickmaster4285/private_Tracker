@@ -1,3 +1,8 @@
+// KPIs & KRAs page — commented out (hidden from the web). The original page is kept
+// below; to bring it back, remove the stub at the bottom and uncomment the code.
+import { notFound } from 'next/navigation';
+
+/*
 'use client';
 
 import { useState } from 'react';
@@ -118,4 +123,9 @@ export default function KPIsAndKRAs() {
       </Dialog>
     </div>
   );
+}
+*/
+
+export default function KPIsAndKRAsHidden() {
+  notFound();
 }

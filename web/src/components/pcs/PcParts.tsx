@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { KeyRound, Layers, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
+import { Camera, KeyRound, Layers, ScanFace, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -151,6 +151,10 @@ export function PcStatusSection({ machine: m }: { machine: Machine }) {
         <dd>{trackers.length ? trackers.join(', ') : <span className="text-muted-foreground">not running</span>}</dd>
         <dt className="text-muted-foreground">Last automatic sign-in</dt>
         <dd>{s.lastAutoLogin || <span className="text-muted-foreground">none yet</span>}</dd>
+        <dt className="text-muted-foreground">Face presence lock</dt>
+        <dd className={s.awayLock?.startsWith('LOCKED') || s.awayLock?.startsWith('DIFFERENT') ? 'font-medium text-amber-600' : ''}>
+          {s.awayLock || <span className="text-muted-foreground">—</span>}
+        </dd>
       </dl>
       {hint && <p className="mt-2 text-xs text-amber-600">{hint}</p>}
     </Section>
@@ -492,6 +496,142 @@ export function RuleSetSection({ machine: m }: { machine: Machine }) {
           </option>
         ))}
       </select>
+    </Section>
+  );
+}
+
+// ─── Face Gate ────────────────────────────────────────────────────────────────
+
+export function PcSettingsSection({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
+  const [seconds, setSeconds] = useState(String(m.awayLockSec ?? 0));
+  const [busy, setBusy] = useState(false);
+
+  // Follow live updates (another admin / WebSocket refresh) unless the field is being edited.
+  useEffect(() => {
+    if (!busy) setSeconds(String(m.awayLockSec ?? 0));
+  }, [m.awayLockSec, busy]);
+
+  async function save(settings: { awayLockSec?: number; webcamAlwaysOn?: boolean }, done: string) {
+    setBusy(true);
+    try {
+      await machinesApi.setSettings(m.id, settings);
+      toast.success(done);
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function saveAwayLock() {
+    const n = Number(seconds);
+    if (!Number.isInteger(n) || n < 0 || (n > 0 && n < 5) || n > 3600) {
+      toast.error('Enter 0 (off) or a number of seconds from 5 to 3600');
+      return;
+    }
+    save({ awayLockSec: n }, n === 0 ? 'Face presence lock turned off' : `Face presence lock: locks ${n} s after the employee leaves`);
+  }
+
+  const changed = seconds !== String(m.awayLockSec ?? 0);
+
+  return (
+    <Section title="Camera & face presence lock" icon={<Camera className="h-4 w-4" />}>
+      <div className="space-y-5">
+        <div>
+          <p className="text-sm font-medium">Face presence lock</p>
+          <p className="mb-2 text-xs text-muted-foreground">
+            The camera checks the signed-in employee&apos;s face every second. Employee gone for this long → the
+            screen locks; their face unlocks it again. A different person at the camera locks it in about 6 seconds.
+            Only the face counts — typing or using the mouse does not keep it open. Apps stay open. 0 = off.
+          </p>
+          <div className="flex items-center gap-2">
+            <Input
+              type="number"
+              min={0}
+              max={3600}
+              className="w-28"
+              value={seconds}
+              disabled={busy}
+              onChange={(e) => setSeconds(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && changed && saveAwayLock()}
+            />
+            <span className="text-sm text-muted-foreground">seconds</span>
+            <Button size="sm" disabled={busy || !changed} onClick={saveAwayLock}>
+              Save
+            </Button>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Now: <b>{m.awayLockSec > 0 ? `locks ${m.awayLockSec} s after the employee leaves` : 'off'}</b>
+            {m.awayLockSec > 0 && !m.faceGate && ' (needs face lock on, and the employee’s face enrolled)'}
+          </p>
+        </div>
+
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-sm font-medium">Webcam 24/7</p>
+            <p className="text-xs text-muted-foreground">
+              On: the webcam runs whenever an employee is signed in. Off: only during the employee&apos;s shift.
+              (Webcam monitoring itself is switched in Settings → Tracking.)
+            </p>
+          </div>
+          <Switch
+            checked={m.webcamAlwaysOn}
+            disabled={busy}
+            onCheckedChange={(v) => save({ webcamAlwaysOn: v }, v ? 'Webcam runs 24/7' : 'Webcam only during the shift')}
+          />
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+export function FaceGateSection({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const ready = m.assignments.filter((a) => a.status === 'created').length;
+
+  async function toggle(enabled: boolean) {
+    const msg = enabled
+      ? `Turn on Face Gate for ${m.hostname}?\n\nThe PC will no longer show the list of users. It signs into a camera screen, and only the face of an employee assigned to this PC opens their profile.\n\nAdministrator access: Ctrl + Shift + F12 on the camera screen.`
+      : `Turn off Face Gate for ${m.hostname}? The normal Windows sign-in screen comes back.`;
+    if (!confirm(msg)) return;
+    setBusy(true);
+    try {
+      await machinesApi.setFaceGate(m.id, enabled);
+      toast.success(enabled ? 'Face Gate turned on — the PC switches within seconds' : 'Face Gate turned off');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Section
+      title="Face Gate"
+      icon={<ScanFace className="h-4 w-4" />}
+      action={<Switch checked={m.faceGate} disabled={busy} onCheckedChange={toggle} />}
+    >
+      <p className="text-sm text-muted-foreground">
+        The PC opens straight to a camera screen. The face of an employee assigned to this PC opens{' '}
+        <b>that employee&apos;s</b> Windows profile — nobody picks an account and no password is needed.
+        Employee accounts stay locked unless their face was recognised.
+      </p>
+      <ul className="mt-3 space-y-1 text-xs text-muted-foreground">
+        <li>
+          • Employees who can open this PC: <b>{ready}</b> (each needs an enrolled face — faces sync from CIIS)
+        </li>
+        <li>• Administrator: press <b>Ctrl + Shift + F12</b> on the camera screen for the normal sign-in.</li>
+      </ul>
+      {m.faceGate && (
+        <p className="mt-3 text-sm">
+          Status:{' '}
+          <span className="font-medium">
+            {m.online ? m.pcStatus?.faceGate || 'switching on…' : 'PC offline'}
+          </span>
+        </p>
+      )}
     </Section>
   );
 }

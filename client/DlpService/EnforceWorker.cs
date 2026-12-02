@@ -52,9 +52,72 @@ public sealed class EnforceWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!_cfg.Enabled)
+        // DLP off (web "DLP master" or local ALPHA_DLP_ENABLED): clear our blockers and WAIT —
+        // never stop for good. Before, the worker returned at service start, so switching DLP
+        // master on in the web did nothing (no AppLocker / USB / lockdown) until a reboot.
+        // Now a new policy (which wakes this loop) turns blocking on or off within seconds.
+        await _store.InitializeAsync(stoppingToken);
+        var parked = false;
+        var running = false;
+
+        while (!stoppingToken.IsCancellationRequested)
         {
-            _logger.LogInformation("EnforceWorker parked (ALPHA_DLP_ENABLED=false)");
+            _cfg.RefreshLocalSwitches();
+            if (!_cfg.Enabled)
+            {
+                if (!parked)
+                {
+                    parked = true;
+                    running = false;
+                    await ParkAsync(stoppingToken);
+                }
+                try { await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(15), stoppingToken); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            if (!running)
+            {
+                running = true;
+                parked = false;
+                _logger.LogInformation(
+                    "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft}, startupBlock={Su})",
+                    _cfg.UsbBlock, _cfg.WebBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.DeleteBlock, _cfg.PortBlock,
+                    _cfg.FileTransferBlock, _cfg.StartupBlock);
+            }
+
+            try
+            {
+                await ApplyAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "EnforceWorker tick failed");
+                EnforceStatus.Shared.NoteTickFailed(ex.Message);
+            }
+
+            try
+            {
+                // Idle enforce cadence (independent of policy pull). Policy publish wakes immediately.
+                var tickSec = Math.Clamp(_cfg.EnforceTickSec, 5, 120);
+                await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(tickSec), stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>DLP switched off: remove our blockers (unless the production profile forbids it).</summary>
+    private async Task ParkAsync(CancellationToken stoppingToken)
+    {
+        {
+            _logger.LogInformation("EnforceWorker parked (DLP off) — blockers cleared, waiting for DLP to be switched on");
             if (!ProductionFailClosed.AllowFailOpen("dlp_disabled", out var parkDetail))
             {
                 _logger.LogWarning(
@@ -136,43 +199,6 @@ public sealed class EnforceWorker : BackgroundService
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Port control clear on park failed");
-            }
-            return;
-        }
-
-        await _store.InitializeAsync(stoppingToken);
-        _logger.LogInformation(
-            "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft}, startupBlock={Su})",
-            _cfg.UsbBlock, _cfg.WebBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.DeleteBlock, _cfg.PortBlock,
-            _cfg.FileTransferBlock, _cfg.StartupBlock);
-
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                // Pick up service.env changes written by PolicyPullWorker after a new policy.
-                _cfg.RefreshLocalSwitches();
-                await ApplyAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "EnforceWorker tick failed");
-                EnforceStatus.Shared.NoteTickFailed(ex.Message);
-            }
-
-            try
-            {
-                // Idle enforce cadence (independent of policy pull). Policy publish wakes immediately.
-                var tickSec = Math.Clamp(_cfg.EnforceTickSec, 5, 120);
-                await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(tickSec), stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
             }
         }
     }

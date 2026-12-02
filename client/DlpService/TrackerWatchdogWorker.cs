@@ -75,6 +75,14 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
 
         // (One user at a time is enforced by SessionSwitchWorker every 2 s.)
 
+        // Face Gate session: only the camera screen runs there, never the tracker.
+        if (FaceGate.Enabled)
+        {
+            var screenSession = MachineInventory.ActiveConsoleSessionId();
+            if (screenSession >= 0 && FaceGate.IsGate(MachineInventory.SessionUserName(screenSession)))
+                return;
+        }
+
         // Nobody signed in at the screen (sign-out / restart): forget the last user so the
         // sign-in screen pre-selects nobody — employee accounts have no password.
         var forgot = MachineInventory.ForgetLastSignedInUser();
@@ -152,7 +160,7 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
         return true;
     }
 
-    private static string? ResolveClientExe()
+    internal static string? ResolveClientExe()
     {
         var name = ServiceIdentity.ExecutableName + ".exe";
         var folder = ServiceIdentity.DisplayName;

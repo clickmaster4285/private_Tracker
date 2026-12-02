@@ -33,6 +33,10 @@ internal sealed class SessionSwitchWorker : BackgroundService
         {
             try
             {
+                // Face Gate hand-over / account locking / gate screen (no-op when the gate is off).
+                FaceGate.Tick(_log);
+                UpdateCover.Tick();
+
                 // One user at a time (independent of DLP): whoever is signed in at the screen
                 // stays; every other signed-in user is signed out at once. Off with
                 // ALPHA_MACHINE_ONE_USER=false — then the DLP single-session rules below apply.

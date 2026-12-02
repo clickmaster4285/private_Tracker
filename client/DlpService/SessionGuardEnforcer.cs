@@ -296,6 +296,14 @@ internal static class SessionGuardEnforcer
         return done;
     }
 
+    /// <summary>Every signed-in Windows session (active, locked or switched-away).</summary>
+    internal static List<SessionInfo> SignedInSessions() =>
+        OperatingSystem.IsWindows() ? Enumerate().Where(s => s.Id != 0 && s.User.Length > 0).ToList() : [];
+
+    /// <summary>Sign out one session by id. True when Windows accepted it.</summary>
+    internal static bool LogoffSession(int sessionId) =>
+        OperatingSystem.IsWindows() && sessionId > 0 && WTSLogoffSession(IntPtr.Zero, sessionId, false);
+
     private static List<SessionInfo> Enumerate()
     {
         var list = new List<SessionInfo>();

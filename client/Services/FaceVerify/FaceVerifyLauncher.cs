@@ -32,6 +32,9 @@ public static class FaceVerifyLauncher
     {
         if (!OperatingSystem.IsWindows()) return;
         if (!RuntimeFeatureFlags.FaceVerify(config)) return;
+        // Face Gate just verified this face to open Windows — don't ask again at sign-in;
+        // face lock still guards unlocking a locked screen ("unlock").
+        if (RuntimeFeatureFlags.FaceGateOn && trigger is "login" or "boot") return;
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
 
         if (!TryReadEmployeeLight(config, out var info) || info == null)
@@ -44,6 +47,9 @@ public static class FaceVerifyLauncher
     {
         if (!OperatingSystem.IsWindows()) return;
         if (!RuntimeFeatureFlags.FaceVerify(config)) return;
+        // Face Gate already checked this face to open Windows: only a locked-screen unlock
+        // asks again (login / boot / session start / restore would be a second face lock).
+        if (RuntimeFeatureFlags.FaceGateOn && trigger is not ("unlock" or "away" or "update")) return;
         // Soft-lock uses local biometric.db only; token/server optional (warmup still needs them).
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
         if (string.IsNullOrWhiteSpace(info.EmployeeId)) return;

@@ -86,17 +86,10 @@ internal static class TrackerTokenProbe
             yield break;
         }
 
-        string usersRoot;
-        try
-        {
-            usersRoot = Path.GetFullPath(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".."));
-        }
-        catch
-        {
-            usersRoot = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Users");
-        }
-
+        // The service runs as LocalSystem, whose own profile is
+        // C:\Windows\System32\config\systemprofile — its parent is NOT the users folder, so
+        // "UserProfile\.." never found any employee's tracker DB. Use the real profiles folder.
+        var usersRoot = ProfilesDirectory();
         if (!Directory.Exists(usersRoot)) yield break;
 
         foreach (var profile in Directory.EnumerateDirectories(usersRoot))
@@ -106,5 +99,22 @@ internal static class TrackerTokenProbe
             foreach (var name in dbNames)
                 yield return Path.Combine(profile, "AppData", "Local", folder, "data", name);
         }
+    }
+
+    /// <summary>Windows users folder (usually C:\Users), from ProfileList when available.</summary>
+    private static string ProfilesDirectory()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (key?.GetValue("ProfilesDirectory") is string dir && !string.IsNullOrWhiteSpace(dir))
+                    return Environment.ExpandEnvironmentVariables(dir);
+            }
+            catch { /* fall back */ }
+        }
+        return Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Users");
     }
 }

@@ -46,10 +46,16 @@ public sealed class ScreenshotSyncWorker : BackgroundService
             return;
         }
 
+        // Screenshots off: wait for the web switch instead of stopping until the tracker restarts.
         if (!client.Services.RuntimeFeatureFlags.Screenshots(_config))
         {
-            _logger.LogInformation("ScreenshotSyncWorker: ALPHA_SCREENSHOT_ENABLED=false — parked");
-            return;
+            _logger.LogInformation("ScreenshotSyncWorker: screenshots off — waiting for them to be switched on");
+            while (!client.Services.RuntimeFeatureFlags.Screenshots(_config))
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken); }
+                catch (OperationCanceledException) { return; }
+            }
+            _logger.LogInformation("ScreenshotSyncWorker: screenshots switched on");
         }
 
         if (string.IsNullOrWhiteSpace(_config.ServerUrl))
