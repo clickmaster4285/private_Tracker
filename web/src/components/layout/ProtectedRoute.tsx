@@ -5,6 +5,7 @@ import { useRouter, usePathname } from "next/navigation";
 import { useAuth } from "@/lib/auth";
 import { usePermissions } from "@/lib/permissions";
 import { Loader2 } from "lucide-react";
+import { useSessionEvents } from "@/lib/useSessionEvents";
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
@@ -16,6 +17,8 @@ export default function ProtectedRoute({ children, module }: ProtectedRouteProps
   const { canAccess } = usePermissions();
   const router = useRouter();
   const pathname = usePathname();
+  // Instant logout when this session is ended elsewhere (admin, suspend, other tab).
+  useSessionEvents(!isLoading && isAuthenticated);
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {

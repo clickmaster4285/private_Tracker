@@ -85,7 +85,7 @@ public sealed class FaceModelDownloader
         int fileIndex,
         int fileCount)
     {
-        var tmp = destPath + ".tmp";
+        var tmp = DownloadTempFile.For(destPath);
         var eta = new FaceDownloadEtaTracker(label, fileIndex, fileCount);
         try
         {
@@ -108,11 +108,11 @@ public sealed class FaceModelDownloader
             if (eta.TryReport(read, total, force: true) is { } p1) progress.Report(p1);
             await dst.FlushAsync(ct);
             dst.Close();
-            File.Move(tmp, destPath, overwrite: true);
+            DownloadTempFile.Commit(tmp, destPath);
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
+            DownloadTempFile.Cleanup(tmp);
         }
     }
 }

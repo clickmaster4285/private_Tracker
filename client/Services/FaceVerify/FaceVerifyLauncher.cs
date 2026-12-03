@@ -51,7 +51,7 @@ public static class FaceVerifyLauncher
         // verified, plus unlock / away / update / camera_off. Other triggers (GUI restore, …)
         // would only be a second lock on top of an already verified session.
         if (RuntimeFeatureFlags.FaceGateOn
-            && trigger is not ("login" or "boot" or "unlock" or "away" or "update" or "camera_off" or "stranger")) return;
+            && trigger is not ("login" or "boot" or "unlock" or "away" or "update" or "camera_off" or "stranger" or "multiple_persons")) return;
         // Soft-lock uses local biometric.db only; token/server optional (warmup still needs them).
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
         if (string.IsNullOrWhiteSpace(info.EmployeeId)) return;

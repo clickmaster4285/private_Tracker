@@ -49,6 +49,21 @@ public static class OrtNativeBootstrap
         TryLoadLibraryEx(Path.Combine(baseDir, "onnxruntime.dll"), out _);
     }
 
+    /// <summary>True when onnxruntime.dll is the DirectML build (its import table names DirectML.dll).</summary>
+    private static bool IsDirectMlBuild(string ortPath)
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(ortPath);
+            var needle = System.Text.Encoding.ASCII.GetBytes("DirectML.dll");
+            return bytes.AsSpan().IndexOf(needle) >= 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>Allow a fresh preload after the DLP service restored / excluded our files.</summary>
     public static void ResetForRetry() => Interlocked.Exchange(ref _done, 0);
 
@@ -79,11 +94,20 @@ public static class OrtNativeBootstrap
                    "It was either quarantined by antivirus or not installed — reinstall the Windows package.";
         }
 
-        if (!File.Exists(sharedPath))
+        // The DirectML ORT build (current) does not ship or need onnxruntime_providers_shared.dll —
+        // it needs DirectML.dll instead. Only the old CPU build needed providers_shared.
+        var isDirectMlBuild = IsDirectMlBuild(ortPath);
+        if (isDirectMlBuild && !File.Exists(Path.Combine(baseDir, "DirectML.dll")))
+        {
+            avSuspected = true;
+            return $"DirectML.dll missing next to client ({baseDir}). " +
+                   "It was either quarantined by antivirus or not installed — reinstall the Windows Setup.";
+        }
+        if (!isDirectMlBuild && !File.Exists(sharedPath))
         {
             avSuspected = true;
             return $"onnxruntime_providers_shared.dll missing next to client ({baseDir}). " +
-                   "It was either quarantined by antivirus or not installed — reinstall 2.4.3+ Windows Setup.";
+                   "It was either quarantined by antivirus or not installed — reinstall the Windows Setup.";
         }
 
         var hasVcruntime = File.Exists(Path.Combine(baseDir, "vcruntime140.dll"))

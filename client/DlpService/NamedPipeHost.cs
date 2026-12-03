@@ -352,7 +352,8 @@ public sealed class NamedPipeHost : BackgroundService
             return op switch
             {
                 "GetUpdateStatus" => JsonSerializer.Serialize(_updateState.Snapshot()),
-                "RequestUpdateCheck" => RequestUpdateCheckJson(),
+                "RequestUpdateCheck" => RequestUpdateCheckJson(
+                    doc.RootElement.TryGetProperty("userInitiated", out var ui) && ui.ValueKind == JsonValueKind.True),
                 // Never gated by DLP on/off: the server's "policy_changed" push must always reach
                 // the pull, or a PC with DLP off would never get the policy that changes it.
                 "RequestPolicyPull" => RequestPolicyPullJson(),
@@ -452,11 +453,11 @@ public sealed class NamedPipeHost : BackgroundService
         });
     }
 
-    private string RequestUpdateCheckJson()
+    private string RequestUpdateCheckJson(bool userInitiated)
     {
         if (!_cfg.UpdateEnabled)
             return JsonSerializer.Serialize(new { ok = false, error = "update_disabled" });
-        _updateWorker.RequestImmediateCheck();
+        _updateWorker.RequestImmediateCheck(userInitiated);
         return JsonSerializer.Serialize(new { ok = true, queued = true });
     }
 

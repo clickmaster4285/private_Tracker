@@ -598,6 +598,9 @@ begin
     Result := False;
     Exit;
   end;
+  // Removal authorised: the service guard task must not bring the service back.
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "{#WINDOWS_SERVICE_NAME}-Guard" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DeleteFile(ExpandConstant('{app}\Service\service-guard.ps1'));
 
   Result := True;
   // Kill + settle before SCM delete so Inno can open unins000.dat (no Error 32).

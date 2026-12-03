@@ -36,6 +36,8 @@ public sealed class AppLaunchWatcher : BackgroundService
                     {
                         EnforceStatus.Shared.NoteAppBlock(name, path);
                         _logger.LogWarning("App block (AppLocker not enforcing): {Name} {Path}", name, path);
+                        MachineAccountWorker.RaiseSecurityAlert("app_blocked", "medium",
+                            $"Tried to open {name} — closed (not on the App Allow List). Path: {path}");
                     });
                     if (sweep.Killed > 0)
                         _logger.LogWarning("AppLaunchWatcher killed {Count}", sweep.Killed);

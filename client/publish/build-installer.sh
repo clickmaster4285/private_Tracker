@@ -326,6 +326,19 @@ if [ "$BUILD_WIN" = true ]; then
     echo "ERROR: $PUBLISH_WIN/Service/${WINDOWS_SERVICE_NAME}.exe missing — refusing to build an open-endpoint installer."
     exit 1
   fi
+  # Corrupted build guard: a build killed mid-copy left zero-filled DLLs / an empty
+  # runtimeconfig.json in bin/ that MSBuild then reused (same size + date). Installer 0.0.8
+  # shipped an empty Service runtimeconfig.json → the service could not start on any PC.
+  BAD_FILES=$(find "$PUBLISH_WIN" -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.json' \) -print0 |
+    while IFS= read -r -d '' f; do
+      if [ ! -s "$f" ] || [ -z "$(head -c 64 "$f" | tr -d '\0')" ]; then echo "$f"; fi
+    done)
+  if [ -n "$BAD_FILES" ]; then
+    echo "ERROR: empty / zero-filled files in the publish output (corrupted build):"
+    echo "$BAD_FILES" | head -20
+    echo "Fix: rm -rf bin obj DlpService/bin DlpService/obj, then build again."
+    exit 1
+  fi
   if command -v iscc &>/dev/null; then
     iscc "$SCRIPT_DIR/installer-windows.iss"
   elif [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then

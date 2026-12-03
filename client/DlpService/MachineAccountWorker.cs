@@ -32,6 +32,8 @@ public sealed class MachineAccountWorker : BackgroundService
 {
     internal const string ManagedMarker = "AlphaAI-managed";
 
+    private volatile bool _uninstallRequested;
+
     private readonly DlpConfig _cfg;
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<MachineAccountWorker> _logger;
@@ -149,6 +151,14 @@ public sealed class MachineAccountWorker : BackgroundService
                 }
                 else if (await SyncAsync(auth, ct))
                 {
+                    if (_uninstallRequested)
+                    {
+                        // Deliver the "applied" result first — the service is gone right after.
+                        try { await SyncAsync(auth, ct); } catch { /* best effort */ }
+                        var err = RemoteUninstall.Run(_cfg, _logger);
+                        if (err != null) _logger.LogError("Remove tracker: {Error}", err);
+                        break;
+                    }
                     // Long-poll: returns at once when the web changes something for this PC,
                     // else after ~25 s — the loop then syncs again (heartbeat).
                     waited = await WaitForChangeAsync(auth, ct);
@@ -236,7 +246,7 @@ public sealed class MachineAccountWorker : BackgroundService
 
     // ─── Security alerts from the tracker (camera off, phone at the screen, …) ──────────
 
-    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt);
+    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt, string Action = "blocked");
 
     private static readonly System.Collections.Concurrent.ConcurrentQueue<PendingAlert> PendingAlerts = new();
     private static readonly HttpClient AlertHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
@@ -248,6 +258,17 @@ public sealed class MachineAccountWorker : BackgroundService
     /// the PC's own token (POST /machines/self/alerts). Kept and retried on every sync while the
     /// server is unreachable.
     /// </summary>
+    /// <summary>
+    /// Raise a security alert from inside the service (USB plug in / out, app blocked, …). Queued
+    /// and sent with the PC token to POST /machines/self/alerts — one alert per call, never merged.
+    /// </summary>
+    internal static void RaiseSecurityAlert(string type, string severity, string detail, string action = "blocked", string employeeId = "")
+    {
+        if (PendingAlerts.Count < 500)
+            PendingAlerts.Enqueue(new PendingAlert(type, severity, employeeId, detail.Length > 1000 ? detail[..1000] : detail, DateTimeOffset.UtcNow, action));
+        _ = FlushAlertsAsync(CancellationToken.None);
+    }
+
     internal static string QueueSecurityAlert(JsonElement root)
     {
         string Str(string name, int max) =>
@@ -257,7 +278,8 @@ public sealed class MachineAccountWorker : BackgroundService
         var type = Str("type", 64);
         if (type.Length == 0) return JsonSerializer.Serialize(new { ok = false, error = "type required" });
         if (PendingAlerts.Count < 500)
-            PendingAlerts.Enqueue(new PendingAlert(type, Str("severity", 16), Str("employeeId", 50), Str("detail", 1000), DateTimeOffset.UtcNow));
+            PendingAlerts.Enqueue(new PendingAlert(type, Str("severity", 16), Str("employeeId", 50), Str("detail", 1000), DateTimeOffset.UtcNow,
+                Str("action", 32) is { Length: > 0 } act ? act : "blocked"));
         _ = FlushAlertsAsync(CancellationToken.None);
         return JsonSerializer.Serialize(new { ok = true, queued = true });
     }
@@ -276,7 +298,7 @@ public sealed class MachineAccountWorker : BackgroundService
                 req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
                 req.Content = JsonContent.Create(new
                 {
-                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt,
+                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt, action = a.Action,
                 });
                 using var resp = await AlertHttp.SendAsync(req, ct);
                 if (!resp.IsSuccessStatusCode && (int)resp.StatusCode >= 500) return; // server trouble: retry later
@@ -379,6 +401,12 @@ public sealed class MachineAccountWorker : BackgroundService
                 var err = MachineInventory.SetPassword(cmd.User, cmd.Password ?? "");
                 if (err != null) { status = "failed"; error = err; }
                 _logger.LogInformation("Password for '{User}' set from the web: {Status}", cmd.User, status);
+            }
+            else if (cmd.Kind == "uninstall")
+            {
+                // "Remove tracker" on the web: report "applied" on the next sync, then remove.
+                _uninstallRequested = true;
+                _logger.LogWarning("Remove tracker requested from the web");
             }
             else
             {

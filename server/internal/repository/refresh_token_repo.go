@@ -21,22 +21,22 @@ func NewRefreshTokenRepo(pool *pgxpool.Pool) *RefreshTokenRepo {
 	return &RefreshTokenRepo{pool: pool}
 }
 
-const refreshTokenColumns = `id, user_id, token_hash, expires_at, revoked_at, created_at, deleted_at`
+const refreshTokenColumns = `id, user_id, session_id, token_hash, expires_at, revoked_at, created_at, deleted_at`
 
 func scanRefreshToken(row pgx.Row) (*models.RefreshToken, error) {
 	var t models.RefreshToken
-	err := row.Scan(&t.ID, &t.UserID, &t.TokenHash, &t.ExpiresAt, &t.RevokedAt, &t.CreatedAt, &t.DeletedAt)
+	err := row.Scan(&t.ID, &t.UserID, &t.SessionID, &t.TokenHash, &t.ExpiresAt, &t.RevokedAt, &t.CreatedAt, &t.DeletedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &t, nil
 }
 
-// Create stores a new refresh token hash for the user.
-func (r *RefreshTokenRepo) Create(ctx context.Context, userID, tokenHash string, expiresAt time.Time) error {
+// Create stores a new refresh token hash for the user's web session.
+func (r *RefreshTokenRepo) Create(ctx context.Context, userID, sessionID, tokenHash string, expiresAt time.Time) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO refresh_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
-		userID, tokenHash, expiresAt)
+		`INSERT INTO refresh_tokens (user_id, session_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)`,
+		userID, sessionID, tokenHash, expiresAt)
 	if err != nil {
 		return fmt.Errorf("insert refresh token: %w", err)
 	}

@@ -35,7 +35,7 @@ internal static class ServiceIdentity
     public static string MaintTaskName =>
         Get("WINDOWS_SERVICE_MAINT_TASK", $"{AppMutex}SvcMaint");
 
-    private static string Get(string key, string fallback) =>
+    internal static string Get(string key, string fallback) =>
         Identifiers.Value.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : fallback;
 
     private static IReadOnlyDictionary<string, string> LoadIdentifiers()

@@ -63,6 +63,8 @@ builder.Services.AddHostedService<PortGuardWorker>();
 builder.Services.AddHostedService<AntivirusGuardWorker>();
 builder.Services.AddHostedService<DnsBlockPinWorker>();
 builder.Services.AddHostedService<AppLaunchWatcher>();
+builder.Services.AddHostedService<UsbPlugAlertWorker>();   // every USB plug in / out = 1 alert
+builder.Services.AddHostedService<AppBlockAlertWorker>();  // every AppLocker-refused launch = 1 alert
 builder.Services.AddHostedService<TrackerWatchdogWorker>();
 builder.Services.AddHostedService<SessionSwitchWorker>();
 builder.Services.AddHostedService<LogonHoursWorker>();
@@ -78,5 +80,9 @@ logger.LogInformation(
     "{Service} starting (enabled={Enabled}, dataDir={DataDir}, asService={AsService}, os={Os})",
     ServiceIdentity.ServiceName, cfg.Enabled, cfg.DataDir, asService,
     OperatingSystem.IsLinux() ? "linux" : OperatingSystem.IsWindows() ? "windows" : "other");
+
+// Safety net outside this process: re-creates / restarts the service if it is ever gone.
+if (asService)
+    _ = Task.Run(() => ServiceGuardTask.Ensure(cfg, logger));
 
 await host.RunAsync();

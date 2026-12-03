@@ -29,7 +29,15 @@ type AuthService struct {
 	refreshRepo *repository.RefreshTokenRepo
 	jwtConfig   config.JWTConfig
 	adminCfg    config.AdminConfig
+	sessions    *WebSessionService
 }
+
+// SetSessions wires the web-session service (migration 097). Required: without it no
+// web login can be issued or validated.
+func (s *AuthService) SetSessions(sessions *WebSessionService) { s.sessions = sessions }
+
+// Sessions returns the web-session service.
+func (s *AuthService) Sessions() *WebSessionService { return s.sessions }
 
 // NewAuthService creates a new AuthService.
 func NewAuthService(repo *repository.UserRepo, rbacRepo *repository.RBACRepo, refreshRepo *repository.RefreshTokenRepo, jwtCfg config.JWTConfig, adminCfg config.AdminConfig) *AuthService {
@@ -45,6 +53,9 @@ func NewAuthService(repo *repository.UserRepo, rbacRepo *repository.RBACRepo, re
 // Claims represents JWT claims.
 type Claims struct {
 	UserID string `json:"userId"`
+	// SessionID is the web_sessions row this web-admin access token belongs to. Empty on
+	// employee tokens and on web tokens minted before migration 097 (those are refused).
+	SessionID string `json:"sid,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -163,7 +174,8 @@ func (s *AuthService) EnsureCompanyAdmin(ctx context.Context) error {
 var ErrAccountSuspended = errors.New("Account suspended. Contact your administrator.")
 
 // Login authenticates a user and returns JWT token + user info.
-func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest) (*dto.LoginResponse, error) {
+// ip and userAgent are recorded on the new web session (Settings → Active Sessions).
+func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest, ip, userAgent string) (*dto.LoginResponse, error) {
 	user, err := s.repo.GetByEmail(ctx, req.Email)
 	if err != nil {
 		return nil, fmt.Errorf("find user: %w", err)
@@ -182,7 +194,16 @@ func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest) (*dto.Lo
 		return nil, ErrAccountSuspended
 	}
 
-	token, err := s.generateToken(user)
+	if s.sessions == nil {
+		return nil, fmt.Errorf("web sessions unavailable")
+	}
+	sessionExpiresAt := time.Now().Add(s.jwtConfig.RefreshExpiry)
+	sessionID, err := s.sessions.Create(ctx, user.ID, ip, userAgent, sessionExpiresAt)
+	if err != nil {
+		return nil, fmt.Errorf("create session: %w", err)
+	}
+
+	token, err := s.generateToken(user, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("generate token: %w", err)
 	}
@@ -193,20 +214,19 @@ func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest) (*dto.Lo
 	}
 	s.attachPermissions(ctx, user.ID, &resp.User)
 
-	refreshRaw, refreshExpiresAt, err := s.issueRefreshToken(ctx, user.ID)
+	refreshRaw, refreshExpiresAt, err := s.issueRefreshToken(ctx, user.ID, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("issue refresh token: %w", err)
-	} else {
-		resp.RefreshToken = refreshRaw
-		resp.RefreshExpiresAt = refreshExpiresAt
 	}
+	resp.RefreshToken = refreshRaw
+	resp.RefreshExpiresAt = refreshExpiresAt
 
 	return resp, nil
 }
 
 // issueRefreshToken mints a fresh opaque refresh token, persists its SHA-256 hash
 // and returns the raw value (for the cookie) with its expiry.
-func (s *AuthService) issueRefreshToken(ctx context.Context, userID string) (string, time.Time, error) {
+func (s *AuthService) issueRefreshToken(ctx context.Context, userID, sessionID string) (string, time.Time, error) {
 	if s.refreshRepo == nil {
 		return "", time.Time{}, fmt.Errorf("refresh token repository unavailable")
 	}
@@ -219,7 +239,7 @@ func (s *AuthService) issueRefreshToken(ctx context.Context, userID string) (str
 	hash := hashRefreshToken(raw)
 
 	expiresAt := time.Now().Add(s.jwtConfig.RefreshExpiry)
-	if err := s.refreshRepo.Create(ctx, userID, hash, expiresAt); err != nil {
+	if err := s.refreshRepo.Create(ctx, userID, sessionID, hash, expiresAt); err != nil {
 		return "", time.Time{}, err
 	}
 	return raw, expiresAt, nil
@@ -227,7 +247,7 @@ func (s *AuthService) issueRefreshToken(ctx context.Context, userID string) (str
 
 // RefreshSession validates a presented refresh token, ROTATES it (old row revoked,
 // a new one issued) and returns a fresh access JWT + replacement refresh token.
-func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken string) (*dto.LoginResponse, error) {
+func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken, ip string) (*dto.LoginResponse, error) {
 	if s.refreshRepo == nil {
 		return nil, fmt.Errorf("refresh token repository unavailable")
 	}
@@ -239,9 +259,10 @@ func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken string
 	if err != nil {
 		return nil, fmt.Errorf("look up refresh token: %w", err)
 	}
-	if stored == nil {
+	if stored == nil || stored.SessionID == nil || s.sessions == nil {
 		return nil, fmt.Errorf("invalid or expired refresh token")
 	}
+	sessionID := *stored.SessionID
 
 	user, err := s.repo.GetByID(ctx, stored.UserID)
 	if err != nil {
@@ -255,15 +276,22 @@ func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken string
 	if user.Status == "suspended" {
 		return nil, ErrAccountSuspended
 	}
+	// The session itself must still be live (an admin may have logged it out).
+	if err := s.sessions.Check(ctx, sessionID, user.ID); err != nil {
+		return nil, err
+	}
 
-	access, err := s.generateToken(user)
+	access, err := s.generateToken(user, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("generate token: %w", err)
 	}
 
-	newRefreshRaw, refreshExpiresAt, err := s.issueRefreshToken(ctx, user.ID)
+	newRefreshRaw, refreshExpiresAt, err := s.issueRefreshToken(ctx, user.ID, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("rotate refresh token: %w", err)
+	}
+	if err := s.sessions.Extend(ctx, sessionID, ip, refreshExpiresAt); err != nil {
+		log.Printf("[auth] WARNING: could not extend session %s: %v", sessionID, err)
 	}
 
 	// Revoke only after the replacement exists — a crash between the two writes
@@ -283,13 +311,34 @@ func (s *AuthService) RefreshSession(ctx context.Context, rawRefreshToken string
 	return resp, nil
 }
 
-// RevokeRefreshToken revokes the presented refresh token (logout).
-func (s *AuthService) RevokeRefreshToken(ctx context.Context, rawRefreshToken string) error {
+// Logout ends the caller's web session (and its refresh tokens). sessionID comes from the
+// access token; the refresh cookie is used when the access token was already gone.
+func (s *AuthService) Logout(ctx context.Context, sessionID, rawRefreshToken string) error {
+	if sessionID == "" && rawRefreshToken != "" && s.refreshRepo != nil {
+		if stored, err := s.refreshRepo.GetValidByHash(ctx, hashRefreshToken(rawRefreshToken)); err == nil &&
+			stored != nil && stored.SessionID != nil {
+			sessionID = *stored.SessionID
+		}
+	}
+	if sessionID != "" && s.sessions != nil {
+		if _, err := s.sessions.Revoke(ctx, sessionID, "", SessionReasonLogout); err != nil {
+			return err
+		}
+	}
 	if s.refreshRepo == nil || rawRefreshToken == "" {
 		return nil
 	}
 	_, err := s.refreshRepo.RevokeByHash(ctx, hashRefreshToken(rawRefreshToken))
 	return err
+}
+
+// CheckSession validates a web-admin access token's session (user active, not revoked,
+// not expired). Tokens without a session id (pre-097) are invalid.
+func (s *AuthService) CheckSession(ctx context.Context, claims *Claims) error {
+	if s.sessions == nil {
+		return ErrSessionUnavailable
+	}
+	return s.sessions.Check(ctx, claims.SessionID, claims.UserID)
 }
 
 // hashRefreshToken derives the at-rest identifier for a raw refresh token.
@@ -381,10 +430,11 @@ func (s *AuthService) GenerateEmployeeToken(emp *models.Employee) (string, error
 	return encryptToken(signedToken, s.jwtConfig.Secret)
 }
 
-func (s *AuthService) generateToken(user *models.User) (string, error) {
+func (s *AuthService) generateToken(user *models.User, sessionID string) (string, error) {
 	now := time.Now()
 	claims := &Claims{
-		UserID: user.ID,
+		UserID:    user.ID,
+		SessionID: sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(s.jwtConfig.AccessExpiry)),
 			IssuedAt:  jwt.NewNumericDate(now),

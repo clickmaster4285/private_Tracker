@@ -229,13 +229,16 @@ public static class DlpPipeClient
     /// Full pipe result. <c>unknown_op</c>, <c>update_disabled</c>, and timeouts stay
     /// visible. The bool helper collapses all of those to false.
     /// </summary>
-    public static Task<PipeCallResult> RequestUpdateCheckDetailedAsync(CancellationToken ct = default)
+    /// <param name="userInitiated">True only when a person pressed Update: the service may then
+    /// retry an install that failed within the last hour. Automatic checks leave it false.</param>
+    public static Task<PipeCallResult> RequestUpdateCheckDetailedAsync(CancellationToken ct = default,
+        bool userInitiated = false)
     {
         if (!OperatingSystem.IsWindows())
             return Task.FromResult(new PipeCallResult(false, false,
                 "{\"ok\":false,\"error\":\"windows_only\"}", "windows_only"));
         return SendDetailedAsync(
-            new { op = "RequestUpdateCheck" },
+            new { op = "RequestUpdateCheck", userInitiated },
             connectTimeoutMs: DefaultConnectTimeoutMs,
             responseTimeoutMs: DefaultResponseTimeoutMs,
             ct: ct);

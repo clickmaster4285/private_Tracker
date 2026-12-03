@@ -62,6 +62,12 @@ public sealed class EnforceWorker : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            // Remote uninstall in progress: never re-apply a blocker that was just removed.
+            if (RemoteUninstall.Active)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); } catch (OperationCanceledException) { break; }
+                continue;
+            }
             _cfg.RefreshLocalSwitches();
             if (!_cfg.Enabled)
             {

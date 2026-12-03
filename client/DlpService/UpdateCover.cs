@@ -13,44 +13,74 @@ namespace AlphaAITracker.Service;
 /// does not close it. It goes away when:
 ///   • the new tracker has put the face lock up (employee session), or
 ///   • the camera sign-in screen is back (gate session), or
-///   • the service removed the marker, or 20 minutes passed (safety: never locked out for good).
+///   • the service removed the marker, or 10 minutes passed (safety: never locked out for good).
 ///
 /// Marker %ProgramData%\AlphaAITracker\dlp\update_cover.on = "&lt;utc time&gt;|&lt;windows user&gt;":
 /// the new tracker of THAT user opens the face lock once ("update") when it starts.
 /// </summary>
 internal static class UpdateCover
 {
-    private static readonly TimeSpan MaxCover = TimeSpan.FromMinutes(20);
+    private static readonly TimeSpan MaxCover = TimeSpan.FromMinutes(10);
 
     internal static string MarkerPath => Path.Combine(DlpDataPaths.DlpRoot, "update_cover.on");
     private static string ScriptPath => Path.Combine(DlpDataPaths.DlpRoot, "update_cover.ps1");
 
-    /// <summary>Show the cover in the session at the screen (Face Gate PCs only). Best effort.</summary>
-    internal static void Show(string clientProcessName, ILogger log)
+    internal enum Outcome { NoUser, Shown, Failed }
+
+    private static string ReadyPath => Path.Combine(DlpDataPaths.DlpRoot, "update_cover.ready");
+
+    /// <summary>
+    /// "Update tracker" screen first, update second: shows the screen in the session at the PC
+    /// and waits until the screen itself reports it is on the display. Retries up to 4 times
+    /// (30 s each). The caller starts the installer ONLY on <see cref="Outcome.Shown"/> (or
+    /// <see cref="Outcome.NoUser"/>: nobody is signed in, so there is no desktop to cover).
+    /// Runs as SYSTEM on the user's desktop: under lockdown AppLocker refuses powershell.exe for
+    /// the user, which is why the screen often never loaded before.
+    /// </summary>
+    internal static Outcome ShowAndWait(string clientProcessName, ILogger log, CancellationToken ct)
     {
-        if (!OperatingSystem.IsWindows() || !FaceGate.Enabled) return;
-        try
+        if (!OperatingSystem.IsWindows()) return Outcome.NoUser;
+        var session = MachineInventory.ActiveConsoleSessionId();
+        if (session < 0) return Outcome.NoUser;
+        var user = MachineInventory.SessionUserName(session);
+        if (user.Length == 0) return Outcome.NoUser; // sign-in screen: nobody's desktop to cover
+        var employee = MachineInventory.SessionUserIsAlphaManaged(session, MachineAccountWorker.ManagedMarker)
+                       || FaceGate.IsGate(user);
+
+        Directory.CreateDirectory(DlpDataPaths.DlpRoot);
+        File.WriteAllText(MarkerPath, $"{DateTimeOffset.UtcNow:o}|{user}|{(employee ? "employee" : "other")}");
+        var ps = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+        for (var attempt = 1; attempt <= 4 && !ct.IsCancellationRequested; attempt++)
         {
-            var session = MachineInventory.ActiveConsoleSessionId();
-            if (session < 0) return;
-            var user = MachineInventory.SessionUserName(session);
-            if (user.Length == 0) return; // sign-in screen: nobody's desktop to protect
-            var employee = MachineInventory.SessionUserIsAlphaManaged(session, MachineAccountWorker.ManagedMarker);
-            if (!employee && !FaceGate.IsGate(user)) return; // admin / IT session: leave alone
-
-            Directory.CreateDirectory(DlpDataPaths.DlpRoot);
-            File.WriteAllText(MarkerPath, $"{DateTimeOffset.UtcNow:o}|{user}");
-            File.WriteAllText(ScriptPath, BuildScript(clientProcessName), new UTF8Encoding(true));
-
-            var ps = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-            var ok = UserSessionProcessLauncher.TryLaunch(ps,
+            var token = Guid.NewGuid().ToString("N");
+            try { File.Delete(ReadyPath); } catch { /* ignore */ }
+            File.WriteAllText(ScriptPath, BuildScript(clientProcessName, token), new UTF8Encoding(true));
+            var pid = UserSessionProcessLauncher.TryLaunchAsSystemInSession(ps,
                 $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{ScriptPath}\"", log);
-            log.LogInformation("Update screen for {User}: {Result}", user, ok ? "shown" : "could not be shown");
+            if (pid == 0)
+                pid = UserSessionProcessLauncher.TryLaunch(ps,
+                    $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{ScriptPath}\"", log) ? -1 : 0;
+
+            var until = DateTime.UtcNow.AddSeconds(30);
+            while (pid != 0 && DateTime.UtcNow < until && !ct.IsCancellationRequested)
+            {
+                try
+                {
+                    if (File.Exists(ReadyPath) && File.ReadAllText(ReadyPath).Trim() == token)
+                    {
+                        log.LogInformation("Update screen shown for {User} (attempt {Attempt})", user, attempt);
+                        return Outcome.Shown;
+                    }
+                }
+                catch { /* being written */ }
+                Thread.Sleep(500);
+            }
+            log.LogWarning("Update screen did not load for {User} (attempt {Attempt}) — retrying", user, attempt);
+            if (pid > 0) { try { System.Diagnostics.Process.GetProcessById(pid).Kill(); } catch { /* gone */ } }
         }
-        catch (Exception ex)
-        {
-            log.LogWarning(ex, "Update screen could not be shown");
-        }
+        try { File.Delete(MarkerPath); } catch { /* ignore */ }
+        return Outcome.Failed;
     }
 
     /// <summary>Every ~2 s: forget the marker once it is old (the cover closes itself too).</summary>
@@ -64,9 +94,10 @@ internal static class UpdateCover
         catch { /* next tick */ }
     }
 
-    private static string BuildScript(string clientProcessName)
+    private static string BuildScript(string clientProcessName, string token)
     {
         static string Q(string v) => v.Replace("'", "''");
+        var ready = Q(ReadyPath);
         var proc = Q(clientProcessName);
         var marker = Q(MarkerPath);
         var maxSec = (int)MaxCover.TotalSeconds;
@@ -118,6 +149,8 @@ internal static class UpdateCover
               }
             }
             $proc = '{{proc}}'
+            $ready = '{{ready}}'
+            $token = '{{token}}'
             $marker = '{{marker}}'
             $mySession = (Get-Process -Id $PID).SessionId
             $started = Get-Date
@@ -139,7 +172,7 @@ internal static class UpdateCover
                 $t.Dock = 'Fill'
                 $t.TextAlign = 'MiddleCenter'
                 $t.Font = New-Object System.Drawing.Font('Segoe UI', 24, [System.Drawing.FontStyle]::Bold)
-                $t.Text = "Updating Alpha AI Tracker`n`nThis PC is locked during the update.`nPlease wait - it takes a few minutes."
+                $t.Text = "Update Tracker`n`nAlpha AI Tracker is being updated.`nThis PC is locked during the update - please wait, it takes a few minutes."
                 $f.Controls.Add($t)
               }
               $f.Add_FormClosing({ param($s, $e) if (-not $script:closing) { $e.Cancel = $true } })
@@ -147,6 +180,8 @@ internal static class UpdateCover
               $f.Add_Deactivate({ param($s, $e) if (-not $script:closing) { $s.TopMost = $true; $s.Activate() } })
               $forms += $f
             }
+            # Tell the service the screen is on the display; only then does it start the installer.
+            $forms[0].Add_Shown({ try { Set-Content -LiteralPath $ready -Value $token -ErrorAction Stop } catch {} })
 
             function Test-Done {
               if (-not (Test-Path -LiteralPath $marker)) { return $true }
@@ -155,6 +190,10 @@ internal static class UpdateCover
                 $mine = Get-CimInstance Win32_Process -Filter ("Name='{0}.exe'" -f $proc) -ErrorAction Stop |
                   Where-Object { $_.SessionId -eq $mySession -and ($_.CommandLine -like '*--face-verify*' -or $_.CommandLine -like '*--face-gate*') }
                 if ($mine) { return $true }
+                # The new tracker has run for 30 s in this session (PCs / users without the face lock).
+                $bg = Get-CimInstance Win32_Process -Filter ("Name='{0}.exe'" -f $proc) -ErrorAction Stop |
+                  Where-Object { $_.SessionId -eq $mySession -and $_.CommandLine -like '*--background*' -and ((Get-Date) - $_.CreationDate).TotalSeconds -ge 30 -and $_.CreationDate -gt $started }
+                if ($bg) { return $true }
               } catch {}
               return $false
             }

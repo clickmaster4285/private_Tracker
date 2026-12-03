@@ -20,6 +20,10 @@ internal static class DefenderPlan
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var x in ProductAvExclusions.FlattenAllowlist(product))
             AddAllowed(allowed, x);
+        // Our installer's ASR-only patterns sit under a Temp folder on purpose (narrow, file-name
+        // bound) — they must not be removed as tamper.
+        foreach (var x in product.InstallerAsr)
+            AddAllowed(allowed, x);
         foreach (var x in itExtras)
         {
             if (string.IsNullOrWhiteSpace(x) || x.Contains('\n')) continue;
@@ -114,6 +118,14 @@ internal static class DefenderPlan
                 (tn.Length > 0 && ProductAvExclusions.NormalizePath(c).Equals(tn, StringComparison.OrdinalIgnoreCase)));
             if (!hit)
                 ops.Add(new Op("product_exclusion_process:" + t, OpKind.Add, "ExclusionProcess", new[] { t }, true));
+        }
+        // Installer unpack step: ASR-only (never a scan exclusion), so silent updates are not
+        // killed by the prevalence rule this guard turns on.
+        foreach (var x in product.InstallerAsr)
+        {
+            var n = ProductAvExclusions.NormalizePath(x);
+            if (n.Length > 0 && !curAsr.Contains(n))
+                ops.Add(new Op("installer_asr_exclusion:" + n, OpKind.Add, "AttackSurfaceReductionOnlyExclusions", new[] { n }, true));
         }
         return ops;
     }

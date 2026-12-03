@@ -156,6 +156,8 @@ public sealed class SgEngine : IDisposable
     // Background phone check (AsyncCapture): the frame it is analysing, the running task, and its rest.
     private Task<(CaptureResult Det, double Ms)>? _captureTask;
     private Mat? _captureFrame;
+    // The frame the latest finished phone check looked at (handed to ProcessFrame once, then disposed).
+    private Mat? _analysedFrame;
     private double _captureRestUntil = double.NegativeInfinity;
     // Person alerts (2+ faces near / not the employee): frames in a row, re-armed once it clears.
     private int _personStreak;
@@ -178,17 +180,22 @@ public sealed class SgEngine : IDisposable
     public string Accelerator { get; private set; } = "CPU";
 
     /// <summary>
-    /// Phone worker: when the PC has an NVIDIA card the phone models run STRICTLY on it (DirectML,
-    /// no CPU fallback for any part of a model). No card — or the card cannot take the models —
-    /// → CPU with half of the PC's threads.
+    /// Phone worker: the phone models run STRICTLY on a graphics card when one is fast enough
+    /// (DirectML, no CPU fallback for any part of a model). Every NVIDIA / AMD / Intel card is tried
+    /// (best first); each must finish a timed test check within ALPHA_SCREENGUARD_GPU_MAX_MS
+    /// (default 1500 ms) — an old built-in chip that is slower than that is not used. No card fast
+    /// enough → CPU with half of the PC's threads.
     /// </summary>
     private SgCaptureDetector CreateCaptureDetector(SgModelSet models, ScreenGuardOptions opt, SessionOptions cpuOpts)
     {
         var gpuOff = string.Equals(Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_GPU"), "false", StringComparison.OrdinalIgnoreCase);
-        var gpu = gpuOff ? null : SgGpu.FindNvidia();
-        if (gpu != null)
+        var maxMs = int.TryParse(Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_GPU_MAX_MS"), out var m) && m > 0 ? m : 1500;
+        var candidates = gpuOff ? [] : SgGpu.Candidates();
+        var tried = new List<string>();
+        foreach (var gpu in candidates)
         {
             SessionOptions? gpuOpts = null;
+            SgCaptureDetector? det = null;
             try
             {
                 gpuOpts = new SessionOptions
@@ -199,27 +206,46 @@ public sealed class SgEngine : IDisposable
                 };
                 gpuOpts.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1"); // strictly the card
                 gpuOpts.AppendExecutionProvider_DML(gpu.Index);
-                var det = new SgCaptureDetector(models, opt, gpuOpts, onGpu: true);
-                Accelerator = $"GPU: {gpu.Name} ({gpu.VideoMemoryMb} MB)";
-                Console.Error.WriteLine($"[screenguard] phone worker on {Accelerator}");
-                return det;
+                det = new SgCaptureDetector(models, opt, gpuOpts, onGpu: true);
+                var ms = TimeTestCheck(det);
+                if (ms <= maxMs)
+                {
+                    Accelerator = $"GPU: {gpu.Name} ({gpu.VideoMemoryMb} MB, test check {ms} ms)";
+                    Console.Error.WriteLine($"[screenguard] phone worker on {Accelerator}");
+                    var keep = det;
+                    det = null;
+                    return keep;
+                }
+                tried.Add($"{gpu.Name} too slow ({ms} ms > {maxMs} ms)");
             }
             catch (Exception ex)
             {
-                Accelerator = $"CPU ({PhoneWorkerThreads} threads) — {gpu.Name} could not run the phone models: {ex.Message}";
-                Console.Error.WriteLine("[screenguard] " + Accelerator);
+                tried.Add($"{gpu.Name} could not run the phone models: {ex.Message}");
             }
             finally
             {
+                det?.Dispose();
                 gpuOpts?.Dispose();
             }
         }
-        else
-        {
-            Accelerator = $"CPU ({PhoneWorkerThreads} of {Environment.ProcessorCount} threads, " +
-                          (gpuOff ? "graphics card switched off by ALPHA_SCREENGUARD_GPU=false)" : "no NVIDIA card)");
-        }
+        Accelerator = $"CPU ({PhoneWorkerThreads} of {Environment.ProcessorCount} threads, " +
+                      (gpuOff ? "graphics card switched off by ALPHA_SCREENGUARD_GPU=false"
+                       : tried.Count > 0 ? string.Join("; ", tried) : "no graphics card") + ")";
+        Console.Error.WriteLine("[screenguard] phone worker on " + Accelerator);
         return new SgCaptureDetector(models, opt, cpuOpts);
+    }
+
+    /// <summary>
+    /// Runs the phone pipeline twice on a plain grey picture (first run warms the card up) and
+    /// returns the time of the second run in ms.
+    /// </summary>
+    private static long TimeTestCheck(SgCaptureDetector det)
+    {
+        using var frame = new Mat(480, 640, MatType.CV_8UC3, new Scalar(128, 128, 128));
+        det.DetectAndClassify(frame, []);
+        var sw = Stopwatch.StartNew();
+        det.DetectAndClassify(frame, []);
+        return sw.ElapsedMilliseconds;
     }
 
     public SgEngine(SgModelSet models, ScreenGuardOptions opt, string sessionDir, string sessionId, Action<SgEvent>? onEvent)
@@ -377,14 +403,18 @@ public sealed class SgEngine : IDisposable
     /// Background phone check: picks up a finished result (fresh) and starts the next run on the newest frame
     /// once the CPU rest is over. Between results the last phone result is shown (not counted again).
     /// </summary>
-    private (CaptureResult Det, bool Fresh) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, double mono)
+    private (CaptureResult Det, bool Fresh, Mat? Analysed) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, double mono)
     {
         var det = _lastDet ?? new CaptureResult { ImgSz = _capture.Stage1ImgSz };
         var fresh = false;
+        Mat? analysed = null;
         if (_captureTask is { IsCompleted: true } done)
         {
             _captureTask = null;
-            _captureFrame?.Dispose();
+            if (done.IsCompletedSuccessfully)
+                analysed = _captureFrame;   // keep: the alert picture must show THIS frame
+            else
+                _captureFrame?.Dispose();
             _captureFrame = null;
             if (done.IsCompletedSuccessfully)
             {
@@ -417,7 +447,7 @@ public sealed class SgEngine : IDisposable
                 fresh = true;
             }
         }
-        return (det, fresh);
+        return (det, fresh, analysed);
     }
 
     private void WaitCapture()
@@ -494,7 +524,9 @@ public sealed class SgEngine : IDisposable
         Session.Update(primary, dtS, mono);
 
         // fresh = a new phone-check result is available this frame (one streak step per phone check).
-        var (det, fresh) = _opt.AsyncCapture ? NextCaptureAsync(frameBgr, yunetAll, mono) : (RunCaptureNow(frameBgr, yunetAll, mono), true);
+        var (det, fresh, analysed) = _opt.AsyncCapture ? NextCaptureAsync(frameBgr, yunetAll, mono) : (RunCaptureNow(frameBgr, yunetAll, mono), true, null);
+        _analysedFrame?.Dispose();
+        _analysedFrame = analysed;
         var maxP = det.FrameMaxProb;
         var inferMsNow = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         _statInferMsEma = _statInferMsEma <= 0 ? inferMsNow : 0.7 * _statInferMsEma + 0.3 * inferMsNow;
@@ -541,6 +573,15 @@ public sealed class SgEngine : IDisposable
         var activePid = _tracker.Enrolled ? _tracker.PrimaryPid
             : _tracker.IdentitySource == "none" ? "NO FACE DATA" : "UNENROLLED";
         var frontS = _tracker.FrontS;
+
+        // A fresh phone result was computed on an OLDER frame (a phone check takes seconds on a slow
+        // CPU). Draw it on that frame, so the alert picture shows the phone that was actually seen —
+        // not the newest frame, where the phone may already be gone.
+        if (fresh && det.Mobiles.Count > 0 && _analysedFrame is { IsDisposed: false } seen && seen.Rows == h && seen.Cols == w)
+        {
+            annotated.Dispose();
+            annotated = seen.Clone();
+        }
 
         SgRecorder.RenderAnnotations(annotated, tracked, det, Session, activePid, frontS, AlertActive, PosStreak,
             streakOn, _fpsEma, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, _capture.UseFallback);
@@ -636,5 +677,6 @@ public sealed class SgEngine : IDisposable
         _capture.Dispose();
         _id.Dispose();
         _motionRef?.Dispose();
+        _analysedFrame?.Dispose();
     }
 }

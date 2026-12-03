@@ -130,7 +130,7 @@ public sealed class FaceApiClient : IDisposable
         int fileCount = 2)
     {
         var url = $"{_apiBase}/api/v1/face-models/packages/{packageId}";
-        var tmp = destPath + ".tmp";
+        var tmp = DownloadTempFile.For(destPath);
         // The folder may not exist yet (e.g. ScreenGuard downloads before the face lock ever ran on this PC).
         Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
         var eta = new FaceDownloadEtaTracker(label, fileIndex, fileCount);
@@ -155,11 +155,11 @@ public sealed class FaceApiClient : IDisposable
             await dst.FlushAsync(ct);
             dst.Close();
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
-            File.Move(tmp, destPath, overwrite: true);
+            DownloadTempFile.Commit(tmp, destPath);
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
+            DownloadTempFile.Cleanup(tmp);
         }
     }
 
@@ -233,7 +233,7 @@ public sealed class FaceApiClient : IDisposable
     public async Task DownloadSampleImageAsync(string sampleId, string destPath, CancellationToken ct)
     {
         var url = $"{_apiBase}/api/v1/face-profiles/me/samples/{Uri.EscapeDataString(sampleId)}/image";
-        var tmp = destPath + ".tmp";
+        var tmp = DownloadTempFile.For(destPath);
         try
         {
             using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -244,11 +244,11 @@ public sealed class FaceApiClient : IDisposable
             await src.CopyToAsync(dst, ct);
             await dst.FlushAsync(ct);
             dst.Close();
-            File.Move(tmp, destPath, overwrite: true);
+            DownloadTempFile.Commit(tmp, destPath);
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* ignore */ }
+            DownloadTempFile.Cleanup(tmp);
         }
     }
 

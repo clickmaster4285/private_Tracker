@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Bell, Menu, Search, LogOut, Moon, Sun } from 'lucide-react';
+import { Menu, Search, LogOut, Moon, Sun } from 'lucide-react';
+import { AlertBell } from '@/components/alerts/AlertFeed';
 import { useAuth, getRoleName } from '@/lib/auth';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -87,10 +88,7 @@ export default function TopBar({ title, onMenuClick }: TopBarProps) {
             <Moon className="w-5 h-5 text-muted-foreground" />
           )}
         </button>
-        <button className="relative p-2 rounded-lg hover:bg-muted transition-colors">
-          <Bell className="w-5 h-5 text-muted-foreground" />
-          <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-destructive" />
-        </button>
+        <AlertBell />
         {user && (
           <div className="flex items-center gap-2 ml-1">
             <Link

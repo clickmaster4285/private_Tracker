@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -191,6 +192,41 @@ func (h *FaceHandler) RetryEnrollment(c echo.Context) error {
 		}
 	}
 	return c.JSON(http.StatusAccepted, result)
+}
+
+// ReprocessEnrollment handles JWT POST /employees/:id/face-enrollment/:jobId/reprocess —
+// "Validate & embed now": the worker checks every image again and rebuilds the face prints.
+// 202 = sent to the worker; 503 = queued, but the worker is not running (it is sent
+// automatically within a minute of the worker starting).
+func (h *FaceHandler) ReprocessEnrollment(c echo.Context) error {
+	actor, _ := c.Get("user_id").(string)
+	st, err := h.svc.ReprocessEnrollment(c.Request().Context(), c.Param("id"), c.Param("jobId"), actor)
+	if errors.Is(err, services.ErrFaceWorkerOffline) {
+		return c.JSON(http.StatusServiceUnavailable, map[string]any{
+			"queued":  true,
+			"worker":  st,
+			"message": "The images are queued, but the face worker is not running. Start it on the server (python worker.py) — the images are checked and embedded automatically within a minute.",
+		})
+	}
+	if err != nil {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "not found"):
+			return echo.NewHTTPError(http.StatusNotFound, msg)
+		case strings.Contains(msg, "another employee"):
+			return echo.NewHTTPError(http.StatusForbidden, msg)
+		case strings.Contains(msg, "right now"):
+			return echo.NewHTTPError(http.StatusConflict, msg)
+		default:
+			return echo.NewHTTPError(http.StatusInternalServerError, msg)
+		}
+	}
+	return c.JSON(http.StatusAccepted, map[string]any{"queued": true, "worker": st})
+}
+
+// WorkerStatus handles JWT GET /face-worker/status.
+func (h *FaceHandler) WorkerStatus(c echo.Context) error {
+	return c.JSON(http.StatusOK, h.svc.WorkerStatus(c.Request().Context()))
 }
 
 // ListProfileSamples handles JWT GET /employees/:id/face-profile/samples

@@ -26,6 +26,9 @@ public static class FaceVerifyLockerHost
 [SupportedOSPlatform("windows")]
 internal sealed class FaceVerifyLockerForm : Form
 {
+    private readonly Label _reasonTitle;
+    private readonly Label _reasonDetail;
+    private readonly Panel _reasonPanel;
     private readonly Label _title;
     private readonly Label _status;
     private readonly Label _downloadMeta;
@@ -53,6 +56,36 @@ internal sealed class FaceVerifyLockerForm : Form
         // Cover every monitor, hide the taskbar, block Win / Alt+Tab, stay above every window.
         Shown += (_, _) => _shield.Engage();
         FormClosed += (_, _) => _shield.Dispose();
+
+        // Why this lock opened (more than one person, unknown person, away, camera off, sign-in…).
+        _reasonTitle = new Label
+        {
+            Dock = DockStyle.Top,
+            Height = 54,
+            Text = "",
+            ForeColor = Color.White,
+            Font = new Font("Segoe UI", 22, FontStyle.Bold),
+            TextAlign = ContentAlignment.MiddleCenter,
+        };
+        _reasonDetail = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "",
+            ForeColor = Color.FromArgb(255, 232, 232),
+            Font = new Font("Segoe UI", 13f),
+            TextAlign = ContentAlignment.TopCenter,
+            Padding = new Padding(80, 0, 80, 0),
+        };
+        _reasonPanel = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 118,
+            Visible = false,
+            BackColor = Color.FromArgb(150, 14, 28),
+            Padding = new Padding(0, 8, 0, 8),
+        };
+        _reasonPanel.Controls.Add(_reasonDetail);
+        _reasonPanel.Controls.Add(_reasonTitle);
 
         _title = new Label
         {
@@ -128,6 +161,7 @@ internal sealed class FaceVerifyLockerForm : Form
         Controls.Add(_downloadPanel);
         Controls.Add(_status);
         Controls.Add(_title);
+        Controls.Add(_reasonPanel);
         Controls.Add(_refLabel);
         Controls.Add(_reference);
 
@@ -162,6 +196,16 @@ internal sealed class FaceVerifyLockerForm : Form
             if (IsDisposed) return;
             BeginInvoke(() =>
             {
+                var reason = _controller?.ReasonTitle ?? "";
+                _reasonPanel.Visible = reason.Length > 0;
+                if (reason.Length > 0)
+                {
+                    _reasonTitle.Text = (_controller!.ReasonIsWarning ? "⚠  " : "") + reason;
+                    _reasonDetail.Text = _controller.ReasonDetail;
+                    _reasonPanel.BackColor = _controller.ReasonIsWarning
+                        ? Color.FromArgb(150, 14, 28)
+                        : Color.FromArgb(24, 70, 130);
+                }
                 _title.Text = _controller?.StatusTitle ?? Text;
                 _status.Text = _controller?.StatusDetail ?? "";
                 var showDl = _controller?.ShowDownloadProgress == true;

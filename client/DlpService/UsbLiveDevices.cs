@@ -68,6 +68,38 @@ internal static class UsbLiveDevices
         return new Result(found, changed, failed, detail);
     }
 
+    public sealed record StorageDevice(string Id, string Name, bool Working);
+
+    /// <summary>
+    /// Every USB storage device plugged in right now (USB devnodes driven by USBSTOR / UASPStor) —
+    /// also the ones Windows refuses while USB storage is blocked (they still appear, with a
+    /// "service disabled" problem). Working = no problem code (the stick opens).
+    /// </summary>
+    public static List<StorageDevice> ListStorage()
+    {
+        var list = new List<StorageDevice>();
+        if (!OperatingSystem.IsWindows()) return list;
+        foreach (var id in ListPresent("USB"))
+        {
+            if (CM_Locate_DevNodeW(out var dev, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
+            var service = GetService(dev);
+            if (service is null || !StorageServices.Contains(service, StringComparer.OrdinalIgnoreCase)) continue;
+            CM_Get_DevNode_Status(out _, out var problem, dev, 0);
+            var name = GetString(dev, CM_DRP_FRIENDLYNAME) ?? GetString(dev, CM_DRP_DEVICEDESC) ?? "USB storage device";
+            list.Add(new StorageDevice(id, name, problem == 0));
+        }
+        return list;
+    }
+
+    private static string? GetString(uint dev, uint prop)
+    {
+        var buf = new byte[1024];
+        var len = (uint)buf.Length;
+        if (CM_Get_DevNode_Registry_PropertyW(dev, prop, out _, buf, ref len, 0) != CR_SUCCESS) return null;
+        var s = Encoding.Unicode.GetString(buf, 0, (int)Math.Min(len, (uint)buf.Length)).TrimEnd('\0').Trim();
+        return s.Length == 0 ? null : s;
+    }
+
     private static List<string> ListPresent(string enumerator)
     {
         var flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
@@ -90,6 +122,8 @@ internal static class UsbLiveDevices
     private const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x1;
     private const uint CM_GETIDLIST_FILTER_PRESENT = 0x100;
     private const uint CM_DRP_SERVICE = 0x5;
+    private const uint CM_DRP_DEVICEDESC = 0x1;
+    private const uint CM_DRP_FRIENDLYNAME = 0xD;
     private const uint CM_DISABLE_ABSOLUTE = 0x1;
     private const uint CM_REENUMERATE_RETRY_INSTALLATION = 0x2;
     private const uint CM_PROB_DISABLED = 22;

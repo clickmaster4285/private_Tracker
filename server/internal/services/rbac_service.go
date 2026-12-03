@@ -90,6 +90,7 @@ var rbacCatalog = []moduleSeed{
 	{
 		Key: "security-dlp", Name: "Security & DLP", SortOrder: 7,
 		Submodules: []submodulesSeed{
+			{Key: "alerts", Name: "All Alerts", Route: "/alerts"},
 			{Key: "dlp-alerts", Name: "DLP Alerts", Route: "/dlp-alerts"},
 			{Key: "dlp-rules", Name: "DLP Rules", Route: "/dlp-rules"},
 			{Key: "web-blocker", Name: "Web Blocker", Route: "/web-blocker"},
@@ -128,6 +129,7 @@ var rbacCatalog = []moduleSeed{
 			{Key: "settings", Name: "General Settings", Route: "/settings"},
 			{Key: "settings/tracking", Name: "Runtime Policies", Route: "/settings/tracking"},
 			{Key: "settings/user-management", Name: "User Management", Route: "/settings/user-management"},
+			{Key: "settings/sessions", Name: "Active Sessions", Route: "/settings/sessions"},
 			{Key: "settings/notifications", Name: "Notification Config", Route: "/settings/notifications"},
 			{Key: "settings/billing", Name: "Billing & Subscription", Route: "/settings/billing"},
 			{Key: "settings/compliance", Name: "GDPR & Compliance", Route: "/settings/compliance"},

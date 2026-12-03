@@ -16,6 +16,13 @@ type UserService struct {
 	repo        *repository.UserRepo
 	rbacRepo    *repository.RBACRepo
 	employeeRepo *repository.EmployeeRepo
+	// revokeSessions logs every web session of a user out (suspend / delete). Optional.
+	revokeSessions func(ctx context.Context, userID, reason string)
+}
+
+// SetSessionRevoker wires instant logout for suspended / deleted users.
+func (s *UserService) SetSessionRevoker(fn func(ctx context.Context, userID, reason string)) {
+	s.revokeSessions = fn
 }
 
 // NewUserService creates a new UserService.
@@ -193,6 +200,10 @@ func (s *UserService) Update(ctx context.Context, id string, req *dto.UpdateUser
 		return nil, nil
 	}
 
+	if req.Status != nil && strings.TrimSpace(*req.Status) == "suspended" && s.revokeSessions != nil {
+		s.revokeSessions(ctx, id, SessionReasonSuspended)
+	}
+
 	resp := userToResponse(updated)
 	return &resp, nil
 }
@@ -213,7 +224,13 @@ func (s *UserService) Delete(ctx context.Context, id string) error {
 	if isSystem {
 		return fmt.Errorf("cannot delete company admin")
 	}
-	return s.repo.Delete(ctx, id)
+	if err := s.repo.Delete(ctx, id); err != nil {
+		return err
+	}
+	if s.revokeSessions != nil {
+		s.revokeSessions(ctx, id, SessionReasonDeleted)
+	}
+	return nil
 }
 
 // GetProfile returns the aggregate profile payload (user + role + RBAC view

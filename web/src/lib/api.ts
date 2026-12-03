@@ -458,6 +458,8 @@ export interface Machine {
   adminProtect: boolean;
   adminStatus: string;
   lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+  /** Latest "Remove tracker" request for this PC. */
+  lastUninstall?: { status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
 }
 
 export interface MachinePcStatus {
@@ -567,6 +569,9 @@ export const machinesApi = {
       method: 'POST',
       body: { user, password },
     }),
+  /** "Remove tracker": the PC clears every policy and uninstalls itself (company admin only). */
+  uninstall: (machineId: string) =>
+    request<{ status: 'queued' | 'already_queued' }>('/machines/' + machineId + '/uninstall', { method: 'POST' }),
 };
 
 export const employeesApi = {
@@ -631,6 +636,17 @@ export const employeesApi = {
 
   getFaceProfileSamples: (id: string) =>
     request<FaceProfileSamplesResponse>('/employees/' + id + '/face-profile/samples'),
+
+  /** "Validate & embed now": the face worker checks every image of the job again and rebuilds
+   *  the face prints. Throws with status 503 when it is queued but the worker is not running. */
+  reprocessFaceEnrollment: (id: string, jobId: string) =>
+    request<{ queued: boolean; worker: FaceWorkerStatus }>(
+      '/employees/' + id + '/face-enrollment/' + jobId + '/reprocess',
+      { method: 'POST' },
+    ),
+
+  /** Is face_worker reachable from the API (and is the embedding model loaded)? */
+  faceWorkerStatus: () => request<FaceWorkerStatus>('/face-worker/status'),
 
   getFaceProfile: (id: string) =>
     request<FaceProfile>('/employees/' + id + '/face-profile'),
@@ -747,6 +763,15 @@ export interface FaceEmbeddingsSummary {
   meanSimilarity: number;
   minSimilarity: number;
   maxSimilarity: number;
+}
+
+export interface FaceWorkerStatus {
+  configured: boolean;
+  online: boolean;
+  /** buffalo_l loaded — without it images are only checked, not turned into face prints. */
+  embedder: boolean;
+  modelVersion?: string;
+  error?: string;
 }
 
 export interface FaceProfileSamplesResponse {
@@ -2282,7 +2307,34 @@ export interface DlpAlert {
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
+  /** PC name (hostname) the alert came from. */
+  pcName?: string;
+  /** ScreenGuard alerts: camera photo / desktop screenshot (same id as the ScreenGuard event). */
+  hasSnapshot?: boolean;
+  hasScreen?: boolean;
 }
+
+/** One new alert pushed live by GET /alerts/feed (WebSocket). */
+export interface FeedAlert {
+  id: string;
+  type: string;
+  severity: DlpSeverity;
+  actionTaken: string;
+  occurredAt: string;
+  notes: string;
+  employeeId: string;
+  employeeName: string;
+  pcName: string;
+  hasSnapshot: boolean;
+  hasScreen: boolean;
+}
+
+/** Live alert feed + bell (unread count). */
+export const alertFeedApi = {
+  ticket: () => request<{ ticket: string }>('/alerts/feed-ticket'),
+  unreadCount: () => request<{ count: number; allowed: boolean; seenAt?: string }>('/alerts/unread-count'),
+  markSeen: () => request<{ count: number }>('/alerts/seen', { method: 'POST' }),
+};
 
 /** One triage field change (status / assigned_to / notes). */
 export interface DlpAlertHistoryEvent {
@@ -3192,4 +3244,46 @@ export const runtimeSettingsApi = {
   get: () => request<RuntimeSettings>('/settings/runtime'),
   update: (data: RuntimeSettingsPatch) =>
     request<RuntimeSettings>('/settings/runtime', { method: 'PUT', body: data }),
+};
+
+// ──────────────────────────
+// Web sessions (Settings → Active Sessions)
+// ──────────────────────────
+
+export interface WebSession {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  roleName: string;
+  isAdmin: boolean;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  /** At least one browser tab of this session is open right now. */
+  online: boolean;
+  /** The session making this request (cannot be logged out from the list). */
+  isCurrent: boolean;
+}
+
+export interface WebSessionListResponse {
+  data: WebSession[];
+  total: number;
+  page: number;
+  perPage: number;
+  totalPages: number;
+  onlineCount: number;
+}
+
+export const sessionsApi = {
+  list: (params: { page?: number; perPage?: number; search?: string; status?: 'online' | 'all'; userId?: string }) =>
+    request<WebSessionListResponse>('/auth/sessions', { params }),
+  revoke: (id: string) =>
+    request<{ revoked: number }>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeUser: (userId: string) =>
+    request<{ revoked: number }>(`/auth/sessions/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  /** One-time ticket for the /auth/session-events WebSocket. */
+  ticket: () => request<{ ticket: string }>('/auth/session-ticket'),
 };

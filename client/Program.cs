@@ -727,6 +727,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
+// Every blocked browser download attempt → one alert (reads the browsers' own History).
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.Security.DownloadBlockAlertWatcher>();
 // Sign-in face lock waits for this: tracker signed in, camera running, ScreenGuard models present.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.TrackerReadySignal>();

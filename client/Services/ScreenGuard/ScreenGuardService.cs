@@ -607,12 +607,14 @@ public sealed class ScreenGuardService : BackgroundService
                     // Grab the desktop BEFORE the lock window covers it: this is what was on screen
                     // when the phone was pointed at it / the other person was looking.
                     screen = CaptureDesktopJpeg();
-                    if (ev.Event == "PERSON_ALERT" && ev.Payload["reason"]?.ToString() == "unknown_person")
+                    var personReason = ev.Event == "PERSON_ALERT" ? ev.Payload["reason"]?.ToString() : null;
+                    if (personReason is "unknown_person" or "multiple_persons"
+                        && OpenFaceLock(employeeId, employeeName, personReason))
                     {
-                        // Someone who is not the signed-in employee: no admin-only warning — the face
-                        // lock opens at once and the employee unlocks it with their own face. The
-                        // event is still sent to the server below.
-                        OpenFaceLock(employeeId, employeeName);
+                        // Someone who is not the signed-in employee, or more than one person: no
+                        // admin-only warning — the face lock opens at once and unlocks only when the
+                        // signed-in employee ALONE is in front of the camera (one face, matched).
+                        // The event is still sent to the server below.
                     }
                     else
                     {
@@ -626,23 +628,32 @@ public sealed class ScreenGuardService : BackgroundService
             employeeId, dir, _engine.IdentitySource);
     }
 
-    /// <summary>Unknown person at the PC → the face lock (employee unlocks by face), immediately.</summary>
-    private void OpenFaceLock(string employeeId, string employeeName)
+    /// <summary>
+    /// Unknown person / more than one person at the PC → the face lock, immediately. It unlocks only
+    /// when exactly one face is in view and it is the signed-in employee (3 matching checks).
+    /// Returns false when the face lock is off in Runtime Policies: an unknown person is then not
+    /// locked (as before); more than one person falls back to the admin-unlock red screen.
+    /// </summary>
+    private bool OpenFaceLock(string employeeId, string employeeName, string reason)
     {
         try
         {
             if (!RuntimeFeatureFlags.FaceVerify(_config))
             {
-                _logger.LogWarning("ScreenGuard: unknown person, but face lock is off in Runtime Policies — not locking");
-                return;
+                _logger.LogWarning("ScreenGuard: {Reason}, but face lock is off in Runtime Policies{Then}", reason,
+                    reason == "multiple_persons" ? " — using the admin-unlock lock instead" : " — not locking");
+                return reason != "multiple_persons";
             }
-            _logger.LogWarning("ScreenGuard: unknown person at the PC — opening the face lock");
+            _logger.LogWarning("ScreenGuard: {Reason} at the PC — opening the face lock", reason);
             client.Services.FaceVerify.FaceVerifyLauncher.TryLaunchOnSessionStart(_config,
-                new client.Core.Models.EmployeeInfo { EmployeeId = employeeId, Name = employeeName }, trigger: "stranger");
+                new client.Core.Models.EmployeeInfo { EmployeeId = employeeId, Name = employeeName },
+                trigger: reason == "multiple_persons" ? "multiple_persons" : "stranger");
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "ScreenGuard: could not open the face lock");
+            return reason != "multiple_persons";
         }
     }
 
