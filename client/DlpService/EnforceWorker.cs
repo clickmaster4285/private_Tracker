@@ -52,10 +52,79 @@ public sealed class EnforceWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!_cfg.Enabled)
+        // DLP off (web "DLP master" or local ALPHA_DLP_ENABLED): clear our blockers and WAIT —
+        // never stop for good. Before, the worker returned at service start, so switching DLP
+        // master on in the web did nothing (no AppLocker / USB / lockdown) until a reboot.
+        // Now a new policy (which wakes this loop) turns blocking on or off within seconds.
+        await _store.InitializeAsync(stoppingToken);
+        var parked = false;
+        var running = false;
+
+        while (!stoppingToken.IsCancellationRequested)
         {
-            _logger.LogInformation("EnforceWorker parked (ALPHA_DLP_ENABLED=false)");
-            if (!ProductionFailClosed.AllowFailOpen("dlp_disabled", out var parkDetail))
+            _cfg.RefreshLocalSwitches();
+            if (!_cfg.Enabled)
+            {
+                if (!parked)
+                {
+                    parked = true;
+                    running = false;
+                    await ParkAsync(stoppingToken);
+                }
+                try { await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(15), stoppingToken); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            if (!running)
+            {
+                running = true;
+                parked = false;
+                _logger.LogInformation(
+                    "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft}, startupBlock={Su})",
+                    _cfg.UsbBlock, _cfg.WebBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.DeleteBlock, _cfg.PortBlock,
+                    _cfg.FileTransferBlock, _cfg.StartupBlock);
+            }
+
+            try
+            {
+                await ApplyAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "EnforceWorker tick failed");
+                EnforceStatus.Shared.NoteTickFailed(ex.Message);
+            }
+
+            try
+            {
+                // Idle enforce cadence (independent of policy pull). Policy publish wakes immediately.
+                var tickSec = Math.Clamp(_cfg.EnforceTickSec, 5, 120);
+                await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(tickSec), stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>DLP switched off: remove our blockers (unless the production profile forbids it).</summary>
+    private async Task ParkAsync(CancellationToken stoppingToken)
+    {
+        {
+            _logger.LogInformation("EnforceWorker parked (DLP off) — blockers cleared, waiting for DLP to be switched on");
+            // DLP master switched off by an admin in the web (published policy says dlpEnabled=false)
+            // is an order, not tampering: always release every block. Before, the production profile
+            // (ship default) kept every block — USB, AppLocker, internet — after "DLP off" in the web.
+            // A local ALPHA_DLP_ENABLED=false still cannot open a production PC.
+            var offFromServer = ClientFlagsStore.Current is { DlpEnabled: false };
+            string parkDetail = "server_dlp_off";
+            if (!offFromServer && !ProductionFailClosed.AllowFailOpen("dlp_disabled", out parkDetail))
             {
                 _logger.LogWarning(
                     "Production profile blocked park Clear ({Detail}) — keeping deny rules while disabled",
@@ -64,6 +133,21 @@ public sealed class EnforceWorker : BackgroundService
                 return;
             }
             // Lab / recovery: clear leftovers left by an earlier enabled run.
+            // USB first: it was missing here, so "DLP off" left USB storage disabled for good.
+            try
+            {
+                _drives.SetUsbBlocked(false);
+                var usbClear = await Task.Run(() => UsbStorEnforcer.Apply(block: false), stoppingToken);
+                if (OperatingSystem.IsWindows()) LiveUsb(block: false);
+                _lastUsbBlock = null; // re-apply from scratch when DLP comes back on
+                Report("usb", "off", "dlp_off");
+                if (usbClear.Changed)
+                    _logger.LogWarning("Parked: USB storage allowed again ({Detail})", usbClear.Detail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "USB allow on park failed");
+            }
             try
             {
                 var parkClear = await Task.Run(LockdownNetworkEnforcer.Clear, stoppingToken);
@@ -137,43 +221,6 @@ public sealed class EnforceWorker : BackgroundService
             {
                 _logger.LogWarning(ex, "Port control clear on park failed");
             }
-            return;
-        }
-
-        await _store.InitializeAsync(stoppingToken);
-        _logger.LogInformation(
-            "EnforceWorker running (usbBlock={Usb}, webBlock={Web}, networkLockdown={Net}, appBlock={App}, deleteBlock={Del}, portBlock={Port}, fileTransferBlock={Ft}, startupBlock={Su})",
-            _cfg.UsbBlock, _cfg.WebBlock, _cfg.NetworkLockdown, _cfg.AppBlock, _cfg.DeleteBlock, _cfg.PortBlock,
-            _cfg.FileTransferBlock, _cfg.StartupBlock);
-
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            try
-            {
-                // Pick up service.env changes written by PolicyPullWorker after a new policy.
-                _cfg.RefreshLocalSwitches();
-                await ApplyAsync(stoppingToken);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "EnforceWorker tick failed");
-                EnforceStatus.Shared.NoteTickFailed(ex.Message);
-            }
-
-            try
-            {
-                // Idle enforce cadence (independent of policy pull). Policy publish wakes immediately.
-                var tickSec = Math.Clamp(_cfg.EnforceTickSec, 5, 120);
-                await DlpSignals.WaitEnforceAsync(TimeSpan.FromSeconds(tickSec), stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
         }
     }
 
@@ -228,7 +275,10 @@ public sealed class EnforceWorker : BackgroundService
     {
         var bundle = PolicyBundleParser.Parse(bundleJson);
         var now = DateTimeOffset.UtcNow;
-        var wantUsbBlock = _cfg.UsbBlock && PolicyBundleParser.WantsUsbStorageBlock(bundle);
+        // "USB storage blocking" in Settings → Runtime Policies is the switch: on = USB mass storage is
+        // blocked on every PC. Before, it also needed a separate USB DLP rule, so the switch alone did
+        // nothing (PC reported usb "off / no_usb_rule"). A USB rule / port-control "block" still blocks too.
+        var wantUsbBlock = _cfg.UsbBlock;
         var wantDomains = _cfg.WebBlock
             ? PolicyBundleParser.ActiveWebBlockDomains(bundle, now)
             : Array.Empty<string>();
@@ -409,8 +459,10 @@ public sealed class EnforceWorker : BackgroundService
         var active = _cfg.FileTransferBlock && !paused;
         var downloadRule = PolicyBundleParser.BlockingRule(bundle, "file_download");
         var uploadRule = PolicyBundleParser.BlockingRule(bundle, "file_upload");
-        var wantDownload = active && downloadRule is not null;
-        var wantUpload = active && uploadRule is not null;
+        // Runtime Policies "Block file downloads / uploads" switches decide on their own. Servers
+        // that don't send them yet fall back to the old DLP Rules (file_download / file_upload).
+        var wantDownload = active && (_cfg.DownloadBlock ?? downloadRule is not null);
+        var wantUpload = active && (_cfg.UploadBlock ?? uploadRule is not null);
         var state = !_cfg.FileTransferBlock ? "disabled_local"
             : paused ? "paused"
             : $"dl={(wantDownload ? 1 : 0)},ul={(wantUpload ? 1 : 0)}";
@@ -884,9 +936,31 @@ public sealed class EnforceWorker : BackgroundService
         }
     }
 
+    /// <summary>Switch connected USB storage off / on right now (see <see cref="UsbLiveDevices"/>).</summary>
+    private void LiveUsb(bool block)
+    {
+        try
+        {
+            var r = block ? UsbLiveDevices.DisableConnected() : UsbLiveDevices.EnableConnected();
+            if (r.Changed > 0 || r.Failed > 0)
+                _logger.LogWarning("USB storage {Action} on connected devices: {Detail}", block ? "BLOCKED" : "ALLOWED", r.Detail);
+            if (r.Changed > 0)
+                _ = _store.AuditAsync(block ? "usb_live_block" : "usb_live_allow", r.Detail, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "USB live {Action} failed", block ? "block" : "allow");
+        }
+    }
+
     private async Task ApplyUsbAsync(
         PolicyBundle bundle, long version, bool wantUsbBlock, CancellationToken ct)
     {
+        // Runtime block: a stick that is already plugged in is switched off at once (every pass, so
+        // nothing slips through) — USBSTOR Start=4 below only stops the next plug-in.
+        if (wantUsbBlock && OperatingSystem.IsWindows())
+            LiveUsb(block: true);
+
         // Do not touch the registry just to "confirm allow" on cold start with no block rules.
         // Exception: ALPHA_DLP_USB_BLOCK=false must lift a block an earlier run left behind,
         // so the first tick with the local switch off always writes "allow" once.
@@ -944,6 +1018,9 @@ public sealed class EnforceWorker : BackgroundService
 
         _lastUsbBlock = wantUsbBlock;
         _accessDeniedAlertQueued = false;
+        // Unblock: sticks that are in right now work again at once (no re-plug).
+        if (!wantUsbBlock && OperatingSystem.IsWindows())
+            LiveUsb(block: false);
         Report("usb", "ok", result.Detail ?? "");
         _logger.LogInformation(
             "USBSTOR {State} (changed={Changed}, detail={Detail})",

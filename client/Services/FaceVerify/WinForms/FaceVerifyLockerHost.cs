@@ -36,6 +36,7 @@ internal sealed class FaceVerifyLockerForm : Form
     private readonly Label _refLabel;
     private FaceVerifyController? _controller;
     private Bitmap? _previewBitmap;
+    private readonly LockScreenShield _shield;
 
     public FaceVerifyLockerForm()
     {
@@ -44,8 +45,14 @@ internal sealed class FaceVerifyLockerForm : Form
         WindowState = FormWindowState.Maximized;
         TopMost = true;
         BackColor = Color.FromArgb(18, 18, 22);
-        ShowInTaskbar = true;
+        ShowInTaskbar = false;
         KeyPreview = true;
+        // The ScreenGuard warning (phone / other person, admin unlock) outranks the face lock: while
+        // it is up the face lock stays behind it instead of both fighting for the front (flicker).
+        _shield = new LockScreenShield(this, yieldTo: () => client.Services.ScreenGuard.ScreenGuardLock.IsLocked);
+        // Cover every monitor, hide the taskbar, block Win / Alt+Tab, stay above every window.
+        Shown += (_, _) => _shield.Engage();
+        FormClosed += (_, _) => _shield.Dispose();
 
         _title = new Label
         {
@@ -128,11 +135,10 @@ internal sealed class FaceVerifyLockerForm : Form
         FormClosing += OnFormClosing;
         Deactivate += (_, _) =>
         {
-            if (_controller is { AllowClose: false })
+            if (_controller is { AllowClose: false } && !_shield.Yielding)
             {
                 BeginInvoke(() =>
                 {
-                    WindowState = FormWindowState.Maximized;
                     TopMost = true;
                     Activate();
                 });
@@ -240,6 +246,7 @@ internal sealed class FaceVerifyLockerForm : Form
             if (IsDisposed) return;
             BeginInvoke(() =>
             {
+                _shield.Release(); // taskbar + other monitors back before the desktop shows
                 TopMost = false;
                 Close();
             });
@@ -253,7 +260,6 @@ internal sealed class FaceVerifyLockerForm : Form
         if (_controller is { AllowClose: false })
         {
             e.Cancel = true;
-            WindowState = FormWindowState.Maximized;
             TopMost = true;
             return;
         }

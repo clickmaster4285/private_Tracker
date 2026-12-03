@@ -20,6 +20,10 @@ type OrgRuntimeSettings struct {
 	LogonHours         bool       `json:"logonHours"`
 	PolicyGate         bool       `json:"policyGate"`
 	DlpEnabled         bool       `json:"dlpEnabled"`
+	// Browser download / upload blocking (Runtime Policies, migration 096). fileTransferBlock is
+	// kept = downloadBlock || uploadBlock for PCs on older trackers.
+	DownloadBlock bool `json:"downloadBlock"`
+	UploadBlock   bool `json:"uploadBlock"`
 	UpdatedAt          time.Time  `json:"updatedAt"`
 	UpdatedBy          *string    `json:"updatedBy,omitempty"`
 }
@@ -41,12 +45,14 @@ type ClientFlagsWire struct {
 	LogonHours        bool `json:"logonHours"`
 	PolicyGate        bool `json:"policyGate"`
 	DlpEnabled        bool `json:"dlpEnabled"`
+	DownloadBlock     bool `json:"downloadBlock"`
+	UploadBlock       bool `json:"uploadBlock"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	return ClientFlagsWire{
 		UsbBlock:          s.UsbBlock,
-		FileTransferBlock: s.FileTransferBlock,
+		FileTransferBlock: s.DownloadBlock || s.UploadBlock,
 		NetworkLockdown:   s.NetworkLockdown,
 		AppBlock:          s.AppBlock,
 		FaceVerify:        s.FaceVerify,
@@ -60,5 +66,7 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		LogonHours:        s.LogonHours,
 		PolicyGate:        s.PolicyGate,
 		DlpEnabled:        s.DlpEnabled,
+		DownloadBlock:     s.DownloadBlock,
+		UploadBlock:       s.UploadBlock,
 	}
 }

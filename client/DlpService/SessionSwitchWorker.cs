@@ -33,7 +33,27 @@ internal sealed class SessionSwitchWorker : BackgroundService
         {
             try
             {
-                if (_cfg.SingleSession && SessionGuardEnforcer.Armed)
+                // Face Gate hand-over / account locking / gate screen (no-op when the gate is off).
+                FaceGate.Tick(_log);
+                UpdateCover.Tick();
+
+                // One user at a time (independent of DLP): whoever is signed in at the screen
+                // stays; every other signed-in user is signed out at once. Off with
+                // ALPHA_MACHINE_ONE_USER=false — then the DLP single-session rules below apply.
+                var oneUser = !string.Equals(Environment.GetEnvironmentVariable("ALPHA_MACHINE_ONE_USER"), "false",
+                    StringComparison.OrdinalIgnoreCase);
+                var active = oneUser ? MachineInventory.ActiveConsoleSessionId() : -1;
+                if (active >= 0 && MachineInventory.SessionUserName(active).Length > 0)
+                {
+                    var before = SessionGuardEnforcer.LogoffAllExcept(active);
+                    if (before.Count > 0)
+                    {
+                        _log.LogWarning("One user at a time: signed out {Users} — {Current} is at the screen",
+                            string.Join(", ", before), MachineInventory.SessionUserName(active));
+                        DlpSignals.RequestTrackerLaunch();
+                    }
+                }
+                else if (!oneUser && _cfg.SingleSession && SessionGuardEnforcer.Armed)
                 {
                     var grace = _cfg.SwitchImmediate
                         ? TimeSpan.Zero

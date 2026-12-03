@@ -50,7 +50,8 @@ public sealed record ScreenGuardOptions
     public int PreRollFrames { get; init; } = 15;
     public int PostRollFrames { get; init; } = 15;
     public bool ShowPoseOverlay { get; init; } = true;
-    public int OrtThreads { get; init; } = 2;
+    /// <summary>Phone worker threads in total; 0 = auto (half of the PC's logical processors).</summary>
+    public int OrtThreads { get; init; }
     /// <summary>Employee's enrolled login face templates (buffalo_l 512-D). Empty = first-face P01.</summary>
     public IReadOnlyList<float[]> LoginTemplates { get; init; } = Array.Empty<float[]>();
     /// <summary>Face lock recognition model (w600k_r50.onnx) used to compare with the templates.</summary>
@@ -66,11 +67,15 @@ public sealed record ScreenGuardOptions
     /// <summary>Background phone check rests capMs × (1/duty − 1) after each run (same CPU budget as before).</summary>
     public double CaptureDuty { get; init; } = 0.5;
     public double LoginFaceThreshold { get; init; } = 0.45;
+    /// <summary>Any detected phone = alert on the first phone check (no capture score, no streak).</summary>
+    public bool LockOnAnyPhone { get; init; }
 
     public static ScreenGuardOptions FromConfig(AppConfig c) => new()
     {
         UseCocoFallback = c.ScreenGuardCocoFallback,
         Threshold = c.ScreenGuardThreshold,
+        Stage1Conf = c.ScreenGuardPhoneConf,
+        CocoPhoneConf = c.ScreenGuardCocoPhoneConf,
         MaxDistanceCm = c.ScreenGuardMaxDistanceCm,
         MinDistanceCm = c.ScreenGuardMinDistanceCm,
         LockOnMultipleFaces = c.ScreenGuardLockOnMultipleFaces,
@@ -92,6 +97,7 @@ public sealed record ScreenGuardOptions
         LoginFaceThreshold = c.ScreenGuardLoginFaceThreshold,
         RequireLoginFace = c.ScreenGuardUseLoginFace,
         CaptureDuty = c.ScreenGuardMaxCpuDuty,
+        LockOnAnyPhone = c.ScreenGuardLockOnAnyPhone,
     };
 }
 
@@ -165,12 +171,68 @@ public sealed class SgEngine : IDisposable
     private double _captureIntervalEma, _captureMsEma;
     private bool _closed;
 
+    /// <summary>Threads the phone worker may use in total (shown in the stats).</summary>
+    public int PhoneWorkerThreads { get; }
+
+    /// <summary>Where the phone models run, e.g. "GPU: NVIDIA GeForce GTX 1650 (4096 MB)" or "CPU (10 threads)".</summary>
+    public string Accelerator { get; private set; } = "CPU";
+
+    /// <summary>
+    /// Phone worker: when the PC has an NVIDIA card the phone models run STRICTLY on it (DirectML,
+    /// no CPU fallback for any part of a model). No card — or the card cannot take the models —
+    /// → CPU with half of the PC's threads.
+    /// </summary>
+    private SgCaptureDetector CreateCaptureDetector(SgModelSet models, ScreenGuardOptions opt, SessionOptions cpuOpts)
+    {
+        var gpuOff = string.Equals(Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_GPU"), "false", StringComparison.OrdinalIgnoreCase);
+        var gpu = gpuOff ? null : SgGpu.FindNvidia();
+        if (gpu != null)
+        {
+            SessionOptions? gpuOpts = null;
+            try
+            {
+                gpuOpts = new SessionOptions
+                {
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL, // required by DirectML
+                    EnableMemoryPattern = false,                  // required by DirectML
+                };
+                gpuOpts.AddSessionConfigEntry("session.disable_cpu_ep_fallback", "1"); // strictly the card
+                gpuOpts.AppendExecutionProvider_DML(gpu.Index);
+                var det = new SgCaptureDetector(models, opt, gpuOpts, onGpu: true);
+                Accelerator = $"GPU: {gpu.Name} ({gpu.VideoMemoryMb} MB)";
+                Console.Error.WriteLine($"[screenguard] phone worker on {Accelerator}");
+                return det;
+            }
+            catch (Exception ex)
+            {
+                Accelerator = $"CPU ({PhoneWorkerThreads} threads) — {gpu.Name} could not run the phone models: {ex.Message}";
+                Console.Error.WriteLine("[screenguard] " + Accelerator);
+            }
+            finally
+            {
+                gpuOpts?.Dispose();
+            }
+        }
+        else
+        {
+            Accelerator = $"CPU ({PhoneWorkerThreads} of {Environment.ProcessorCount} threads, " +
+                          (gpuOff ? "graphics card switched off by ALPHA_SCREENGUARD_GPU=false)" : "no NVIDIA card)");
+        }
+        return new SgCaptureDetector(models, opt, cpuOpts);
+    }
+
     public SgEngine(SgModelSet models, ScreenGuardOptions opt, string sessionDir, string sessionId, Action<SgEvent>? onEvent)
     {
         _opt = opt;
+        // Thread budget: half of this PC's logical processors (or the configured number). The two
+        // big phone models run at the same time, so each gets half of the budget — together they
+        // never use more than the budget.
+        PhoneWorkerThreads = opt.OrtThreads > 0 ? opt.OrtThreads : Math.Max(1, Environment.ProcessorCount / 2);
+        var perModel = opt.UseCocoFallback ? Math.Max(1, PhoneWorkerThreads / 2) : PhoneWorkerThreads;
         using var ortOpts = new SessionOptions
         {
-            IntraOpNumThreads = Math.Clamp(opt.OrtThreads, 1, 8),
+            IntraOpNumThreads = perModel,
             InterOpNumThreads = 1,
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
@@ -185,7 +247,7 @@ public sealed class SgEngine : IDisposable
         _tracker.RequireLoginFace = opt.RequireLoginFace;
         if (useLogin && _id.UsesLoginModel)
             _tracker.SeedFromLoginTemplates(opt.LoginTemplates, opt.LoginPersonId, opt.LoginFaceThreshold);
-        _capture = new SgCaptureDetector(models, opt, ortOpts);
+        _capture = CreateCaptureDetector(models, opt, ortOpts);
         Directory.CreateDirectory(sessionDir);
         Session = new SgSessionTracker(sessionDir, sessionId, opt.AbsentGraceSec, onEvent);
         _recorder = new SgRecorder(Session, opt);
@@ -258,6 +320,9 @@ public sealed class SgEngine : IDisposable
         ["secPerFrame"] = Math.Round(_frameIntervalEma, 2),
         ["secPerPhoneCheck"] = Math.Round(Math.Max(_captureIntervalEma, _captureMsEma / 1000.0), 2),
         ["phoneCheckMs"] = Math.Round(_captureMsEma, 0),
+        ["phoneWorkerThreads"] = PhoneWorkerThreads,
+        ["accelerator"] = Accelerator,
+        ["pcThreads"] = Environment.ProcessorCount,
         ["inferMs"] = Math.Round(_statInferMsEma, 0),
         ["streakOn"] = CurrentStreakOn,
         ["framesWithPhone"] = _statFramesWithPhone,
@@ -368,7 +433,7 @@ public sealed class SgEngine : IDisposable
     /// <summary>
     /// Person alert: 2+ faces within the detection distance (multiple_persons), or - when P01 is the
     /// logged-in employee's login face - a near face that is not them while they are not in view
-    /// (unknown_person). Needs StreakOn frames in a row; fires once and re-arms when it clears.
+    /// (unknown_person). Fires on the first such frame (no streak); once, and re-arms when it clears.
     /// </summary>
     private void CheckPersons(List<TrackedFace> tracked, Mat annotated, string activePid, double frontS)
     {
@@ -392,7 +457,8 @@ public sealed class SgEngine : IDisposable
             _personArmed = true;
             return;
         }
-        if (++_personStreak < Math.Max(1, _opt.StreakOn) || !_personArmed) return;
+        // Wrong / extra person: lock on the FIRST frame (no streak, no wait).
+        if (++_personStreak < 1 || !_personArmed) return;
         _personArmed = false;
         _statPersonAlerts++;
         byte[]? jpeg = null;
@@ -434,16 +500,20 @@ public sealed class SgEngine : IDisposable
         _statInferMsEma = _statInferMsEma <= 0 ? inferMsNow : 0.7 * _statInferMsEma + 0.3 * inferMsNow;
         var streakOn = EffectiveStreak(_opt.StreakOn);
         var streakOff = EffectiveStreak(_opt.StreakOff);
+        var phoneSeen = false;
         if (fresh)
         {
             _lastDet = det;
             _statFar += det.OutOfAreaDropped;
             var wasAlert = AlertActive;
-            if (maxP >= _capture.AlertThresh)
+            // Strict mode: a phone in view is enough — lock on this very check (no "pointed at the
+            // screen" score, no waiting for a streak of slow CPU checks).
+            phoneSeen = _opt.LockOnAnyPhone && det.Mobiles.Count > 0;
+            if (maxP >= _capture.AlertThresh || phoneSeen)
             {
                 PosStreak++;
                 _safeStreak = 0;
-                if (PosStreak >= streakOn) AlertActive = true;
+                if (phoneSeen || PosStreak >= streakOn) AlertActive = true;
             }
             else
             {
@@ -478,7 +548,8 @@ public sealed class SgEngine : IDisposable
         _overlay = new LiveOverlay(tracked, det, activePid, frontS, AlertActive, PosStreak, _fpsEma, w, h, DateTime.UtcNow);
         CheckPersons(tracked, annotated, activePid, frontS);
 
-        var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS);
+        var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS,
+            phoneAlert: fresh && phoneSeen);
 
         var status = new JsonObject
         {

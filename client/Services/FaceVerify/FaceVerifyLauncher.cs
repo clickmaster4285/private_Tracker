@@ -32,6 +32,9 @@ public static class FaceVerifyLauncher
     {
         if (!OperatingSystem.IsWindows()) return;
         if (!RuntimeFeatureFlags.FaceVerify(config)) return;
+        // Face Gate PCs also lock at sign-in: the desktop stays covered until the employee's
+        // camera is running and their face is verified again (the camera is handed over from
+        // the gate session, so there is a moment without a picture — never an open desktop).
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
 
         if (!TryReadEmployeeLight(config, out var info) || info == null)
@@ -44,6 +47,11 @@ public static class FaceVerifyLauncher
     {
         if (!OperatingSystem.IsWindows()) return;
         if (!RuntimeFeatureFlags.FaceVerify(config)) return;
+        // Face Gate PCs: lock at sign-in ("login" / "boot") until the camera runs and the face is
+        // verified, plus unlock / away / update / camera_off. Other triggers (GUI restore, …)
+        // would only be a second lock on top of an already verified session.
+        if (RuntimeFeatureFlags.FaceGateOn
+            && trigger is not ("login" or "boot" or "unlock" or "away" or "update" or "camera_off" or "stranger")) return;
         // Soft-lock uses local biometric.db only; token/server optional (warmup still needs them).
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
         if (string.IsNullOrWhiteSpace(info.EmployeeId)) return;

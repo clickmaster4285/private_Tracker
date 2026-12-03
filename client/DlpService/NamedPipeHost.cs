@@ -353,7 +353,12 @@ public sealed class NamedPipeHost : BackgroundService
             {
                 "GetUpdateStatus" => JsonSerializer.Serialize(_updateState.Snapshot()),
                 "RequestUpdateCheck" => RequestUpdateCheckJson(),
-                "RequestPolicyPull" => RequireDlpSync(RequestPolicyPullJson),
+                // Never gated by DLP on/off: the server's "policy_changed" push must always reach
+                // the pull, or a PC with DLP off would never get the policy that changes it.
+                "RequestPolicyPull" => RequestPolicyPullJson(),
+                // Tracker security alert (camera turned off, phone at the screen, …): sent to the
+                // server with the PC's own token, so it arrives whoever is signed in.
+                "SecurityAlert" => MachineAccountWorker.QueueSecurityAlert(doc.RootElement),
                 // Independent of ALPHA_DLP_ENABLED: the soft-lock calls this when Defender
                 // blocks loading the product's own natives (onnxruntime.dll).
                 "EnsureAvSelfProtection" => await EnsureAvSelfProtectionJson(ct),
@@ -371,6 +376,10 @@ public sealed class NamedPipeHost : BackgroundService
                 // Tracker in an Alpha-created Windows account asks "who am I?". The SID comes
                 // from the caller's own process token, never from the request body.
                 "MachineAutoLogin" => await MachineAutoLoginJson(pipeServer, ct),
+                // Face Gate screen (only the AlphaGate account may ask).
+                "GateMatched" => GateJson(pipeServer, s => FaceGate.OpenProfile(
+                    doc.RootElement.TryGetProperty("employeeId", out var ge) ? ge.GetString() ?? "" : "", s, _logger)),
+                "GateAdmin" => GateJson(pipeServer, s => FaceGate.OpenAdminSignIn(s, _logger)),
                 _ => JsonSerializer.Serialize(new { ok = false, error = "unknown_op" }),
             };
         }
@@ -394,6 +403,16 @@ public sealed class NamedPipeHost : BackgroundService
         // The server sends the same push after a shift edit / reassignment.
         DlpSignals.RequestLogonHours();
         return JsonSerializer.Serialize(new { ok = true, queued = true });
+    }
+
+    private static string GateJson(NamedPipeServerStream? pipeServer, Func<int, object> action)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows())
+            return JsonSerializer.Serialize(new { ok = false, error = "windows_only" });
+        var (sid, session) = MachineAccountWorker.PipeClient(pipeServer);
+        if (!FaceGate.IsGateSid(sid))
+            return JsonSerializer.Serialize(new { ok = false, error = "only_the_gate_screen_may_ask" });
+        return JsonSerializer.Serialize(action(session));
     }
 
     private async Task<string> MachineAutoLoginJson(NamedPipeServerStream? pipeServer, CancellationToken ct)

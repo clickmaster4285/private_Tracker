@@ -77,6 +77,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		FaceVerify: true, ScreenGuard: true, Webcam: true, Screenshots: true,
 		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
+		DownloadBlock: false, UploadBlock: false,
 	}
 }
 
@@ -100,6 +101,22 @@ func (s *RuntimeSettingsService) Get(ctx context.Context) (*dto.RuntimeSettingsR
 		OrgRuntimeSettings: cur,
 		HybridKeys:         append([]string(nil), HybridRuntimeKeys...),
 	}, nil
+}
+
+// RuntimeDependsOn: what each runtime switch needs to do anything on the PC. Turning a switch on
+// turns these on too (see Update). Mirrored in web/src/app/(app)/settings/tracking/page.tsx.
+var RuntimeDependsOn = map[string][]string{
+	"usbBlock":          {"dlpEnabled"},
+	"fileTransferBlock": {"dlpEnabled"},
+	"downloadBlock":     {"dlpEnabled"},
+	"uploadBlock":       {"dlpEnabled"},
+	"networkLockdown":   {"dlpEnabled"},
+	"appBlock":          {"dlpEnabled"},
+	"logonHours":        {"dlpEnabled"},
+	"loginReboot":       {"dlpEnabled"},
+	"policyGate":        {"dlpEnabled"},
+	"cameraGate":        {"dlpEnabled"},
+	"screenGuard":       {"webcam"},
 }
 
 func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRuntimeSettingsRequest, userID string) (*dto.RuntimeSettingsResponse, error) {
@@ -127,6 +144,52 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("logonHours", req.LogonHours)
 	put("policyGate", req.PolicyGate)
 	put("dlpEnabled", req.DlpEnabled)
+	put("downloadBlock", req.DownloadBlock)
+	put("uploadBlock", req.UploadBlock)
+
+	// A switch turned OFF also turns off everything that needs it (DLP master off = every blocker
+	// off; webcam off = ScreenGuard off). An explicit "off" wins over an "on" in the same request.
+	for {
+		changed := false
+		for key, on := range patch {
+			if on {
+				continue
+			}
+			for dependent, deps := range RuntimeDependsOn {
+				for _, d := range deps {
+					if d == key {
+						if v, set := patch[dependent]; !set || v {
+							patch[dependent] = false
+							changed = true
+						}
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	// A switch turned on also turns on what it needs (same table as the web page): every blocker
+	// runs only with DLP master on; ScreenGuard reads the webcam monitoring's picture.
+	for {
+		changed := false
+		for key, on := range patch {
+			if !on {
+				continue
+			}
+			for _, dep := range RuntimeDependsOn[key] {
+				if v, set := patch[dep]; !set || !v {
+					patch[dep] = true
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 
 	var by *string
 	if userID != "" {

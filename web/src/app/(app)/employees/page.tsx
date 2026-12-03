@@ -2,6 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
@@ -55,6 +56,7 @@ export default function UsersList() {
 }
 
 function UsersListInner() {
+  const router = useRouter();
   const queryClient = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
   // URL-synced filter values. The local `searchInput` mirrors the URL's
@@ -642,7 +644,21 @@ function UsersListInner() {
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   transition={{ delay: i * 0.03 }}
-                  className="border-b border-border last:border-0 hover:bg-muted/30 transition-colors"
+                  className="border-b border-border last:border-0 hover:bg-muted/30 transition-colors cursor-pointer"
+                  onClick={(e) => {
+                    // Whole row opens the employee detail page — but not clicks on the row's own
+                    // buttons / links / inputs, nor clicks inside its ⋮ menu or dialogs (rendered
+                    // elsewhere in the page, so not inside this row), nor text being selected.
+                    const target = e.target as HTMLElement;
+                    if (!e.currentTarget.contains(target)) return;
+                    if (target.closest('button, a, input, select, textarea, label, [role="menuitem"], [role="checkbox"]')) return;
+                    if (window.getSelection()?.toString()) return;
+                    if (e.ctrlKey || e.metaKey) {
+                      window.open(`/employees/${emp.id}`, '_blank');
+                      return;
+                    }
+                    router.push(`/employees/${emp.id}`);
+                  }}
                 >
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-3">
@@ -652,12 +668,13 @@ function UsersListInner() {
                       >
                         {emp.avatar || emp.name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2)}
                       </div>
-                      <div
-                        className="text-sm font-medium text-foreground hover:text-primary transition-colors flex items-center gap-2"
+                      <Link
+                        href={`/employees/${emp.id}`}
+                        className="text-sm font-medium text-foreground hover:text-primary hover:underline transition-colors flex items-center gap-2"
                       >
                         {emp.name}
                         {emp.source === 'ciis' && <CiisBadge />}
-                      </div>
+                      </Link>
                     </div>
                   </td>
                   <td className="px-4 py-3 text-sm font-mono font-medium text-foreground">{emp.employeeId}</td>
@@ -718,6 +735,12 @@ function UsersListInner() {
                           </div>
                         </DropdownMenuLabel>
                         <DropdownMenuSeparator className="my-1.5" />
+                        <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
+                          <Link href={`/employees/${emp.id}`}>
+                            <ScanFace className="w-4 h-4 text-muted-foreground" />
+                            Employee details
+                          </Link>
+                        </DropdownMenuItem>
                         <DropdownMenuItem asChild className="cursor-pointer gap-2.5 px-2.5 py-2">
                           <Link href={`/employee-journey/timeline?employeeId=${emp.id}`}>
                             <Eye className="w-4 h-4 text-muted-foreground" />

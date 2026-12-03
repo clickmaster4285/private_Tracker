@@ -26,4 +26,6 @@ type UpdateRuntimeSettingsRequest struct {
 	LogonHours        *bool `json:"logonHours"`
 	PolicyGate        *bool `json:"policyGate"`
 	DlpEnabled        *bool `json:"dlpEnabled"`
+	DownloadBlock     *bool `json:"downloadBlock"`
+	UploadBlock       *bool `json:"uploadBlock"`
 }

@@ -7,9 +7,9 @@ import { APP_SHORT_NAME } from "@/config";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   LayoutDashboard, Users, AppWindow, Camera, FileText, BarChart3,
-  Building2, Target, Shield, Radio, Mail, FolderKanban, Sparkles,
+  Building2, Target, Shield, Radio, /* Mail, (Workspace, hidden) */ FolderKanban, /* Sparkles, (Workspace, hidden) */
   Clock, Settings, ChevronLeft, ChevronDown, ChevronRight, X,
-  ClipboardList, UserCheck, MapPin, Trophy, FileBarChart, AlertTriangle,
+  ClipboardList, UserCheck, MapPin, /* Trophy (Productivity, hidden), */ FileBarChart, AlertTriangle,
   Eye, CalendarDays, Navigation, Route,
   Monitor, ListChecks, Globe2, Cctv,
 } from "lucide-react";
@@ -68,16 +68,17 @@ const navSections: NavSection[] = [
             path: "/employees",
             module: "users",
           },
-          {
-            label: "Face Enrollment",
-            path: "/employees/face",
-            module: "users/face-enrollment",
-          },
-          {
-            label: "Face Verify",
-            path: "/face-verify",
-            module: "users/face-verify",
-          },
+          // Face enrolment + verification now live on each employee's detail page (/employees/[id]).
+          // {
+          //   label: "Face Enrollment",
+          //   path: "/employees/face",
+          //   module: "users/face-enrollment",
+          // },
+          // {
+          //   label: "Face Verify",
+          //   path: "/face-verify",
+          //   module: "users/face-verify",
+          // },
           {
             label: "Departments",
             path: "/departments",
@@ -88,11 +89,11 @@ const navSections: NavSection[] = [
             path: "/roles",
             module: "roles",
           },
-          {
-            label: "KPIs & KRAs",
-            path: "/kpis",
-            module: "kpis",
-          },
+          // {
+          //   label: "KPIs & KRAs",
+          //   path: "/kpis",
+          //   module: "kpis",
+          // },
           // {
           //   label: "Onboarding",
           //   path: "/onboarding",
@@ -130,11 +131,12 @@ const navSections: NavSection[] = [
             path: "/camera-attendance",
             module: "camera-attendance",
           },
-          {
-            label: "GPS & Location",
-            path: "/gps-location",
-            module: "gps-location",
-          },
+          // Hidden for now (page still exists at /gps-location).
+          // {
+          //   label: "GPS & Location",
+          //   path: "/gps-location",
+          //   module: "gps-location",
+          // },
           {
             label: "Hours Insights",
             path: "/hours-insights",
@@ -143,22 +145,23 @@ const navSections: NavSection[] = [
         ],
       },
 
-      {
-        label: "Productivity",
-        icon: Trophy,
-        children: [
-          {
-            label: "Score Card",
-            path: "/productivity-scoring",
-            module: "productivity-scoring",
-          },
-          {
-            label: "Goals & OKRs",
-            path: "/goals",
-            module: "goals",
-          },
-        ],
-      },
+      // Productivity module hidden for now (pages still exist at /productivity-scoring and /goals).
+      // {
+      //   label: "Productivity",
+      //   icon: Trophy,
+      //   children: [
+      //     {
+      //       label: "Score Card",
+      //       path: "/productivity-scoring",
+      //       module: "productivity-scoring",
+      //     },
+      //     {
+      //       label: "Goals & OKRs",
+      //       path: "/goals",
+      //       module: "goals",
+      //     },
+      //   ],
+      // },
     ],
   },
 
@@ -185,16 +188,18 @@ const navSections: NavSection[] = [
             path: "/employee-journey/web",
             module: "employee-journey",
           },
-          {
-            label: "Screenshots",
-            path: "/employee-journey/screenshots",
-            module: "employee-journey",
-          },
-          {
-            label: "Location Trail",
-            path: "/employee-journey/location",
-            module: "employee-journey",
-          },
+          // Hidden for now (page still exists at /employee-journey/screenshots).
+          // {
+          //   label: "Screenshots",
+          //   path: "/employee-journey/screenshots",
+          //   module: "employee-journey",
+          // },
+          // Hidden for now (page still exists at /employee-journey/location).
+          // {
+          //   label: "Location Trail",
+          //   path: "/employee-journey/location",
+          //   module: "employee-journey",
+          // },
         ],
       },
 
@@ -202,11 +207,11 @@ const navSections: NavSection[] = [
         label: "Device Specs",
         icon: Monitor,
         children: [
-          {
-            label: "Hardware Overview",
-            path: "/device-specs",
-            module: "device-specs",
-          },
+          // {
+          //   label: "Hardware Overview",
+          //   path: "/device-specs",
+          //   module: "device-specs",
+          // },
           {
             label: "PCs & Windows Accounts",
             path: "/device-specs/pcs",
@@ -217,21 +222,21 @@ const navSections: NavSection[] = [
             path: "/device-specs/software",
             module: "device-specs",
           },
-          {
-            label: "Peripherals",
-            path: "/device-specs/peripherals",
-            module: "device-specs",
-          },
+          // {
+          //   label: "Peripherals",
+          //   path: "/device-specs/peripherals",
+          //   module: "device-specs",
+          // },
           {
             label: "Ports Control",
             path: "/device-specs/ports",
             module: "device-specs",
           },
-          {
-            label: "Permissions",
-            path: "/device-specs/permissions",
-            module: "device-specs",
-          },
+          // {
+          //   label: "Permissions",
+          //   path: "/device-specs/permissions",
+          //   module: "device-specs",
+          // },
         ],
       },
 
@@ -375,26 +380,28 @@ const navSections: NavSection[] = [
             path: "/dlp-alerts",
             module: "dlp-alerts",
           },
-          {
-            label: "DLP Rules",
-            path: "/dlp-rules",
-            module: "dlp-rules",
-          },
+          // DLP Rules removed — its switches are in Settings → Runtime Policies.
+          // {
+          //   label: "DLP Rules",
+          //   path: "/dlp-rules",
+          //   module: "dlp-rules",
+          // },
           {
             label: "Rule Sets (per employee / PC)",
             path: "/dlp-rules/rule-sets",
             module: "dlp-rules",
           },
-          {
-            label: "Web Blocker",
-            path: "/web-blocker",
-            module: "web-blocker",
-          },
-          {
-            label: "Shadow IT",
-            path: "/shadow-it",
-            module: "shadow-it",
-          },
+          // Web Blocker / Shadow IT removed — "Internet block" in Runtime Policies does this.
+          // {
+          //   label: "Web Blocker",
+          //   path: "/web-blocker",
+          //   module: "web-blocker",
+          // },
+          // {
+          //   label: "Shadow IT",
+          //   path: "/shadow-it",
+          //   module: "shadow-it",
+          // },
           {
             label: "Antivirus",
             path: "/antivirus",
@@ -427,29 +434,30 @@ const navSections: NavSection[] = [
   },
 
   // ── Workspace ──────────────────────────────────────────────────────────────
-  {
-    title: "Workspace",
-    items: [
-      {
-        label: "Projects",
-        icon: FolderKanban,
-        path: "/projects",
-        module: "projects",
-      },
-      {
-        label: "Emails & Alerts",
-        icon: Mail,
-        path: "/emails",
-        module: "emails",
-      },
-      {
-        label: "AI Summary",
-        icon: Sparkles,
-        path: "/ai-summary",
-        module: "ai-summary",
-      },
-    ],
-  },
+  // Hidden for now (pages still exist at /projects, /emails, /ai-summary).
+  // {
+  //   title: "Workspace",
+  //   items: [
+  //     {
+  //       label: "Projects",
+  //       icon: FolderKanban,
+  //       path: "/projects",
+  //       module: "projects",
+  //     },
+  //     {
+  //       label: "Emails & Alerts",
+  //       icon: Mail,
+  //       path: "/emails",
+  //       module: "emails",
+  //     },
+  //     {
+  //       label: "AI Summary",
+  //       icon: Sparkles,
+  //       path: "/ai-summary",
+  //       module: "ai-summary",
+  //     },
+  //   ],
+  // },
 
   // ── Settings ────────────────────────────────────────────────────────────────
   {

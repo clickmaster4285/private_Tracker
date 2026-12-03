@@ -24,8 +24,11 @@ public sealed class FaceVerifyController : IDisposable
     private int _poseFailStreak;
     private bool _frontVerifiedThisRun;
     private double _effectiveThreshold = 0.8;
+    private const double FaceGateUnlockThreshold = 0.6;
     private IReadOnlyList<LocalFaceSample> _samples = Array.Empty<LocalFaceSample>();
     private bool _allowClose;
+    /// <summary>When the camera picture went missing (null = picture is there).</summary>
+    private DateTime? _noPictureSince;
     private bool _running;
 
     public string StatusTitle { get; private set; } = "Face verification";
@@ -128,19 +131,36 @@ public sealed class FaceVerifyController : IDisposable
             }
 
             // Same floor for first-local and simple verify (no first-mode +0.05 bump).
-            _effectiveThreshold = Math.Max(0.8, _session.MatchThreshold);
+            // Face Gate PCs: same bar as the gate (real CIIS enrolments score 0.6–0.8 for the
+            // right person and ~0.1–0.3 for others; 0.8 kept the employee locked out).
+            _effectiveThreshold = RuntimeFeatureFlags.FaceGateOn
+                ? FaceGateUnlockThreshold
+                : Math.Max(0.8, _session.MatchThreshold);
 
             StatusDetail += $" (threshold {_effectiveThreshold:0.00})";
             UpdateReferencePath();
             RaiseChanged();
 
+            // Order at sign-in / tracker restart: 1) this lock is up, 2) everything loads (camera,
+            // phone + person detection), 3) only then the face check — so the PC never opens with
+            // protection still starting.
+            await WaitTrackerReadyAsync(_cts.Token);
+
+            StatusTitle = _mode == "first" ? "First-time face check (local only)" : "Look at the camera";
             StatusDetail = "Loading camera and recognition models…";
             RaiseChanged();
 
             await EnsureOrtLoadableAsync(_cts.Token);
 
-            _engine = new FaceRecognitionEngine();
-            await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold), _cts.Token);
+            // Webcam monitoring on: the tracker owns the camera and shares its picture. Never take
+            // the camera from it (that switched the camera off and on right after sign-in) — wait
+            // for its picture; the screen stays locked meanwhile.
+            bool trackerOwnsCamera;
+            try { trackerOwnsCamera = RuntimeFeatureFlags.Webcam(AppConfig.FromEnv()); }
+            catch { trackerOwnsCamera = false; }
+            _engine = new FaceRecognitionEngine { SharedFramesOnly = trackerOwnsCamera };
+            await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold,
+                floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0), _cts.Token);
 
             StatusDetail = _mode == "first"
                 ? $"Step {_poseIndex + 1} of {_poseQueue.Count}: {FacePoseCatalog.Label(CurrentPoseId() ?? "front")}"
@@ -175,6 +195,8 @@ public sealed class FaceVerifyController : IDisposable
         try { config = AppConfig.FromEnv(); }
         catch { return; }
         if (!config.FaceShiftGate) return;
+        // Face Gate PCs: the face alone decides (no shift rule for now).
+        if (RuntimeFeatureFlags.FaceGateOn) return;
 
         // A just-logged-in tracker pulls the schedule within seconds; give it up to ~60 s.
         var source = await ShiftSource.LoadAsync(employeeId, config, ct);
@@ -365,6 +387,26 @@ public sealed class FaceVerifyController : IDisposable
             var result = await Task.Run(() => _engine.CompareLatest(poseFilter), ct);
             FrameProcessed?.Invoke(result);
 
+            // No camera picture yet (starting after sign-in) or any more (camera off): stay
+            // locked and say so. Not recorded as a failed face check.
+            if (result.Detail is "camera_frame_empty" or "engine_not_ready")
+            {
+                _noPictureSince ??= DateTime.UtcNow;
+                var waited = DateTime.UtcNow - _noPictureSince.Value;
+                StatusDetail = waited < TimeSpan.FromSeconds(15)
+                    ? "Starting the camera… the screen stays locked until your face is checked."
+                    : "Camera not available — check that it is connected and switched on. The screen stays locked.";
+                RaiseChanged();
+                await Task.Delay(ResolveLoopDelayMs(), ct);
+                continue;
+            }
+            if (_noPictureSince != null)
+            {
+                _noPictureSince = null;
+                StatusDetail = "Keep looking at the camera.";
+                RaiseChanged();
+            }
+
             if (result.Matched)
             {
                 var poseId = CurrentPoseId();
@@ -381,6 +423,7 @@ public sealed class FaceVerifyController : IDisposable
                     continue;
                 }
 
+                await WaitTrackerReadyAsync(ct);
                 StatusTitle = "Verified";
                 StatusDetail = $"Welcome. Score {result.Score:0.000}";
                 _allowClose = true;
@@ -447,6 +490,25 @@ public sealed class FaceVerifyController : IDisposable
     }
 
     /// <summary>
+    /// Face verified: keep the PC locked until the tracker is fully up (signed in, camera running,
+    /// ScreenGuard models present), so the desktop is never usable while protection is starting.
+    /// Safety cap of 5 minutes so a broken tracker cannot lock the employee out for good.
+    /// </summary>
+    private async Task WaitTrackerReadyAsync(CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow.AddMinutes(5);
+        while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
+        {
+            var (ready, waiting) = TrackerReadySignal.Read();
+            if (ready) return;
+            StatusTitle = "PC locked — starting protection";
+            StatusDetail = $"Please wait: waiting for {waiting}. The face check starts as soon as everything runs.";
+            RaiseChanged();
+            await Task.Delay(500, ct);
+        }
+    }
+
+    /// <summary>
     /// Pause between camera match attempts. Default 500 ms (~2/sec) so weak
     /// CPUs are not pinned; was 250 ms (~4/sec). <c>ALPHA_FACE_VERIFY_LOOP_MS</c>.
     /// </summary>
@@ -489,6 +551,7 @@ public sealed class FaceVerifyController : IDisposable
         }
 
         await _store.MarkFirstVerifyCompleteAsync(_session.EmployeeId, ct);
+        await WaitTrackerReadyAsync(ct);
         StatusTitle = "Verified";
         StatusDetail = "First local test saved on this PC only.";
         _allowClose = true;

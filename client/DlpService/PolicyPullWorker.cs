@@ -5,7 +5,9 @@ namespace AlphaAITracker.Service;
 
 /// <summary>
 /// Pulls versioned DLP policy bundles (GET /api/v1/dlp/policy) on a poll interval.
-/// Parks when ALPHA_DLP_ENABLED=false. Waits (does not exit) until ServerUrl/DeviceToken exist.
+/// ALWAYS runs — there is no switch to stop it (not the web's DLP master, not ALPHA_DLP_ENABLED):
+/// the policy also carries screenshots / webcam / face / DLP on-off, so a PC that stopped pulling
+/// could never be switched back on. Waits (does not exit) until ServerUrl/DeviceToken exist.
 /// When credentials appear mid-run (tracker login) and <c>ALPHA_DLP_LOGIN_REBOOT</c> is on:
 /// pre-kill → pull → force-apply blockers → one-shot reboot (no loop after restart).
 /// </summary>
@@ -36,11 +38,9 @@ public sealed class PolicyPullWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // No off switch on purpose (see class summary): DLP off only stops enforcement.
         if (!_cfg.Enabled)
-        {
-            _logger.LogInformation("PolicyPullWorker parked (ALPHA_DLP_ENABLED=false)");
-            return;
-        }
+            _logger.LogInformation("PolicyPullWorker running with DLP off — policies keep arriving, blocking stays off");
 
         await _store.InitializeAsync(stoppingToken);
         // Lab may set ALPHA_DLP_POLICY_POLL_SEC=1; ship default is 300. Floor is 1s.
@@ -53,7 +53,9 @@ public sealed class PolicyPullWorker : BackgroundService
         while (!stoppingToken.IsCancellationRequested)
         {
             _cfg.RefreshCredentials();
-            if (string.IsNullOrWhiteSpace(_cfg.ServerUrl) || string.IsNullOrWhiteSpace(_cfg.DeviceToken))
+            // The PC's own token is enough — no employee login needed (shared / Face Gate PCs).
+            if (MachineTarget() is null &&
+                (string.IsNullOrWhiteSpace(_cfg.ServerUrl) || string.IsNullOrWhiteSpace(_cfg.DeviceToken)))
             {
                 if (!_loggedWaiting)
                 {
@@ -210,18 +212,42 @@ public sealed class PolicyPullWorker : BackgroundService
         }
     }
 
+    /// <summary>Older server without the machine-token policy endpoints → employee token only.</summary>
+    private bool _machineEndpointMissing;
+
+    /// <summary>
+    /// The PC's own token (POST /machines/register at install). Preferred for pull + ack: it
+    /// exists whoever — or nobody — is signed in, unlike the employee device token that the
+    /// tracker hands over via device.auth (often missing on shared / Face Gate PCs).
+    /// </summary>
+    private (string ServerUrl, string Token)? MachineTarget() =>
+        _machineEndpointMissing ? null : MachineAccountWorker.CurrentMachineAuth(_cfg);
+
+    private HttpRequestMessage? NewPolicyRequest(HttpMethod method, string path, bool viaMachine)
+    {
+        if (viaMachine && MachineTarget() is { } m)
+        {
+            var mReq = new HttpRequestMessage(method, $"{m.ServerUrl}/api/v1/machines/self/{path}");
+            mReq.Headers.Authorization = new AuthenticationHeaderValue("Machine", m.Token);
+            return mReq;
+        }
+        if (string.IsNullOrWhiteSpace(_cfg.ServerUrl) || string.IsNullOrWhiteSpace(_cfg.DeviceToken))
+            return null;
+        var req = new HttpRequestMessage(method, $"{_cfg.ServerUrl}/api/v1/{path}");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Device", _cfg.DeviceToken);
+        return req;
+    }
+
     private async Task AckPolicyAsync(
         long version, string hash, string stage, string detail, CancellationToken ct)
     {
-        if (version <= 0 || string.IsNullOrWhiteSpace(_cfg.ServerUrl) ||
-            string.IsNullOrWhiteSpace(_cfg.DeviceToken))
+        if (version <= 0)
             return;
         try
         {
             var client = _httpFactory.CreateClient("dlp");
-            using var req = new HttpRequestMessage(
-                HttpMethod.Post, $"{_cfg.ServerUrl}/api/v1/dlp/policy/ack");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Device", _cfg.DeviceToken);
+            using var req = NewPolicyRequest(HttpMethod.Post, "dlp/policy/ack", viaMachine: MachineTarget() is not null);
+            if (req is null) return;
             req.Content = new StringContent(
                 System.Text.Json.JsonSerializer.Serialize(new
                 {
@@ -252,14 +278,37 @@ public sealed class PolicyPullWorker : BackgroundService
         var client = _httpFactory.CreateClient("dlp");
         // sinceHash: per-employee / per-PC rule sets change the bundle for THIS device without
         // a new policy version (another employee signs in, or a set is reassigned).
-        using var req = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"{_cfg.ServerUrl}/api/v1/dlp/policy?sinceVersion={version}&sinceHash={Uri.EscapeDataString(appliedHash ?? "")}");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Device", _cfg.DeviceToken);
+        var path = $"dlp/policy?sinceVersion={version}&sinceHash={Uri.EscapeDataString(appliedHash ?? "")}";
+        var viaMachine = MachineTarget() is not null;
+        var req = NewPolicyRequest(HttpMethod.Get, path, viaMachine);
+        if (req is null) return;
         req.Headers.TryAddWithoutValidation("X-Client-Platform", "windows");
 
-        using var resp = await client.SendAsync(req, ct);
+        var resp = await client.SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
+        if (viaMachine && !resp.IsSuccessStatusCode)
+        {
+            if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+            {
+                _machineEndpointMissing = true; // older server: use the employee token from now on
+                _logger.LogWarning("Server has no machine-token policy endpoint — pulling with the employee login instead");
+            }
+            else
+            {
+                _logger.LogWarning("DLP policy pull with the PC token HTTP {Status}: {Body} — trying the employee login",
+                    (int)resp.StatusCode, body);
+            }
+            resp.Dispose();
+            req.Dispose();
+            viaMachine = false;
+            req = NewPolicyRequest(HttpMethod.Get, path, viaMachine: false);
+            if (req is null) return;
+            req.Headers.TryAddWithoutValidation("X-Client-Platform", "windows");
+            resp = await client.SendAsync(req, ct);
+            body = await resp.Content.ReadAsStringAsync(ct);
+        }
+        using var _req = req;
+        using var _resp = resp;
         if (!resp.IsSuccessStatusCode)
         {
             if ((int)resp.StatusCode == 401)

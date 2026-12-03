@@ -187,7 +187,8 @@ public sealed class SgSessionTracker
     }
 
     /// <summary>2+ faces near the webcam, or someone who is not the employee: locks the PC like a capture.</summary>
-    public void LogPersonAlert(string reason, int faceCount, string pid, double frontS, byte[]? snapshotJpeg)
+    public void LogPersonAlert(string reason, int faceCount, string pid, double frontS, byte[]? snapshotJpeg,
+        IReadOnlyDictionary<string, double>? extra = null)
     {
         var person = string.IsNullOrEmpty(pid) ? "UNKNOWN" : pid;
         var payload = new JsonObject
@@ -198,6 +199,8 @@ public sealed class SgSessionTracker
             ["person_front_s"] = Math.Round(frontS, 2),
             ["absent_total_s"] = Math.Round(AbsentTotalS, 2),
         };
+        if (extra is not null)
+            foreach (var kv in extra) payload[kv.Key] = Math.Round(kv.Value, 2);
         Emit("PERSON_ALERT", payload, person, Math.Round(frontS, 2), null, snapshotJpeg);
     }
 

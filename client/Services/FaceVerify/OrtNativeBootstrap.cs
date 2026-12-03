@@ -123,8 +123,8 @@ public static class OrtNativeBootstrap
                     " Blocked by Smart App Control / WDAC code-integrity policy.",
                 ErrorBadExeFormat =>
                     " Wrong bitness or corrupt file — reinstall the x64 Windows Setup.",
-                ErrorModNotFound when File.Exists(Path.Combine(baseDir, "DirectML.dll")) =>
-                    " Stale DirectML.dll leftover detected — uninstall fully or install 2.4.3+ (removes it).",
+                ErrorModNotFound when !File.Exists(Path.Combine(baseDir, "DirectML.dll")) =>
+                    " DirectML.dll is missing beside onnxruntime.dll — reinstall the Windows Setup.",
                 ErrorModNotFound =>
                     " A dependency DLL is missing — reinstall the Windows Setup.",
                 _ =>

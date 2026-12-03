@@ -8,10 +8,15 @@ namespace AlphaAITracker.Service;
 public sealed class DlpConfig
 {
     public bool Enabled { get; private set; }
+
     public string ServerUrl { get; private set; } = "";
     public string DeviceToken { get; private set; } = "";
     public string DataDir { get; init; } = "";
-    public int PolicyPollSec { get; private set; } = 300;
+    /// <summary>
+    /// Backup policy poll. New versions normally arrive within seconds (tracker socket push, or
+    /// the machine long-poll seeing a new policyVersion); this only covers a missed push.
+    /// </summary>
+    public int PolicyPollSec { get; private set; } = 10;
     /// <summary>
     /// Idle EnforceWorker pass interval (seconds). Independent of <see cref="PolicyPollSec"/>.
     /// Policy publish still wakes immediately via <c>DlpSignals</c>. Clamped 5–120.
@@ -19,7 +24,7 @@ public sealed class DlpConfig
     /// </summary>
     public int EnforceTickSec { get; private set; } = 60;
     /// <summary>Quiet AppProcessGuard interval (seconds). After a kill, sweeps within 5s.</summary>
-    public int AppSweepSec { get; private set; } = 120;
+    public int AppSweepSec { get; private set; } = 10;
     /// <summary>Idle DnsBlockPinWorker poll (seconds). Fast 1.5s for ~30s after a new pin.</summary>
     public int DnsPinSec { get; private set; } = 10;
     /// <summary>Throttled full TCP kill while blocked hosts match (seconds). New pins kill immediately.</summary>
@@ -53,6 +58,10 @@ public sealed class DlpConfig
     /// false = never applied on this PC; leftovers we wrote are cleared.
     /// </summary>
     public bool FileTransferBlock { get; private set; } = true;
+    /// <summary>Runtime Policies "Block file downloads (browser)". null = server did not send it → DLP Rules decide.</summary>
+    public bool? DownloadBlock { get; private set; }
+    /// <summary>Runtime Policies "Block file uploads (browser)". null = server did not send it → DLP Rules decide.</summary>
+    public bool? UploadBlock { get; private set; }
     /// <summary>
     /// Startup apps (Run keys + Startup folders) default OFF; only product, Windows
     /// components and published allow.apps stay on. false = restore what we turned off.
@@ -171,9 +180,11 @@ public sealed class DlpConfig
             DataDir = Environment.GetEnvironmentVariable("ALPHA_DLP_DATA_DIR") is { Length: > 0 } d
                 ? d
                 : defaultDir,
-            PolicyPollSec = GetInt("ALPHA_DLP_POLICY_POLL_SEC", 300),
+            // Backup only (publish wakes the PC at once): 10 s so a policy is never > 10 s late.
+            PolicyPollSec = GetInt("ALPHA_DLP_POLICY_POLL_SEC", 10),
             EnforceTickSec = Math.Clamp(GetInt("ALPHA_DLP_ENFORCE_TICK_SEC", 60), 5, 120),
-            AppSweepSec = Math.Max(5, GetInt("ALPHA_DLP_APP_SWEEP_SEC", 120)),
+            // Apps already running when app blocking turns on are closed within 10 s.
+            AppSweepSec = Math.Max(5, GetInt("ALPHA_DLP_APP_SWEEP_SEC", 10)),
             DnsPinSec = Math.Max(1, GetInt("ALPHA_DLP_DNS_PIN_SEC", 10)),
             TcpKillSec = Math.Max(5, GetInt("ALPHA_DLP_TCP_KILL_SEC", 30)),
             PortGuardSec = Math.Max(2, GetInt("ALPHA_DLP_PORT_GUARD_SEC", 15)),
@@ -334,6 +345,8 @@ public sealed class DlpConfig
         if (flags.DeleteBlock is bool del) DeleteBlock = del;
         if (flags.StartupBlock is bool startup) StartupBlock = startup;
         if (flags.SingleSession is bool single) SingleSession = single;
+        DownloadBlock = flags.DownloadBlock;
+        UploadBlock = flags.UploadBlock;
 
         Enabled = Enabled && flags.DlpEnabled;
         AvEnforce = AvEnforce && flags.Antivirus;

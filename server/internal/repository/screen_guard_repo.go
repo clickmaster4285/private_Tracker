@@ -212,7 +212,7 @@ type ScreenGuardLock struct {
 	UnlockNote   string     `json:"unlockNote"`
 	HasSnapshot  bool       `json:"hasSnapshot"`
 	HasScreen    bool       `json:"hasScreen"`
-	// Reason: capture | multiple_persons | unknown_person (migration 082).
+	// Reason: capture | multiple_persons | unknown_person | camera_blocked (migration 082).
 	Reason string `json:"reason"`
 }
 
@@ -242,7 +242,7 @@ func (r *ScreenGuardRepo) CreateLock(ctx context.Context, ev *ScreenGuardEvent) 
 		var p struct {
 			Reason string `json:"reason"`
 		}
-		if json.Unmarshal(ev.Payload, &p) == nil && p.Reason == "unknown_person" {
+		if json.Unmarshal(ev.Payload, &p) == nil && (p.Reason == "unknown_person" || p.Reason == "camera_blocked") {
 			reason = p.Reason
 		}
 	}

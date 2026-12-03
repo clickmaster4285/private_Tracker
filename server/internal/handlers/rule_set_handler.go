@@ -26,7 +26,7 @@ import (
 // RuleSetSwitchKeys are the switches a rule set can turn on (bundle clientFlags names).
 var RuleSetSwitchKeys = []string{
 	// Blocking
-	"usbBlock", "fileTransferBlock", "networkLockdown", "appBlock", "webBlock",
+	"usbBlock", "downloadBlock", "uploadBlock", "networkLockdown", "appBlock", "webBlock",
 	"portBlock", "deleteBlock", "startupBlock", "singleSession",
 	"faceVerify", "screenGuard", "cameraGate", "loginReboot", "logonHours", "policyGate",
 	// Monitoring
@@ -327,6 +327,8 @@ func (h *RuleSetHandler) Overlay(ctx context.Context, employeeID, machineID stri
 	for k, v := range switches {
 		flags[k] = v
 	}
+	// Older trackers only know "fileTransferBlock" (+ DLP rules); keep it in step.
+	flags["fileTransferBlock"] = switches["downloadBlock"] || switches["uploadBlock"]
 	var appList []ruleSetApp
 	_ = json.Unmarshal(apps, &appList)
 	wireApps := make([]map[string]any, 0, len(appList))

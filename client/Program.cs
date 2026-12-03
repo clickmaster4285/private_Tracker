@@ -342,6 +342,26 @@ if (args.Contains("--screenguard-lock"))
     }
     try
     {
+        // Standby: started by the tracker in advance, fully loaded and hidden. Waits for a lock and
+        // shows the warning at once (a cold start of client.exe took seconds). Exits with the tracker.
+        if (args.Contains("--standby"))
+        {
+#if FACE_WINFORMS_LOCKER
+            client.Services.ScreenGuard.WinForms.ScreenGuardLockHost.Warmup();
+#endif
+            var parentArg = args.FirstOrDefault(a => a.StartsWith("--standby-parent=", StringComparison.Ordinal));
+            System.Diagnostics.Process? parent = null;
+            if (parentArg != null && int.TryParse(parentArg["--standby-parent=".Length..], out var ppid))
+            {
+                try { parent = System.Diagnostics.Process.GetProcessById(ppid); } catch { parent = null; }
+            }
+            while (!client.Services.ScreenGuard.ScreenGuardLock.IsLocked
+                   && !client.Services.ScreenGuard.ScreenGuardLock.HasUnlockMessage)
+            {
+                if (parent is null || parent.HasExited) return; // tracker gone: it starts a new standby
+                Thread.Sleep(100);
+            }
+        }
         if (client.Services.ScreenGuard.ScreenGuardLock.IsLocked || client.Services.ScreenGuard.ScreenGuardLock.HasUnlockMessage)
         {
 #if FACE_WINFORMS_LOCKER
@@ -353,6 +373,25 @@ if (args.Contains("--screenguard-lock"))
     {
         try { sgLockMutex.Dispose(); } catch { /* ignore */ }
     }
+    return;
+}
+
+// Face Gate screen: the only program of the hidden AlphaGate account (its Windows shell).
+// Recognises the employee at the camera and asks the DLP service to open their profile.
+if (args.Contains("--face-gate"))
+{
+    client.Services.CliConsole.DetachForGui();
+    if (!OperatingSystem.IsWindows())
+        return;
+    EnvLoader.Load();
+    // Models + faces.json are prepared by the service under ProgramData (the gate has no login).
+    client.Services.FaceVerify.FacePaths.RootDirectoryOverride = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        AppInfo.AppMutex, "gate", "face");
+    client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
+#if FACE_WINFORMS_LOCKER
+    client.Services.FaceVerify.WinForms.FaceGateHost.Run();
+#endif
     return;
 }
 
@@ -375,7 +414,7 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
         client.Core.FaceCameraHandoff.Clear(); // a crashed earlier check must not keep the camera away
         // Preload CPU onnxruntime.dll (+ CRT) before any ORT type touch.
         client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
-        client.Services.FaceVerify.FaceVerifyAppKiller.StartIfEnabled();
+        // Locks never close the employee's apps: everything keeps running behind the lock screen.
         // Soft-lock stays at Normal priority (High pegged weak office CPUs).
 #if FACE_WINFORMS_LOCKER
         client.Services.FaceVerify.WinForms.FaceVerifyLockerHost.Run();
@@ -685,6 +724,12 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // ────────────────────────────────────────────────────────────────────────────
 builder.Services.AddSingleton<client.Services.Watchers.SystemEventWatcher>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Watchers.SystemEventWatcher>());
+// Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
+// Sign-in face lock waits for this: tracker signed in, camera running, ScreenGuard models present.
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.FaceVerify.TrackerReadySignal>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.4): IdleDetector polls the OS idle source
@@ -1171,6 +1216,24 @@ try
                 LaunchSeparateGuiProcess();
             });
         };
+        // Headless tracker in a Windows account Alpha created for an employee (started by the
+        // DLP service): sign that employee in automatically — there is no window to do it.
+        if (OperatingSystem.IsWindows())
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var vm = host.Services.GetRequiredService<client.ViewModels.MainViewModel>();
+                    await vm.HeadlessAutoLoginAsync(CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[client] headless automatic sign-in failed to start: {ex.Message}");
+                }
+            });
+        }
+
         // WaitForShutdownAsync is tied to IHostApplicationLifetime. The previous
         // uncancellable Task.Delay kept the process alive after SIGTERM even though
         // ConsoleLifetime had fired ApplicationStopping; systemd eventually had to

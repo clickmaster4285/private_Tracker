@@ -56,8 +56,12 @@ public sealed class SgRecorder : IDisposable
         return null;
     }
 
+    /// <param name="phoneAlert">
+    /// The alert comes from "any phone in view" (strict mode): fire the CAPTURE_ALERT (snapshot + lock)
+    /// even though the "pointed at the screen" score is below the threshold.
+    /// </param>
     public (string? Snapshot, string? Clip) Step(Mat annotated, bool alertActive, double frameMaxProb,
-        double alertThresh, string activePid, double activeFrontS)
+        double alertThresh, string activePid, double activeFrontS, bool phoneAlert = false)
     {
         int w = annotated.Cols, h = annotated.Rows;
         if (RecordSession)
@@ -112,7 +116,7 @@ public sealed class SgRecorder : IDisposable
         }
 
         string? snap = null;
-        if (alertActive && SaveAlerts && frameMaxProb >= alertThresh &&
+        if (alertActive && SaveAlerts && (frameMaxProb >= alertThresh || phoneAlert) &&
             (DateTime.UtcNow - _lastSnapUtc).TotalSeconds >= _snapshotCooldownS)
         {
             _lastSnapUtc = DateTime.UtcNow;

@@ -314,7 +314,7 @@ if [ "$BUILD_WIN" = true ]; then
   echo ""
   echo "[Windows] Bundling full VC++ CRT + vc_redist.x64.exe (ORT / live stream)..."
   bash "$SCRIPT_DIR/ensure-vpx-native.sh" "$PUBLISH_WIN"
-  echo "[Windows] Checking face ORT natives (onnxruntime.dll + providers_shared)..."
+  echo "[Windows] Checking ORT natives (DirectML onnxruntime.dll + DirectML.dll)..."
   bash "$SCRIPT_DIR/ensure-ort-native.sh" "$PUBLISH_WIN"
   echo ""
   echo "[Windows] Building Windows installer..."

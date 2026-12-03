@@ -33,6 +33,7 @@ const REASON_LABEL: Record<string, string> = {
   capture: 'Screen capture',
   multiple_persons: 'More than one person',
   unknown_person: 'Not the employee',
+  camera_blocked: 'Camera blocked',
 };
 
 /** Short label for an alert: "97%" for a capture, the reason for a person alert. */

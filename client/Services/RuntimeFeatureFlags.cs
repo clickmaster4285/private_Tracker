@@ -16,6 +16,9 @@ public static class RuntimeFeatureFlags
     private static FlagsFile? _flags;
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(5);
 
+    /// <summary>dlp\client_flags.json (its folder also holds face_gate.on, pc_settings.json, update_cover.on).</summary>
+    public static string FlagsFilePath => FilePath;
+
     private static string FilePath
     {
         get
@@ -63,7 +66,60 @@ public static class RuntimeFeatureFlags
 
     // Frontend policies — server wins once published; else AppConfig/env.
     public static bool FaceVerify(AppConfig c) =>
-        Current is { } f ? f.FaceVerify : c.FaceVerifyEnabled;
+        FaceGateOn || (Current is { } f ? f.FaceVerify : c.FaceVerifyEnabled);
+
+    /// <summary>
+    /// Face Gate is on for this PC (marker written by the DLP service next to client_flags.json).
+    /// The face then opens Windows AND unlocks a locked session — employee accounts have no
+    /// password, so without face lock anyone could unlock a locked screen.
+    /// </summary>
+    public static bool FaceGateOn
+    {
+        get
+        {
+            try { return File.Exists(Path.Combine(Path.GetDirectoryName(FilePath)!, "face_gate.on")); }
+            catch { return false; }
+        }
+    }
+
+    // ── Per-PC settings from the web (PC detail page), written by the DLP service ──
+
+    private static DateTime _pcLoadedAt = DateTime.MinValue;
+    private static PcSettingsFile? _pc;
+
+    private static PcSettingsFile? Pc
+    {
+        get
+        {
+            lock (Gate)
+            {
+                if (DateTime.UtcNow - _pcLoadedAt < CacheTtl) return _pc;
+                _pcLoadedAt = DateTime.UtcNow;
+                try
+                {
+                    var path = Path.Combine(Path.GetDirectoryName(FilePath)!, "pc_settings.json");
+                    _pc = File.Exists(path)
+                        ? JsonSerializer.Deserialize<PcSettingsFile>(File.ReadAllText(path),
+                            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                        : null;
+                }
+                catch { /* keep previous */ }
+                return _pc;
+            }
+        }
+    }
+
+    /// <summary>Away lock seconds set for this PC in the web (0 = off); null = not set there.</summary>
+    public static int? AwayLockSeconds => Pc?.AwayLockSec;
+
+    /// <summary>Webcam 24/7 (ignore the shift): the web's PC setting, else ALPHA_WEBCAM_ALWAYS_ON.</summary>
+    public static bool WebcamAlwaysOn(AppConfig c) => Pc?.WebcamAlwaysOn ?? c.WebcamAlwaysOn;
+
+    private sealed class PcSettingsFile
+    {
+        public int? AwayLockSec { get; set; }
+        public bool? WebcamAlwaysOn { get; set; }
+    }
 
     public static bool Webcam(AppConfig c) =>
         Current is { } f ? f.Webcam : c.WebcamEnabled;

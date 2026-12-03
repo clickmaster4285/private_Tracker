@@ -440,6 +440,17 @@ func main() {
 	// PC-first registration + Windows account provisioning (migration 090).
 	// DlpService: register (install key) → sync / login-code (machine token). Web: list / assign.
 	machineHandler := handlers.NewMachineHandler(pool, redisClient, os.Getenv("MACHINE_INSTALL_KEY"))
+	machineHandler.SetFaceService(faceService)
+	// The DLP service pulls policies with the PC's own token (machine_dlp.go), so a shared PC
+	// keeps receiving them whoever is (or nobody is) signed in.
+	machineHandler.SetDlpService(dlpService)
+	// DLP publish also wakes every PC's machine long-poll: the PC sees the new policyVersion in
+	// its sync and pulls at once — even when nobody is signed in (no tracker socket to push to).
+	dlpService.SetPolicyNotifier(func() int {
+		n := presenceHub.BroadcastPolicyChanged()
+		machineHandler.NotifyAll()
+		return n
+	})
 	if os.Getenv("MACHINE_INSTALL_KEY") == "" {
 		log.Println("[server] PC registration off (MACHINE_INSTALL_KEY not set)")
 	}
@@ -448,6 +459,12 @@ func main() {
 	machineSelf.POST("/sync", machineHandler.Sync)
 	machineSelf.POST("/login-code", machineHandler.LoginCode)
 	machineSelf.POST("/wait", machineHandler.Wait) // long-poll: answered at once on a change
+	// Face Gate: templates of this PC's employees + the face models (no employee login on the gate).
+	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
+	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
+	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
+	machineSelf.POST("/alerts", machineHandler.SecurityAlert) // camera off, phone at the screen, …
+	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
@@ -457,6 +474,8 @@ func main() {
 	// Real-time WebSocket for the web PCs page (one-time ticket from events-ticket).
 	e.GET("/api/v1/machines/events", machineHandler.Events)
 	machinesAdmin.PUT("/:id/admin", machineHandler.SetAdmin)
+	machinesAdmin.PUT("/:id/face-gate", machineHandler.SetFaceGate)
+	machinesAdmin.PUT("/:id/settings", machineHandler.SetSettings)
 	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;

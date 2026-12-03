@@ -1,0 +1,533 @@
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Win32;
+
+namespace AlphaAITracker.Service;
+
+/// <summary>
+/// Face Gate (server migration 094, switched on per PC from the web).
+///
+/// The PC never shows a choice of users. Windows signs automatically into a hidden, locked-down
+/// account "AlphaGate" whose only program is the camera screen (client.exe --face-gate). The
+/// face of an employee assigned to this PC opens THAT employee's Windows profile:
+///
+///   gate screen recognises saqib → pipe "GateMatched" → this class enables saqib's account,
+///   points Windows auto-logon at saqib (no password), signs the gate out → Windows signs
+///   saqib in → once saqib is in, auto-logon points back at the gate → when saqib signs out
+///   (or is signed out) the gate comes back.
+///
+/// Employee accounts stay DISABLED unless that employee is signed in or was just recognised,
+/// so nobody can bypass the camera by picking an account. Ctrl+Shift+F12 on the gate screen
+/// ("GateAdmin") opens the normal Windows sign-in once, for the PC's admin (Team).
+/// </summary>
+internal static class FaceGate
+{
+    internal const string GateUser = "AlphaGate";
+    internal const string GateMarker = "AlphaAI-gate";
+    private const string WinlogonKey = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    private const string HiddenUsersKey = WinlogonKey + @"\SpecialAccounts\UserList";
+
+    /// <summary>
+    /// "Face Gate is on" marker (readable by the tracker too: it turns face lock on for the
+    /// unlock screen). Kept on disk so the service knows the gate is on from the first second
+    /// after a restart — before its first sync — and never switches Windows auto sign-in off.
+    /// </summary>
+    internal static string MarkerPath => Path.Combine(DlpDataPaths.DlpRoot, "face_gate.on");
+
+    /// <summary>Face Gate switched on for this PC (from the last sync; survives restarts).</summary>
+    internal static volatile bool Enabled = MarkerExists();
+
+    private static bool MarkerExists()
+    {
+        try { return File.Exists(MarkerPath); }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// PC shutting down / restarting: whatever happened, the next Windows sign-in goes to the
+    /// gate (never straight into the last employee).
+    /// </summary>
+    internal static void OnShutdown()
+    {
+        if (!Enabled || !OperatingSystem.IsWindows()) return;
+        try
+        {
+            lock (Gate) _authorizedUser = null;
+            SetAutoLogon(GateUser, ReadOrCreateSecret());
+        }
+        catch { /* best effort */ }
+    }
+
+    private static readonly object Gate = new();
+    private static Dictionary<string, string> _employeeUsers = new(StringComparer.OrdinalIgnoreCase); // employeeId → windows user
+    private static string? _authorizedUser;          // recognised by face, not signed in yet
+    private static DateTimeOffset _authorizedAt;
+    private static DateTimeOffset _adminWindowUntil; // Ctrl+Shift+F12: normal sign-in for admins
+    private static string _lastStatus = "";
+
+    internal static string DataDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        ServiceIdentity.AppMutex, "gate");
+    internal static string FaceRoot => Path.Combine(DataDir, "face");          // FacePaths root for the gate app
+    internal static string ModelsDir => Path.Combine(FaceRoot, "models");
+    internal static string FacesPath => Path.Combine(DataDir, "faces.json");
+    private static string SecretPath => Path.Combine(DataDir, "gate.secret");
+
+    internal static string Status => _lastStatus;
+
+    // ─── Sync (every round from MachineAccountWorker) ───────────────────────
+
+    /// <summary>Apply the web switch + the employees assigned to this PC.</summary>
+    internal static void Apply(bool enabled, IEnumerable<(string EmployeeId, string WindowsUser)> employees, ILogger log)
+    {
+        lock (Gate)
+        {
+            _employeeUsers = employees.Where(e => e.WindowsUser.Length > 0)
+                .GroupBy(e => e.EmployeeId).ToDictionary(g => g.Key, g => g.First().WindowsUser, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (enabled)
+        {
+            if (!Enabled) log.LogWarning("Face Gate switched ON for this PC");
+            Enabled = true;
+            try
+            {
+                Directory.CreateDirectory(DlpDataPaths.DlpRoot);
+                if (!File.Exists(MarkerPath)) File.WriteAllText(MarkerPath, DateTimeOffset.UtcNow.ToString("o"));
+            }
+            catch { /* best effort */ }
+            try
+            {
+                EnsureGateAccount();
+                Tick(log);
+            }
+            catch (Exception ex)
+            {
+                _lastStatus = "error: " + ex.Message;
+                log.LogWarning(ex, "Face Gate setup failed");
+            }
+        }
+        else if (Enabled || File.Exists(SecretPath))
+        {
+            log.LogWarning("Face Gate switched OFF for this PC — normal sign-in restored");
+            Enabled = false;
+            TurnOff();
+            _lastStatus = "";
+        }
+    }
+
+    /// <summary>
+    /// Every ~2 s (SessionSwitchWorker): hand-over bookkeeping, keep employee accounts locked,
+    /// make sure the gate screen runs in the gate session.
+    /// </summary>
+    internal static void Tick(ILogger log)
+    {
+        if (!Enabled || !OperatingSystem.IsWindows()) return;
+        var sessions = SessionGuardEnforcer.SignedInSessions();
+        var signedIn = new HashSet<string>(sessions.Select(s => s.User), StringComparer.OrdinalIgnoreCase);
+        var active = MachineInventory.ActiveConsoleSessionId();
+        var atScreen = active >= 0 ? MachineInventory.SessionUserName(active) : "";
+        var now = DateTimeOffset.UtcNow;
+
+        string? authorized;
+        lock (Gate)
+        {
+            // Recognised employee is now signed in → next sign-out returns to the gate.
+            if (_authorizedUser != null && signedIn.Contains(_authorizedUser))
+                _authorizedUser = null;
+            // Recognised but never signed in (1 min) → withdraw.
+            if (_authorizedUser != null && now - _authorizedAt > TimeSpan.FromMinutes(1))
+            {
+                log.LogWarning("Face Gate: {User} was recognised but did not sign in — withdrawn", _authorizedUser);
+                _authorizedUser = null;
+            }
+            authorized = _authorizedUser;
+        }
+
+        // Admin window ends as soon as someone who is not an employee / the gate signs in.
+        var employeeUsers = EmployeeUsers();
+        if (_adminWindowUntil > now && atScreen.Length > 0 && !IsGate(atScreen) && !employeeUsers.Contains(atScreen))
+            _adminWindowUntil = DateTimeOffset.MinValue;
+
+        // 1. Employee accounts: enabled only while signed in or just recognised.
+        foreach (var user in employeeUsers)
+        {
+            var allowed = signedIn.Contains(user) ||
+                          string.Equals(user, authorized, StringComparison.OrdinalIgnoreCase);
+            SetEnabled(user, allowed);
+        }
+
+        // 2. Where Windows signs in next.
+        if (authorized != null)
+            SetAutoLogon(authorized, "");                 // the recognised employee (no password)
+        else if (_adminWindowUntil > now)
+            ClearAutoLogon();                             // normal sign-in screen for the admin
+        else
+            SetAutoLogon(GateUser, ReadOrCreateSecret()); // default: the gate
+
+        // 3. Gate session: lock it down; make sure the camera screen is running.
+        var gateSession = sessions.FirstOrDefault(s => IsGate(s.User));
+        if (gateSession != null)
+        {
+            var sid = GateSid();
+            if (sid != null && ConfigureGateProfile(sid))
+            {
+                // Shell / restrictions only apply from the next gate sign-in.
+                log.LogInformation("Face Gate: gate profile locked down — restarting the gate session");
+                SessionGuardEnforcer.LogoffSession(gateSession.Id);
+            }
+            else if (gateSession.Id == active && !GateAppRunning(gateSession.Id))
+            {
+                var exe = TrackerWatchdogWorker.ResolveClientExe();
+                if (exe != null) UserSessionProcessLauncher.TryLaunch(exe, "--face-gate", log);
+            }
+        }
+
+        _lastStatus = authorized != null ? $"opening {authorized}'s profile"
+            : _adminWindowUntil > now ? "admin sign-in screen (Ctrl+Shift+F12)"
+            : gateSession != null ? "gate screen waiting for a face"
+            : atScreen.Length > 0 ? $"{atScreen} signed in"
+            : "starting the gate";
+    }
+
+    // ─── Pipe requests from the gate screen ─────────────────────────────────
+
+    /// <summary>The gate screen recognised <paramref name="employeeId"/>.</summary>
+    internal static object OpenProfile(string employeeId, int callerSession, ILogger log)
+    {
+        if (!Enabled) return new { ok = false, error = "face_gate_off" };
+        string? user;
+        lock (Gate) _employeeUsers.TryGetValue(employeeId, out user);
+        if (string.IsNullOrEmpty(user))
+            return new { ok = false, error = "employee_not_assigned_to_this_pc" };
+
+        lock (Gate)
+        {
+            _authorizedUser = user;
+            _authorizedAt = DateTimeOffset.UtcNow;
+        }
+        SetEnabled(user, true);
+        SetAutoLogon(user, "");
+        log.LogWarning("Face Gate: recognised {Employee} — opening Windows profile '{User}'", employeeId, user);
+
+        // Reply first, then sign the gate out; Windows signs the employee in automatically.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1500);
+            SessionGuardEnforcer.LogoffSession(callerSession);
+        });
+        return new { ok = true, user };
+    }
+
+    /// <summary>Ctrl+Shift+F12: show the normal Windows sign-in once (admin / IT).</summary>
+    internal static object OpenAdminSignIn(int callerSession, ILogger log)
+    {
+        if (!Enabled) return new { ok = false, error = "face_gate_off" };
+        _adminWindowUntil = DateTimeOffset.UtcNow.AddMinutes(5);
+        ClearAutoLogon();
+        log.LogWarning("Face Gate: admin sign-in requested from the gate screen");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1000);
+            SessionGuardEnforcer.LogoffSession(callerSession);
+        });
+        return new { ok = true };
+    }
+
+    /// <summary>True when the pipe caller is the gate account (only it may open profiles).</summary>
+    internal static bool IsGateSid(string? sid) => sid != null && string.Equals(sid, GateSid(), StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsGate(string user) => string.Equals(user, GateUser, StringComparison.OrdinalIgnoreCase);
+
+    // ─── Gate data (written by MachineAccountWorker) ────────────────────────
+
+    /// <summary>Save the faces of this PC's employees for the gate screen (gate account + SYSTEM only).</summary>
+    internal static void SaveFaces(string json)
+    {
+        Directory.CreateDirectory(DataDir);
+        try
+        {
+            if (File.Exists(FacesPath) && File.ReadAllText(FacesPath) == json) return; // unchanged
+        }
+        catch { /* rewrite */ }
+        var tmp = FacesPath + ".tmp";
+        File.WriteAllText(tmp, json);
+        File.Move(tmp, FacesPath, overwrite: true);
+        Protect(FacesPath, readerSid: GateSid());
+    }
+
+    // ─── Windows plumbing ───────────────────────────────────────────────────
+
+    private static HashSet<string> EmployeeUsers()
+    {
+        lock (Gate) return new HashSet<string>(_employeeUsers.Values, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string? GateSid()
+    {
+        try { return new NTAccount(Environment.MachineName, GateUser).Translate(typeof(SecurityIdentifier)).Value; }
+        catch { return null; }
+    }
+
+    private static string ReadOrCreateSecret()
+    {
+        Directory.CreateDirectory(DataDir);
+        if (File.Exists(SecretPath))
+        {
+            var s = File.ReadAllText(SecretPath).Trim();
+            if (s.Length >= 20) return s;
+        }
+        var pw = "Ag!" + Convert.ToBase64String(RandomNumberGenerator.GetBytes(18)).Replace('/', 'x').Replace('+', 'y');
+        File.WriteAllText(SecretPath, pw);
+        Protect(SecretPath, readerSid: null);
+        return pw;
+    }
+
+    private static void EnsureGateAccount()
+    {
+        var pw = ReadOrCreateSecret();
+        if (NetUserGetInfo(null, GateUser, 1, out var buf) == 0)
+        {
+            NetApiBufferFree(buf);
+            var p = new USER_INFO_1003 { usri1003_password = pw };
+            _ = NetUserSetInfo(null, GateUser, 1003, ref p, out _);
+            SetEnabled(GateUser, true);
+        }
+        else
+        {
+            var ui = new USER_INFO_1
+            {
+                usri1_name = GateUser,
+                usri1_password = pw,
+                usri1_priv = 1, // USER_PRIV_USER
+                usri1_comment = GateMarker,
+                usri1_flags = UF_SCRIPT | UF_DONT_EXPIRE_PASSWD | UF_PASSWD_CANT_CHANGE,
+            };
+            var rc = NetUserAdd(null, 1, ref ui, out _);
+            if (rc != 0) throw new InvalidOperationException($"could not create the {GateUser} account (error {rc})");
+        }
+        // Never shown as a tile on the Windows sign-in screen.
+        using (var hide = Registry.LocalMachine.CreateSubKey(HiddenUsersKey, writable: true))
+        {
+            if (hide.GetValue(GateUser) is not int h || h != 0)
+                hide.SetValue(GateUser, 0, RegistryValueKind.DWord);
+        }
+        EnsureDataDirAcl();
+    }
+
+    /// <summary>
+    /// The gate screen runs as AlphaGate and must read the face models + faces.json; the
+    /// parent Alpha folder may be SYSTEM-only. SYSTEM/Admins full, gate account read.
+    /// </summary>
+    private static void EnsureDataDirAcl()
+    {
+        var sid = GateSid();
+        if (sid == null) return;
+        try
+        {
+            Directory.CreateDirectory(ModelsDir);
+            var di = new DirectoryInfo(DataDir);
+            var sec = new DirectorySecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),
+                FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+            di.SetAccessControl(sec);
+
+            // The parent only needs "traverse" for the gate account to reach this folder.
+            var parent = di.Parent;
+            if (parent != null)
+            {
+                var psec = parent.GetAccessControl();
+                psec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),
+                    FileSystemRights.Traverse | FileSystemRights.ReadAttributes, InheritanceFlags.None,
+                    PropagationFlags.None, AccessControlType.Allow));
+                parent.SetAccessControl(psec);
+            }
+        }
+        catch { /* best effort */ }
+    }
+
+    /// <summary>
+    /// Gate profile (loaded while the gate is signed in): the camera screen is the shell, no
+    /// Task Manager / lock / password change. Returns true when something had to change.
+    /// </summary>
+    private static bool ConfigureGateProfile(string sid)
+    {
+        using var root = Registry.Users.OpenSubKey(sid, writable: true);
+        if (root == null) return false;
+        var exe = TrackerWatchdogWorker.ResolveClientExe();
+        if (exe == null) return false;
+        var shell = $"\"{exe}\" --face-gate";
+        var changed = false;
+
+        using (var wl = root.CreateSubKey(@"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", writable: true))
+        {
+            if (!string.Equals(wl.GetValue("Shell") as string, shell, StringComparison.OrdinalIgnoreCase))
+            {
+                wl.SetValue("Shell", shell, RegistryValueKind.String);
+                changed = true;
+            }
+        }
+        using (var pol = root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\System", writable: true))
+        {
+            foreach (var v in new[] { "DisableTaskMgr", "DisableLockWorkstation", "DisableChangePassword", "DisableRegistryTools" })
+            {
+                if (pol.GetValue(v) is not int x || x != 1)
+                {
+                    pol.SetValue(v, 1, RegistryValueKind.DWord);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static bool GateAppRunning(int session)
+    {
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(ServiceIdentity.ExecutableName))
+        {
+            using (p)
+            {
+                try
+                {
+                    if (p.SessionId == session) return true;
+                }
+                catch { /* gone */ }
+            }
+        }
+        return false;
+    }
+
+    private static void SetAutoLogon(string user, string password)
+    {
+        using var wl = Registry.LocalMachine.OpenSubKey(WinlogonKey, writable: true);
+        if (wl == null) return;
+        void Set(string name, string value)
+        {
+            if (!string.Equals(wl.GetValue(name) as string, value, StringComparison.Ordinal))
+                wl.SetValue(name, value, RegistryValueKind.String);
+        }
+        Set("DefaultUserName", user);
+        Set("DefaultDomainName", Environment.MachineName);
+        Set("DefaultPassword", password);
+        Set("AutoAdminLogon", "1");
+        Set("ForceAutoLogon", "1"); // also after a sign-out, not only at boot
+    }
+
+    private static void ClearAutoLogon()
+    {
+        using var wl = Registry.LocalMachine.OpenSubKey(WinlogonKey, writable: true);
+        if (wl == null) return;
+        if (wl.GetValue("AutoAdminLogon") as string != "0") wl.SetValue("AutoAdminLogon", "0", RegistryValueKind.String);
+        if (wl.GetValue("ForceAutoLogon") as string != "0") wl.SetValue("ForceAutoLogon", "0", RegistryValueKind.String);
+        wl.DeleteValue("DefaultPassword", throwOnMissingValue: false);
+    }
+
+    private static void TurnOff()
+    {
+        try { ClearAutoLogon(); } catch { /* best effort */ }
+        try { SetEnabled(GateUser, false); } catch { /* best effort */ }
+        // Employee accounts: MachineAccountWorker re-enables assigned ones on its next round.
+        try { if (File.Exists(FacesPath)) File.Delete(FacesPath); } catch { /* ignore */ }
+        try { if (File.Exists(MarkerPath)) File.Delete(MarkerPath); } catch { /* ignore */ }
+        try { if (File.Exists(SecretPath)) File.Delete(SecretPath); } catch { /* ignore */ }
+        lock (Gate)
+        {
+            _authorizedUser = null;
+            _adminWindowUntil = DateTimeOffset.MinValue;
+        }
+    }
+
+    private static void SetEnabled(string user, bool enabled)
+    {
+        if (NetUserGetInfo(null, user, 1, out var buf) != 0) return;
+        uint flags;
+        try { flags = Marshal.PtrToStructure<USER_INFO_1_FLAGS>(buf).flags; }
+        finally { NetApiBufferFree(buf); }
+        var disabled = (flags & UF_ACCOUNTDISABLE) != 0;
+        if (disabled == !enabled) return;
+        var f = new USER_INFO_1008 { usri1008_flags = enabled ? flags & ~UF_ACCOUNTDISABLE : flags | UF_ACCOUNTDISABLE };
+        _ = NetUserSetInfo(null, user, 1008, ref f, out _);
+    }
+
+    /// <summary>SYSTEM + Administrators full control; optionally one reader (the gate account).</summary>
+    private static void Protect(string path, string? readerSid)
+    {
+        try
+        {
+            var sec = new FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            if (readerSid != null)
+                sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(readerSid),
+                    FileSystemRights.Read, AccessControlType.Allow));
+            new FileInfo(path).SetAccessControl(sec);
+        }
+        catch { /* best effort */ }
+    }
+
+    // ─── P/Invoke ───────────────────────────────────────────────────────────
+
+    private const uint UF_SCRIPT = 0x0001;
+    private const uint UF_ACCOUNTDISABLE = 0x0002;
+    private const uint UF_PASSWD_CANT_CHANGE = 0x0040;
+    private const uint UF_DONT_EXPIRE_PASSWD = 0x10000;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct USER_INFO_1
+    {
+        public string usri1_name;
+        public string? usri1_password;
+        public uint usri1_password_age;
+        public uint usri1_priv;
+        public string? usri1_home_dir;
+        public string? usri1_comment;
+        public uint usri1_flags;
+        public string? usri1_script_path;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct USER_INFO_1_FLAGS
+    {
+        public IntPtr name;
+        public IntPtr password;
+        public uint password_age;
+        public uint priv;
+        public IntPtr home_dir;
+        public IntPtr comment;
+        public uint flags;
+        public IntPtr script_path;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct USER_INFO_1003 { public string usri1003_password; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct USER_INFO_1008 { public uint usri1008_flags; }
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserAdd(string? server, int level, ref USER_INFO_1 buf, out int parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserGetInfo(string? server, string user, int level, out IntPtr buf);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserSetInfo(string? server, string user, int level, ref USER_INFO_1003 buf, out int parmErr);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserSetInfo(string? server, string user, int level, ref USER_INFO_1008 buf, out int parmErr);
+
+    [DllImport("netapi32.dll")]
+    private static extern int NetApiBufferFree(IntPtr buf);
+}

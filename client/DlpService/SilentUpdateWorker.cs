@@ -693,6 +693,10 @@ public sealed class SilentUpdateWorker : BackgroundService
         var scriptPath = UpdatePaths.ApplyScriptPath;
         File.WriteAllText(scriptPath, sb.ToString());
 
+        // Face Gate PCs: cover the screen BEFORE the installer closes the face lock, so the
+        // employee's desktop is never open during the update.
+        UpdateCover.Show(procName, _log);
+
         // Detach so Inno can stop/delete this service without killing the helper.
         try
         {

@@ -44,8 +44,12 @@ public sealed class SgCaptureDetector : IDisposable
     private readonly double _cropExpand;
     private readonly int _cropSize;
 
-    public SgCaptureDetector(SgModelSet models, ScreenGuardOptions opt, SessionOptions ortOptions)
+    /// <summary>True when the phone models run on the graphics card (DirectML).</summary>
+    public bool OnGpu { get; }
+
+    public SgCaptureDetector(SgModelSet models, ScreenGuardOptions opt, SessionOptions ortOptions, bool onGpu = false)
     {
+        OnGpu = onGpu;
         _stage1 = new InferenceSession(models.Stage1, ortOptions);
         _pose = new InferenceSession(models.Pose, ortOptions);
         // COCO yolo11x only when the fallback is on (it is the largest model: ~230 MB RAM + ~1.7 s/frame on CPU).
@@ -284,19 +288,25 @@ public sealed class SgCaptureDetector : IDisposable
         var faces = new List<ScoredBox>();
         var mobiles = new List<ScoredBox>();
 
-        // Pose runs next to Stage 1 (separate sessions, read-only frame): same results, less waiting.
-        var poseTask = Task.Run(() => DetectPose(frame));
+        // Pose AND the COCO phone backup run next to Stage 1 (separate sessions, read-only frame):
+        // same detections, but the two big phone models no longer wait for each other — the phone
+        // check takes about as long as the slower model instead of both added up.
+        // On the graphics card the models run one after another (each takes a few ms and the
+        // card works on one at a time anyway); on the CPU they run side by side.
+        var poseTask = OnGpu ? Task.FromResult(DetectPose(frame)) : Task.Run(() => DetectPose(frame));
+        var cocoTask = UseFallback && _coco is not null
+            ? (OnGpu
+                ? Task.FromResult(DetectYolo(_coco, frame, _cocoConf, new[] { 67 }).Select(x => x.Box).ToList())
+                : Task.Run(() => DetectYolo(_coco, frame, _cocoConf, new[] { 67 }).Select(x => x.Box).ToList()))
+            : null;
         foreach (var (box, cls) in DetectYolo(_stage1, frame, _stage1Conf, new[] { 0, 1 }))
             (cls == 0 ? faces : mobiles).Add(box);
         var (persons, poseFaces) = poseTask.GetAwaiter().GetResult();
         if (UseFallback)
         {
             faces = SgGeometry.MergeUnique(faces, poseFaces, 0.25);
-            if (_coco is not null)
-            {
-                var cocoMobs = DetectYolo(_coco, frame, _cocoConf, new[] { 67 }).Select(x => x.Box);
-                mobiles = SgGeometry.MergeUnique(mobiles, cocoMobs, 0.35);
-            }
+            if (cocoTask is not null)
+                mobiles = SgGeometry.MergeUnique(mobiles, cocoTask.GetAwaiter().GetResult(), 0.35);
         }
 
         var allFaces = SgGeometry.MergeUnique(faces, yunetFaces.Select(f => f.Box), 0.25);

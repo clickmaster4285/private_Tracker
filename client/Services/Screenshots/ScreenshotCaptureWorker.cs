@@ -41,10 +41,17 @@ public sealed class ScreenshotCaptureWorker : BackgroundService
             return;
         }
 
+        // Screenshots off (Settings → Runtime Policies or env): wait instead of stopping for good,
+        // so switching them on in the web starts capture without restarting the tracker.
         if (!RuntimeFeatureFlags.Screenshots(_config))
         {
-            _logger.LogInformation("ScreenshotCaptureWorker: ALPHA_SCREENSHOT_ENABLED=false — parked");
-            return;
+            _logger.LogInformation("ScreenshotCaptureWorker: screenshots off — waiting for them to be switched on");
+            while (!RuntimeFeatureFlags.Screenshots(_config))
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken); }
+                catch (OperationCanceledException) { return; }
+            }
+            _logger.LogInformation("ScreenshotCaptureWorker: screenshots switched on");
         }
 
         if (!_capture.StreamAvailable)
@@ -75,7 +82,9 @@ public sealed class ScreenshotCaptureWorker : BackgroundService
                     continue;
                 }
 
-                await CaptureOnceAsync(stoppingToken).ConfigureAwait(false);
+                // Switched off in the web while running → stop capturing (no restart needed).
+                if (RuntimeFeatureFlags.Screenshots(_config))
+                    await CaptureOnceAsync(stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)

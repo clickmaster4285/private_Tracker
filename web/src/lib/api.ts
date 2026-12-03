@@ -448,10 +448,27 @@ export interface Machine {
   assignments: MachineAssignment[];
   hardware: MachineHardware;
   localAccounts: MachineLocalAccount[];
+  pcStatus: MachinePcStatus;
+  faceGate: boolean;
+  /** No face at the camera for this many seconds → face lock screen. 0 = off. */
+  awayLockSec: number;
+  /** Webcam runs whenever an employee is signed in, not only in their shift. */
+  webcamAlwaysOn: boolean;
   adminAccount: string;
   adminProtect: boolean;
   adminStatus: string;
   lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+}
+
+export interface MachinePcStatus {
+  userAtScreen?: string;
+  userAtScreenIsEmployee?: boolean;
+  trackers?: string[];
+  updateInProgress?: boolean;
+  lastAutoLogin?: string;
+  faceGate?: string;
+  /** Away lock's own status line from the tracker (e.g. "watching — employee at the PC"). */
+  awayLock?: string;
 }
 
 export interface MachineHardware {
@@ -539,6 +556,10 @@ export const machinesApi = {
   remove: (machineId: string) =>
     request<void>('/machines/' + machineId, { method: 'DELETE' }),
   eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
+  setFaceGate: (machineId: string, enabled: boolean) =>
+    request<{ enabled: boolean }>('/machines/' + machineId + '/face-gate', { method: 'PUT', body: { enabled } }),
+  setSettings: (machineId: string, settings: { awayLockSec?: number; webcamAlwaysOn?: boolean }) =>
+    request<{ ok: boolean }>('/machines/' + machineId + '/settings', { method: 'PUT', body: settings }),
   setAdmin: (machineId: string, account: string, protect: boolean) =>
     request<{ status: string }>('/machines/' + machineId + '/admin', { method: 'PUT', body: { account, protect } }),
   setPassword: (machineId: string, user: string, password: string) =>
@@ -614,6 +635,19 @@ export const employeesApi = {
   getFaceProfile: (id: string) =>
     request<FaceProfile>('/employees/' + id + '/face-profile'),
 
+  /** Face prints (embeddings) of the active profile: details + similarity, never the vectors. */
+  getFaceEmbeddings: (id: string) =>
+    request<FaceEmbeddingsSummary>('/employees/' + id + '/face-profile/embeddings'),
+  /** Change the pose label of one face print (the PCs re-download the prints). */
+  setFaceEmbeddingPose: (id: string, embeddingId: string, poseId: string) =>
+    request<{ status: string }>('/employees/' + id + '/face-profile/embeddings/' + embeddingId, {
+      method: 'PATCH',
+      body: { poseId },
+    }),
+  /** Delete one face print and its photo (refused for the last one). */
+  deleteFaceEmbedding: (id: string, embeddingId: string) =>
+    request<{ status: string }>('/employees/' + id + '/face-profile/embeddings/' + embeddingId, { method: 'DELETE' }),
+
   revokeFaceProfile: (id: string) =>
     request<{
       revoked: boolean;
@@ -684,6 +718,35 @@ export interface FaceEnrollmentCreateResponse {
 export interface FaceEnrollmentJobResponse {
   job: FaceEnrollmentJob;
   samples: FaceEnrollmentSample[];
+}
+
+export interface FaceEmbeddingView {
+  id: string;
+  sampleId: string;
+  poseId: string;
+  qualityScore: number;
+  modelId: string;
+  modelVersion: string;
+  embeddingDims: number;
+  createdAt: string;
+  /** Mean / lowest cosine similarity to the employee's other embeddings. */
+  avgSimilarity: number;
+  minSimilarity: number;
+}
+
+export interface FaceEmbeddingsSummary {
+  employeeId: string;
+  profileId: string;
+  profileStatus: string;
+  modelId: string;
+  embeddingDims: number;
+  count: number;
+  embeddings: FaceEmbeddingView[];
+  /** Pairwise cosine similarity matrix (rows/cols in `embeddings` order). */
+  similarity: number[][];
+  meanSimilarity: number;
+  minSimilarity: number;
+  maxSimilarity: number;
 }
 
 export interface FaceProfileSamplesResponse {
@@ -1911,7 +1974,7 @@ export interface ScreenGuardLock {
   unlockNote: string;
   hasSnapshot: boolean;
   hasScreen: boolean;
-  /** Why the PC locked: capture | multiple_persons | unknown_person. */
+  /** Why the PC locked: capture | multiple_persons | unknown_person | camera_blocked. */
   reason: string;
 }
 
@@ -3114,6 +3177,8 @@ export interface RuntimeSettings {
   logonHours: boolean;
   policyGate: boolean;
   dlpEnabled: boolean;
+  downloadBlock: boolean;
+  uploadBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

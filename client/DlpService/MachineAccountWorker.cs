@@ -41,6 +41,7 @@ public sealed class MachineAccountWorker : BackgroundService
     public MachineAccountWorker(DlpConfig cfg, IHttpClientFactory httpFactory, ILogger<MachineAccountWorker> logger)
     {
         _cfg = cfg;
+        _alertCfg = cfg; // security alerts from the pipe use the same PC token
         _httpFactory = httpFactory;
         _logger = logger;
     }
@@ -80,6 +81,20 @@ public sealed class MachineAccountWorker : BackgroundService
             fi.SetAccessControl(sec);
         }
         catch { /* best effort: DataDir is already locked down */ }
+    }
+
+    /// <summary>
+    /// This PC's own server URL + machine token for other workers (DLP policy pull). Null until
+    /// the PC is registered with the current server. Independent of who is signed in.
+    /// </summary>
+    internal static (string ServerUrl, string Token)? CurrentMachineAuth(DlpConfig cfg)
+    {
+        var a = LoadAuth(cfg);
+        if (a == null || string.IsNullOrWhiteSpace(a.Token) || string.IsNullOrWhiteSpace(a.ServerUrl)) return null;
+        var url = ServerUrl(cfg);
+        if (string.IsNullOrWhiteSpace(url) || !string.Equals(a.ServerUrl, url, StringComparison.OrdinalIgnoreCase))
+            return null; // registered with another server — MachineAccountWorker re-registers first
+        return (a.ServerUrl.TrimEnd('/'), a.Token);
     }
 
     private static string ServerUrl(DlpConfig cfg)
@@ -151,6 +166,21 @@ public sealed class MachineAccountWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// PC shutting down / restarting (users are already signed out by now): forget the last
+    /// signed-in user once more so the next boot shows the user list instead of signing the
+    /// last (passwordless) employee in automatically.
+    /// </summary>
+    public override Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try { FaceGate.OnShutdown(); } catch { /* best effort */ }
+            try { MachineInventory.ForgetLastSignedInUser(); } catch { /* best effort */ }
+        }
+        return base.StopAsync(cancellationToken);
+    }
+
     private void LogOnce(string msg)
     {
         if (_loggedOff) return;
@@ -204,9 +234,64 @@ public sealed class MachineAccountWorker : BackgroundService
         }
     }
 
+    // ─── Security alerts from the tracker (camera off, phone at the screen, …) ──────────
+
+    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt);
+
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<PendingAlert> PendingAlerts = new();
+    private static readonly HttpClient AlertHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly SemaphoreSlim AlertFlushGate = new(1, 1);
+    private static DlpConfig? _alertCfg;
+
+    /// <summary>
+    /// Pipe op "SecurityAlert" {type, severity, employeeId, detail}: queue it and send it now with
+    /// the PC's own token (POST /machines/self/alerts). Kept and retried on every sync while the
+    /// server is unreachable.
+    /// </summary>
+    internal static string QueueSecurityAlert(JsonElement root)
+    {
+        string Str(string name, int max) =>
+            root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                ? (v.GetString() ?? "").Trim() is var s && s.Length > max ? s[..max] : (v.GetString() ?? "").Trim()
+                : "";
+        var type = Str("type", 64);
+        if (type.Length == 0) return JsonSerializer.Serialize(new { ok = false, error = "type required" });
+        if (PendingAlerts.Count < 500)
+            PendingAlerts.Enqueue(new PendingAlert(type, Str("severity", 16), Str("employeeId", 50), Str("detail", 1000), DateTimeOffset.UtcNow));
+        _ = FlushAlertsAsync(CancellationToken.None);
+        return JsonSerializer.Serialize(new { ok = true, queued = true });
+    }
+
+    private static async Task FlushAlertsAsync(CancellationToken ct)
+    {
+        var cfg = _alertCfg;
+        if (cfg == null || PendingAlerts.IsEmpty) return;
+        if (!await AlertFlushGate.WaitAsync(0, ct)) return; // another flush is running
+        try
+        {
+            while (PendingAlerts.TryPeek(out var a))
+            {
+                if (CurrentMachineAuth(cfg) is not { } auth) return; // not registered yet: keep
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/alerts");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                req.Content = JsonContent.Create(new
+                {
+                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt,
+                });
+                using var resp = await AlertHttp.SendAsync(req, ct);
+                if (!resp.IsSuccessStatusCode && (int)resp.StatusCode >= 500) return; // server trouble: retry later
+                PendingAlerts.TryDequeue(out _); // sent (or rejected for good: 4xx)
+            }
+        }
+        catch { /* offline: retry on the next sync */ }
+        finally { AlertFlushGate.Release(); }
+    }
+
     /// <summary>One round: report → receive accounts/commands/admin → apply → report results.</summary>
     private async Task<bool> SyncAsync(MachineAuth auth, CancellationToken ct)
     {
+        _alertCfg = _cfg;
+        await FlushAlertsAsync(ct);
         var info = CollectInfo();
 
         // Hardware rarely changes (hourly); local accounts are sent whenever they differ.
@@ -219,6 +304,9 @@ public sealed class MachineAccountWorker : BackgroundService
         }
         var accountsJson = JsonSerializer.Serialize(MachineInventory.LocalAccounts(ManagedMarker));
         var sendAccounts = accountsJson != _lastAccountsJson;
+        // "Status on the PC" for the web: who is at the screen, where trackers run, last auto sign-in.
+        var statusJson = JsonSerializer.Serialize(MachineInventory.TrackerStatus(ServiceIdentity.ExecutableName, ManagedMarker));
+        var sendStatus = statusJson != _lastStatusJson;
 
         var resp = await PostSyncAsync(auth, new
         {
@@ -228,11 +316,13 @@ public sealed class MachineAccountWorker : BackgroundService
             commandResults = TakeResults(),
             hardware = hardwareJson is null ? null : JsonDocument.Parse(hardwareJson).RootElement as object,
             localAccounts = sendAccounts ? JsonDocument.Parse(accountsJson).RootElement as object : null,
+            pcStatus = sendStatus ? JsonDocument.Parse(statusJson).RootElement as object : null,
             adminStatus = _adminStatusToSend,
         }, ct);
         if (resp is null) return false;
         if (hardwareJson != null) _lastHardwareJson = hardwareJson;
         if (sendAccounts) _lastAccountsJson = accountsJson;
+        if (sendStatus) _lastStatusJson = statusJson;
         _adminStatusToSend = null;
 
         var changed = false;
@@ -249,8 +339,36 @@ public sealed class MachineAccountWorker : BackgroundService
         if (_signInListChanged)
         {
             _signInListChanged = false;
-            _logger.LogInformation("Sign-in screen: {Result}", MachineInventory.RefreshSignInScreen());
+            _logger.LogInformation("Sign-in screen: {Result}",
+                MachineInventory.ForgetLastSignedInUser() ?? "account list updates the next time the sign-in screen opens");
         }
+
+        // Face Gate: the camera decides which employee profile opens (web switch per PC).
+        var gateEmployees = (resp.Accounts ?? []).Where(a => a.Present)
+            .Select(a => (a.EmployeeId, a.WindowsUser.Trim())).ToList();
+        FaceGate.Apply(resp.FaceGate, gateEmployees, _logger);
+        SavePcSettings(resp.PcSettings);
+        // New DLP / runtime policy published on the web: the server wakes this PC's long-poll, so
+        // pull it now — also when nobody is signed in (no tracker socket to push "policy_changed"),
+        // instead of waiting for the slow policy poll.
+        if (resp.PolicyVersion > 0 && resp.PolicyVersion != _lastPolicyVersion)
+        {
+            if (_lastPolicyVersion != 0)
+            {
+                _logger.LogInformation("DLP policy v{Version} published — pulling now", resp.PolicyVersion);
+                DlpSignals.RequestPull();
+            }
+            _lastPolicyVersion = resp.PolicyVersion;
+        }
+        // Employee added / removed on this PC → fetch the faces now, not in up to 2 minutes.
+        var gateKey = string.Join("|", gateEmployees.Select(e => e.EmployeeId).OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+        if (gateKey != _gateEmployeesKey)
+        {
+            _gateEmployeesKey = gateKey;
+            _gateFacesAt = DateTimeOffset.MinValue;
+        }
+        if (FaceGate.Enabled)
+            await RefreshGateDataAsync(auth, ct);
 
         // 2. One-shot commands (administrator password from the web).
         foreach (var cmd in resp.Commands ?? [])
@@ -274,6 +392,13 @@ public sealed class MachineAccountWorker : BackgroundService
         var adminStatus = resp.Admin is { Protect: true, Account.Length: > 0 }
             ? MachineInventory.ProtectAdmin(resp.Admin.Account)
             : MachineInventory.UnprotectAll();
+        var repaired = MachineInventory.RepairBuiltinAdmin(resp.Admin?.Account);
+        if (repaired != null)
+        {
+            _logger.LogWarning("Managed admin: {Note}", repaired);
+            _lastAccountsJson = null; // resend the account list (Administrator now disabled)
+            changed = true;
+        }
         if (adminStatus != _lastAdminStatus)
         {
             _lastAdminStatus = adminStatus;
@@ -340,6 +465,77 @@ public sealed class MachineAccountWorker : BackgroundService
     private string? _lastAdminStatus;
     private string? _adminStatusToSend;
     private bool _signInListChanged;
+    private DateTimeOffset _gateFacesAt;
+    /// <summary>Last published DLP policy version seen in a sync (0 = not known yet).</summary>
+    private long _lastPolicyVersion;
+    private string _gateEmployeesKey = "";
+    private Task? _gateModelsTask;
+
+    /// <summary>
+    /// Face Gate data: faces of this PC's employees (every 2 min) and the face models
+    /// (downloaded once with the machine token — the gate has no employee login).
+    /// </summary>
+    private async Task RefreshGateDataAsync(MachineAuth auth, CancellationToken ct)
+    {
+        // Assignment changes refresh at once (above); this catches re-enrolled faces.
+        if (DateTimeOffset.UtcNow - _gateFacesAt > TimeSpan.FromMinutes(1))
+        {
+            try
+            {
+                var client = _httpFactory.CreateClient("dlp");
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{auth.ServerUrl}/api/v1/machines/self/gate-faces");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                using var resp = await client.SendAsync(req, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    FaceGate.SaveFaces(await resp.Content.ReadAsStringAsync(ct));
+                    _gateFacesAt = DateTimeOffset.UtcNow;
+                }
+                else
+                {
+                    _logger.LogWarning("Face Gate: could not load faces ({Code})", (int)resp.StatusCode);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Face Gate: loading faces failed");
+            }
+        }
+
+        if (_gateModelsTask is { IsCompleted: false }) return;
+        _gateModelsTask = Task.Run(async () =>
+        {
+            foreach (var (pkg, file) in new[] { ("det_10g", "det_10g.onnx"), ("w600k_r50", "w600k_r50.onnx") })
+            {
+                var path = Path.Combine(FaceGate.ModelsDir, file);
+                if (File.Exists(path) && new FileInfo(path).Length > 100_000) continue;
+                try
+                {
+                    Directory.CreateDirectory(FaceGate.ModelsDir);
+                    var client = _httpFactory.CreateClient("update-download");
+                    using var req = new HttpRequestMessage(HttpMethod.Get,
+                        $"{auth.ServerUrl}/api/v1/machines/self/face-models/packages/{pkg}");
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        _logger.LogWarning("Face Gate: model {Pkg} download failed ({Code})", pkg, (int)resp.StatusCode);
+                        continue;
+                    }
+                    var tmp = path + ".part";
+                    await using (var fs = File.Create(tmp))
+                        await resp.Content.CopyToAsync(fs, ct);
+                    File.Move(tmp, path, overwrite: true);
+                    _logger.LogInformation("Face Gate: downloaded face model {File}", file);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Face Gate: model {Pkg} download failed", pkg);
+                }
+            }
+        }, ct);
+    }
+    private string? _lastStatusJson;
 
     private void AddReport(AccountReport r)
     {
@@ -382,9 +578,13 @@ public sealed class MachineAccountWorker : BackgroundService
     internal static async Task<string> RequestLoginCodeAsync(
         DlpConfig cfg, IHttpClientFactory httpFactory, string windowsSid, CancellationToken ct)
     {
+        var who = SidToName(windowsSid);
         var auth = LoadAuth(cfg);
         if (auth == null)
+        {
+            NoteAutoLogin(who, "PC not registered with the server yet");
             return JsonSerializer.Serialize(new { ok = false, error = "pc_not_registered" });
+        }
         var client = httpFactory.CreateClient("dlp");
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/login-code")
         {
@@ -399,15 +599,51 @@ public sealed class MachineAccountWorker : BackgroundService
         {
             string msg = $"server_{(int)resp.StatusCode}";
             try { msg = JsonDocument.Parse(body).RootElement.GetProperty("message").GetString() ?? msg; } catch { }
+            NoteAutoLogin(who, msg);
             return JsonSerializer.Serialize(new { ok = false, error = msg, status = (int)resp.StatusCode });
         }
         using var doc = JsonDocument.Parse(body);
+        NoteAutoLogin(who, "sign-in code issued for " + doc.RootElement.GetProperty("employeeId").GetString());
         return JsonSerializer.Serialize(new
         {
             ok = true,
             employeeId = doc.RootElement.GetProperty("employeeId").GetString(),
             secretKey = doc.RootElement.GetProperty("secretKey").GetString(),
         });
+    }
+
+    /// <summary>Last automatic sign-in request (shown on the web under "Status on the PC").</summary>
+    internal static string LastAutoLogin { get; private set; } = "";
+
+    private static void NoteAutoLogin(string who, string result) =>
+        LastAutoLogin = $"{DateTimeOffset.Now:HH:mm:ss} {who}: {result}";
+
+    private static string SidToName(string sid)
+    {
+        try
+        {
+            var n = new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
+            return n[(n.LastIndexOf('\\') + 1)..];
+        }
+        catch { return sid; }
+    }
+
+    /// <summary>SID + Windows session of the process on the other end of the pipe.</summary>
+    internal static (string? Sid, int Session) PipeClient(System.IO.Pipes.NamedPipeServerStream pipe)
+    {
+        if (!OperatingSystem.IsWindows()) return (null, -1);
+        var sid = PipeClientSid(pipe);
+        var session = -1;
+        try
+        {
+            if (GetNamedPipeClientProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out var pid))
+            {
+                using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                session = p.SessionId;
+            }
+        }
+        catch { /* gone */ }
+        return (sid, session);
     }
 
     /// <summary>SID of the process on the other end of the pipe (from its own token — cannot be faked).</summary>
@@ -501,7 +737,7 @@ public sealed class MachineAccountWorker : BackgroundService
             {
                 if (existing.Value.comment?.StartsWith(ManagedMarker, StringComparison.Ordinal) != true)
                     return Fail(a, $"A Windows account named '{name}' already exists and was not created by Alpha");
-                if ((existing.Value.flags & UF_ACCOUNTDISABLE) != 0)
+                if ((existing.Value.flags & UF_ACCOUNTDISABLE) != 0 && !FaceGate.Enabled)
                 {
                     SetFlags(name, existing.Value.flags & ~UF_ACCOUNTDISABLE);
                     _logger.LogInformation("Re-enabled Windows account '{User}'", name);
@@ -597,7 +833,31 @@ public sealed class MachineAccountWorker : BackgroundService
     private sealed record ServerAccount(string EmployeeId, string Name, string WindowsUser, bool Present);
     private sealed record ServerCommand(string Id, string Kind, string User, string? Password);
     private sealed record AdminSetting(string Account, bool Protect);
-    private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin);
+    private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin, bool FaceGate = false, PcSettings? PcSettings = null, long PolicyVersion = 0);
+    private sealed record PcSettings(int AwayLockSec, bool WebcamAlwaysOn);
+
+    /// <summary>
+    /// Per-PC settings from the web (PC detail page) for the tracker in every session:
+    /// %ProgramData%\AlphaAITracker\dlp\pc_settings.json (next to client_flags.json).
+    /// </summary>
+    private void SavePcSettings(PcSettings? s)
+    {
+        if (s == null) return;
+        try
+        {
+            var path = Path.Combine(DlpDataPaths.DlpRoot, "pc_settings.json");
+            var json = System.Text.Json.JsonSerializer.Serialize(new { awayLockSec = s.AwayLockSec, webcamAlwaysOn = s.WebcamAlwaysOn });
+            if (File.Exists(path) && File.ReadAllText(path) == json) return;
+            Directory.CreateDirectory(DlpDataPaths.DlpRoot);
+            File.WriteAllText(path + ".tmp", json);
+            File.Move(path + ".tmp", path, overwrite: true);
+            _logger.LogInformation("PC settings from the web: away lock {Sec}s, webcam 24/7 {Always}", s.AwayLockSec, s.WebcamAlwaysOn);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not save the PC settings");
+        }
+    }
     private sealed record CommandResult(string id, string status, string error);
     private sealed record AccountReport(string employeeId, string windowsUser, string windowsSid, string status, string error);
 

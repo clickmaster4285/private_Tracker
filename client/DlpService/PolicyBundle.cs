@@ -58,6 +58,9 @@ internal sealed class ClientFlags
     // did not send it → keep the local service.env value (older servers never send these).
     public bool? WebBlock { get; init; }
     public bool? PortBlock { get; init; }
+    /// <summary>Runtime Policies browser download / upload switches (null = older server → DLP Rules).</summary>
+    public bool? DownloadBlock { get; init; }
+    public bool? UploadBlock { get; init; }
     public bool? DeleteBlock { get; init; }
     public bool? StartupBlock { get; init; }
     public bool? SingleSession { get; init; }
@@ -250,6 +253,8 @@ internal static class PolicyBundleParser
             DlpEnabled = Flag(cf, "dlpEnabled"),
             WebBlock = Optional(cf, "webBlock"),
             PortBlock = Optional(cf, "portBlock"),
+            DownloadBlock = Optional(cf, "downloadBlock"),
+            UploadBlock = Optional(cf, "uploadBlock"),
             DeleteBlock = Optional(cf, "deleteBlock"),
             StartupBlock = Optional(cf, "startupBlock"),
             SingleSession = Optional(cf, "singleSession"),

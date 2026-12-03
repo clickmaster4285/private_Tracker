@@ -278,6 +278,32 @@ internal static class SessionGuardEnforcer
         return n;
     }
 
+    /// <summary>
+    /// One user per PC: sign out every OTHER signed-in session (switched-away, locked,
+    /// disconnected) at once, keeping only <paramref name="keepSessionId"/> — the person at
+    /// the screen. Returns "DOMAIN\user#id" of each session signed out.
+    /// </summary>
+    internal static List<string> LogoffAllExcept(int keepSessionId)
+    {
+        var done = new List<string>();
+        if (!OperatingSystem.IsWindows() || keepSessionId < 0) return done;
+        foreach (var s in Enumerate())
+        {
+            if (s.Id == keepSessionId || s.Id == 0 || s.User.Length == 0) continue;
+            if (WTSLogoffSession(IntPtr.Zero, s.Id, false))
+                done.Add($"{s.Domain}\\{s.User}#{s.Id}");
+        }
+        return done;
+    }
+
+    /// <summary>Every signed-in Windows session (active, locked or switched-away).</summary>
+    internal static List<SessionInfo> SignedInSessions() =>
+        OperatingSystem.IsWindows() ? Enumerate().Where(s => s.Id != 0 && s.User.Length > 0).ToList() : [];
+
+    /// <summary>Sign out one session by id. True when Windows accepted it.</summary>
+    internal static bool LogoffSession(int sessionId) =>
+        OperatingSystem.IsWindows() && sessionId > 0 && WTSLogoffSession(IntPtr.Zero, sessionId, false);
+
     private static List<SessionInfo> Enumerate()
     {
         var list = new List<SessionInfo>();
