@@ -335,6 +335,10 @@ public sealed class EnforceWorker : BackgroundService
 
         _drives.SetUsbBlocked(wantUsbBlock);
 
+        // File transfer first: a few registry values, independent of every other layer. After the
+        // slow layers (lockdown clear = hundreds of firewall rules), a failure there would also
+        // skip it for the whole pass — an administrator then kept the download/upload block.
+        await ApplyFileTransferAsync(bundle, version, ct);
         await ApplyUsbAsync(bundle, version, wantUsbBlock, ct);
         // Lockdown (allow-world) first; explicit web-block domains below still apply inside it.
         await ApplyLockdownAsync(bundle, ct);
@@ -347,7 +351,6 @@ public sealed class EnforceWorker : BackgroundService
         }
         await ApplyAppLockdownAsync(bundle, ct);
         await ApplyDeleteBlockAsync(bundle, ct);
-        await ApplyFileTransferAsync(bundle, version, ct);
         await ApplyStartupAppsAsync(bundle, ct);
         await ApplySessionGuardAsync(ct);
         await ApplyWebAsync(bundle, version, wantDomains, webFp, ct);

@@ -3,6 +3,15 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-04: **Admin kept the browser download / upload block (DlpService).** The service did
+>   clear `DownloadRestrictions` / `AllowFileSelectionDialogs` for an administrator, but (1) only
+>   near the END of the enforce pass, after the slow firewall / AppLocker clear (a failure there
+>   skipped it entirely), and (2) Chrome / Edge read HKLM policy at start and then only on a Group
+>   Policy notification or every ~15 min — a browser opened in that gap kept the block. Now the
+>   file-transfer layer runs FIRST in the pass, `AdminConsoleWatcher` clears it at once on admin
+>   sign-in, and every change calls `RefreshPolicyEx(machine, 0)` so open browsers reload policy
+>   immediately (also makes the block come back at once for a standard user). Rebuild Windows Setup.
+>
 > - 2026-12-04: **Admin sign-in opens the internet at once; standard sign-in forces every policy
 >   back (0.0.18, DlpService).** Lab PC on 0.0.17 stayed without internet for the admin although
 >   apps / USB were open: `LockdownNetworkEnforcer.Clear` skipped the reset when the full ActiveStore

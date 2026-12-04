@@ -97,6 +97,11 @@ public sealed class AdminConsoleWatcher : BackgroundService
                         // while, and an administrator must never sit there without a connection.
                         var r = await Task.Run(LockdownNetworkEnforcer.EnsureOutboundAllowed, ct);
                         _log.LogWarning("Administrator sign-in: firewall outbound → {Result}", r);
+                        // Browser download / upload block next, also at once: the enforce pass
+                        // clears it only after the (slow) firewall + AppLocker clear, so a browser
+                        // the administrator opened in the meantime started with the block on.
+                        var ft = await Task.Run(FileTransferEnforcer.Clear, ct);
+                        _log.LogWarning("Administrator sign-in: browser download/upload block → {Result}", ft.Detail);
                     }
                     else
                     {

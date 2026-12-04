@@ -75,9 +75,28 @@ internal static class FileTransferEnforcer
             var detail = $"download={(blockDownload ? "block" : "allow")} upload={(blockUpload ? "block" : "allow")} written={written}";
             if (errors.Count > 0)
                 detail += " err=" + string.Join(",", errors.Take(4));
+            // Chrome / Edge read HKLM policy at start and then only on a Group Policy
+            // notification (or every ~15 min). Without this, a browser that is already open
+            // keeps the old download / upload block (or the old "allowed") for up to 15 minutes.
+            if (written > 0)
+                detail += NotifyBrowsers() ? " gp_notify=ok" : " gp_notify=failed";
             return new Result(written > 0, errors.Count == 0, detail, writtenNames);
         }
     }
+
+    /// <summary>
+    /// Tells Windows that machine policy changed. Chromium browsers listen for this
+    /// (RegisterGPNotification) and reload their policies at once. No RP_FORCE: nothing
+    /// else is re-applied, only the "policy applied" event is raised.
+    /// </summary>
+    private static bool NotifyBrowsers()
+    {
+        try { return RefreshPolicyEx(true, 0); }
+        catch { return false; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("userenv.dll", SetLastError = true)]
+    private static extern bool RefreshPolicyEx(bool bMachine, uint dwOptions);
 
     public static Result Clear() => Apply(blockDownload: false, blockUpload: false);
 
