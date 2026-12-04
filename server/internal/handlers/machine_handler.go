@@ -597,6 +597,45 @@ func (h *MachineHandler) Uninstall(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
 }
 
+// LocalUninstalled handles POST /api/v1/machines/self/uninstalled {by, how} (machine token).
+// A Windows administrator removed the tracker on the PC itself (Control Panel). Recorded as a
+// finished "uninstall" command (target_user = who did it) so the PC page shows "Removed on the
+// PC by …", plus a live alert. The PC sends it just before its service is deleted.
+func (h *MachineHandler) LocalUninstalled(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Get("machineUuid").(string)
+	var req struct {
+		By  string `json:"by"`
+		How string `json:"how"`
+	}
+	_ = c.Bind(&req)
+	by := strings.TrimSpace(req.By)
+	if by == "" {
+		by = "an administrator"
+	}
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_commands (machine_uuid, kind, target_user, status)
+		VALUES ($1, 'uninstall', $2, 'applied')`, mid, clip("local:"+by, 120)); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to record the uninstall: "+err.Error())
+	}
+	// Any web "Remove tracker" still waiting is done too.
+	_, _ = h.pool.Exec(ctx, `UPDATE machine_commands SET status='applied', updated_at=NOW()
+		WHERE machine_uuid=$1 AND kind='uninstall' AND status IN ('pending','sent')`, mid)
+
+	_, deviceMachineID, regMachineID := h.currentDevice(ctx, mid)
+	machineID := deviceMachineID
+	if machineID == "" {
+		machineID = regMachineID
+	}
+	var host string
+	_ = h.pool.QueryRow(ctx, `SELECT hostname FROM machines WHERE id=$1`, mid).Scan(&host)
+	_, _ = h.pool.Exec(ctx, `
+		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
+		VALUES (gen_random_uuid(), '', $1, 'tracker_uninstalled', 'high', 'alerted', NOW(), 'open', $2)`,
+		machineID, clip(fmt.Sprintf("The tracker was uninstalled on %s by Windows administrator '%s' (Control Panel). Monitoring of this PC has stopped.", host, by), 1000))
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
+}
+
 // LoginCode handles POST /api/v1/machines/self/login-code {windowsSid}. Only the
 // DlpService calls it, after reading the SID from the pipe caller's own process token.
 func (h *MachineHandler) LoginCode(c echo.Context) error {
@@ -688,14 +727,14 @@ func (h *MachineHandler) List(c echo.Context) error {
 	}
 
 	urows, err := h.pool.Query(ctx, `
-		SELECT DISTINCT ON (machine_uuid) machine_uuid::text, status, error, updated_at
+		SELECT DISTINCT ON (machine_uuid) machine_uuid::text, target_user, status, error, updated_at
 		FROM machine_commands WHERE kind = 'uninstall'
 		ORDER BY machine_uuid, created_at DESC`)
 	if err == nil {
 		for urows.Next() {
 			var umid string
 			var us machinePasswordStatus
-			if urows.Scan(&umid, &us.Status, &us.Error, &us.UpdatedAt) == nil {
+			if urows.Scan(&umid, &us.User, &us.Status, &us.Error, &us.UpdatedAt) == nil {
 				if m := byID[umid]; m != nil {
 					cp := us
 					m.LastUninstall = &cp

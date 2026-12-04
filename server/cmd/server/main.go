@@ -482,6 +482,7 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
+	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled) // admin removed it via Control Panel
 	machineSelf.POST("/alerts", machineHandler.SecurityAlert) // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).

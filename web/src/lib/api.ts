@@ -459,7 +459,8 @@ export interface Machine {
   adminStatus: string;
   lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
   /** Latest "Remove tracker" request for this PC. */
-  lastUninstall?: { status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+  /** user = 'local:<Windows account>' when an administrator removed it on the PC (Control Panel). */
+  lastUninstall?: { user?: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
 }
 
 export interface MachinePcStatus {
@@ -588,11 +589,6 @@ export const employeesApi = {
     request<EmployeeDetail>('/employees/' + id + '/detail', {
       params: deviceId ? { deviceId } : undefined,
     }),
-
-  // "Remove current device": revoke every active device, close open sessions/items and
-  // flip the employee to untracked. History is kept; the next login starts tracking again.
-  removeDevice: (id: string) =>
-    request<RemoveEmployeeDeviceResponse>('/employees/' + id + '/devices/remove', { method: 'POST' }),
 
   // Temporarily pause DLP lockdown on one machine (default server-side duration when omitted).
   pauseLockdown: (employeeUuid: string, machineId: string, minutes?: number) =>
@@ -2543,17 +2539,6 @@ export const dlpApi = {
         request<void>(`/dlp/lockdown/apps/${id}`, { method: 'DELETE' }),
     },
   },
-
-  issueRemovalCode: (data: {
-    machineId: string;
-    employeeId: string;
-    purpose?: 'stop' | 'uninstall' | 'both';
-    ttlMinutes?: number;
-  }) =>
-    request<IssueRemovalCodeResponse>('/devices/removal-code', {
-      method: 'POST',
-      body: data,
-    }),
 
   rules: {
     list: () => request<{ rules: DlpRule[]; total: number }>('/dlp/rules'),

@@ -169,7 +169,9 @@ export default function PcDetailPage() {
           {m.lastUninstall.status === 'pending' &&
             (m.online ? 'waiting for the PC to pick it up…' : 'the PC is offline — it runs as soon as it comes online.')}
           {m.lastUninstall.status === 'sent' && 'the PC received it and is removing the tracker…'}
-          {m.lastUninstall.status === 'applied' &&
+          {m.lastUninstall.status === 'applied' && m.lastUninstall.user?.startsWith('local:') &&
+            `uninstalled on the PC by Windows administrator "${m.lastUninstall.user.slice(6)}" (Control Panel) on ${new Date(m.lastUninstall.updatedAt).toLocaleString()}. Monitoring of this PC has stopped — use Forget PC to remove it from this list, or install the tracker again to track it.`}
+          {m.lastUninstall.status === 'applied' && !m.lastUninstall.user?.startsWith('local:') &&
             'all policies were cleared and the uninstaller started. The PC drops off this list once the tracker is gone (use Forget PC to remove it now).'}
           {m.lastUninstall.status === 'failed' && `failed — ${m.lastUninstall.error || 'unknown error'}`}
         </div>

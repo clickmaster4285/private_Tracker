@@ -4,12 +4,11 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
-import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, MonitorOff, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, Terminal, ShieldOff, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
+import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
-import { employeesApi, departmentsApi, usersApi, shiftsApi, dlpApi, type Employee, type CreateEmployeePayload, type UpdateEmployeePayload, type ImportEmployeeRow, type ImportEmployeesResponse, type Shift, type RemoveEmployeeDeviceResponse, type IssueRemovalCodeResponse, type EmployeeDevice } from '@/lib/api';
-import { removeAccountCommands, protectedUninstallCommands } from '@/lib/client-commands';
+import { employeesApi, departmentsApi, usersApi, shiftsApi, type Employee, type CreateEmployeePayload, type UpdateEmployeePayload, type ImportEmployeeRow, type ImportEmployeesResponse, type Shift } from '@/lib/api';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { EnrollFaceDialog } from '@/components/employees/EnrollFaceDialog';
 import { GiveExtraTimeDialog } from '@/components/employees/GiveExtraTimeDialog';
@@ -86,29 +85,15 @@ function UsersListInner() {
   const [showEnrollFace, setShowEnrollFace] = useState<Employee | null>(null);
   const [showExtraTime, setShowExtraTime] = useState<Employee | null>(null);
   const [showDeleteFace, setShowDeleteFace] = useState<Employee | null>(null);
-  const [showRemove, setShowRemove] = useState<Employee | null>(null);
   const [secretValue, setSecretValue] = useState('');
   const [copied, setCopied] = useState(false);
-  // Which OS command row was last copied — the modal shows Linux and Windows side by side.
-  const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
-  // Result of the last "Remove Current Device" in the open modal. While set, the
-  // modal switches to its post-removal state, which is where the operator gets the
-  // plain `--remove-account` command to finish the handover on that machine.
-  const [removeResult, setRemoveResult] = useState<RemoveEmployeeDeviceResponse | null>(null);
   const [importResult, setImportResult] = useState<ImportEmployeesResponse | null>(null);
-  const [showRemovalCode, setShowRemovalCode] = useState<Employee | null>(null);
-  const [removalDevices, setRemovalDevices] = useState<EmployeeDevice[]>([]);
-  const [removalMachineId, setRemovalMachineId] = useState('');
-  const [removalIssued, setRemovalIssued] = useState<IssueRemovalCodeResponse | null>(null);
-  const [removalLoading, setRemovalLoading] = useState(false);
   // Pause lockdown dialog: resolves the employee's active machine from detail, then POSTs.
   const [showPause, setShowPause] = useState<Employee | null>(null);
   const [pauseMachineId, setPauseMachineId] = useState('');
   const [pauseMinutes, setPauseMinutes] = useState(60);
   const [pauseLoading, setPauseLoading] = useState(false);
   const [pauseSubmitting, setPauseSubmitting] = useState(false);
-  // Which OS protected-uninstall command was last copied (Linux | Windows).
-  const [copiedRemovalCmd, setCopiedRemovalCmd] = useState<string | null>(null);
   // Form state
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
@@ -263,32 +248,6 @@ function UsersListInner() {
     },
     onError: (err: Error) => {
       toast.error('Failed to delete face data', { description: err.message });
-    },
-  });
-
-  // "Remove current device": revoke the employee's devices, freeze every open
-  // session/item and flip the employee to untracked. Nothing is deleted — the old
-  // machine stays visible as history under Device Specs — and the row switches back
-  // to "Generate Login Secret" so a new machine can be onboarded.
-  //
-  // The dialog deliberately STAYS OPEN on success: revoking the device is only the
-  // server half of a handover, and the post-removal state is where the admin gets the
-  // `--remove-account` client command for that machine. (The menu item that opens this
-  // modal disappears once the employee is untracked, so the command would otherwise
-  // become unreachable.)
-  const removeDeviceMutation = useMutation({
-    mutationFn: (id: string) => employeesApi.removeDevice(id),
-    onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ['employees'] });
-      queryClient.invalidateQueries({ queryKey: ['employee-detail'] });
-      setRemoveResult(data);
-      toast.success('Device removed', {
-        description: `${data.revokedDevices} device${data.revokedDevices === 1 ? '' : 's'} revoked · ${data.closedSessions} session${data.closedSessions === 1 ? '' : 's'} closed. The employee is now untracked.`,
-        duration: 9000,
-      });
-    },
-    onError: (err: Error) => {
-      toast.error('Failed to remove device', { description: err.message });
     },
   });
 
@@ -464,63 +423,6 @@ function UsersListInner() {
       toast.error('Copy failed', { description: 'Your browser blocked clipboard access. Copy the secret manually.' });
     }
   };
-
-  // Copies one of the `--remove-account` client commands shown in the Remove Device
-  // modal (Linux + Windows variants, see lib/client-commands.ts).
-  const handleCopyCommand = async (os: string, command: string) => {
-    const ok = await copyToClipboard(command);
-    if (ok) {
-      setCopiedCommand(os);
-      setTimeout(() => setCopiedCommand(null), 2000);
-    } else {
-      toast.error('Copy failed', { description: 'Your browser blocked clipboard access. Copy the command manually.' });
-    }
-  };
-
-  /**
-   * Plain `--remove-account` commands for the Remove Device modal (no --code).
-   * Fixed machines need Issue Removal Code separately. This modal is the only place
-   * the admin can copy the command after revoke — the row menu item disappears once
-   * the employee becomes untracked.
-   */
-  const renderRemoveAccountCommands = () => (
-    <div className="border border-border rounded-xl overflow-hidden">
-      <div className="px-3 py-2 bg-muted/40 border-b border-border flex items-center gap-2">
-        <Terminal className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-        <p className="text-xs font-semibold text-foreground">Remove the account on that machine</p>
-      </div>
-      <div className="p-3 space-y-2.5">
-        {removeAccountCommands().map(({ os, shell, command }) => (
-          <div key={os} className="space-y-1">
-            <div className="flex items-baseline gap-2">
-              <p className="text-[11px] uppercase tracking-wide text-muted-foreground font-semibold">{os}</p>
-              <p className="text-[10px] text-muted-foreground/70">{shell}</p>
-            </div>
-            <div className="bg-background border border-border rounded-lg p-1.5 flex items-center gap-1.5">
-              <code className="flex-1 text-[11px] font-mono text-foreground select-all px-2 py-1.5 break-all">{command}</code>
-              <button
-                onClick={() => handleCopyCommand(os, command)}
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors shrink-0 ${
-                  copiedCommand === os
-                    ? 'bg-success/15 text-success'
-                    : 'bg-primary text-primary-foreground hover:opacity-90'
-                }`}
-              >
-                {copiedCommand === os ? (
-                  <><Check className="w-3 h-3" /> Copied</>
-                ) : (
-                  <><Copy className="w-3 h-3" /> Copy</>
-                )}
-              </button>
-            </div>
-          </div>
-        ))}
-        <p className="text-[11px] text-muted-foreground">
-          Syncs unsynced rows when online, then wipes the local DB and returns to sign-in. Offline: wipes immediately.
-        </p>
-      </div>
-    </div>
-  );
 
   // ── Loading state ──
   if (employeesLoading && !employeesData) {
@@ -804,41 +706,6 @@ function UsersListInner() {
                           <>
                             <DropdownMenuItem
                               onSelect={() => {
-                                setRemoveResult(null);
-                                setCopiedCommand(null);
-                                setShowRemove(emp);
-                              }}
-                              className="cursor-pointer gap-2.5 px-2.5 py-2 text-warning focus:text-warning focus:bg-warning/10"
-                            >
-                              <MonitorOff className="w-4 h-4" />
-                              Remove Current Device
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onSelect={() => {
-                                setRemovalIssued(null);
-                                setCopiedRemovalCmd(null);
-                                setRemovalMachineId('');
-                                setRemovalDevices([]);
-                                setShowRemovalCode(emp);
-                                setRemovalLoading(true);
-                                employeesApi.detail(emp.id)
-                                  .then((d) => {
-                                    const devices = (d.devices ?? []).filter((x) => x.status === 'active' || !x.revokedAt);
-                                    const list = devices.length > 0 ? devices : (d.devices ?? []);
-                                    setRemovalDevices(list);
-                                    const preferred = list.find((x) => x.status === 'active') ?? list[0];
-                                    if (preferred?.machineId) setRemovalMachineId(preferred.machineId);
-                                  })
-                                  .catch(() => toast.error('Could not load devices for this employee'))
-                                  .finally(() => setRemovalLoading(false));
-                              }}
-                              className="cursor-pointer gap-2.5 px-2.5 py-2"
-                            >
-                              <ShieldOff className="w-4 h-4 text-muted-foreground" />
-                              Issue Removal Code
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onSelect={() => {
                                 setPauseMachineId('');
                                 setPauseMinutes(60);
                                 setShowPause(emp);
@@ -997,303 +864,6 @@ function UsersListInner() {
             >
               {updateMutation.isPending ? 'Saving...' : 'Save Changes'}
             </button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Remove Current Device — confirmation, then plain --remove-account handover */}
-      <Dialog
-        open={showRemove !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setShowRemove(null);
-            setRemoveResult(null);
-            setCopiedCommand(null);
-          }
-        }}
-      >
-        <DialogContent className="bg-card sm:max-w-[560px]">
-          <DialogHeader>
-            <DialogTitle className="font-display">
-              {removeResult ? 'Device Removed' : 'Remove Current Device'}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 mt-2">
-            {showRemove && (
-              <div className="flex items-center gap-3 bg-background border border-border rounded-xl p-3.5">
-                <div
-                  className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-bold text-primary-foreground shrink-0"
-                  style={{ backgroundColor: showRemove.avatarColor || '#7C3AED' }}
-                >
-                  {showRemove.avatar || showRemove.name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2)}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-foreground truncate">{showRemove.name}</p>
-                  <p className="text-xs text-muted-foreground truncate">{showRemove.email}</p>
-                </div>
-                <div className="text-right shrink-0">
-                  <p className="text-[11px] uppercase tracking-wide text-muted-foreground font-medium">Employee ID</p>
-                  <p className="text-sm font-mono font-medium text-foreground">{showRemove.employeeId}</p>
-                </div>
-              </div>
-            )}
-
-            {removeResult ? (
-              <>
-                <div className="flex items-start gap-2.5 bg-success/10 border border-success/30 rounded-xl p-3">
-                  <Check className="w-4 h-4 text-success mt-0.5 shrink-0" />
-                  <div className="text-xs text-foreground space-y-1.5">
-                    <p>
-                      <span className="font-semibold">{removeResult.revokedDevices}</span> device
-                      {removeResult.revokedDevices === 1 ? '' : 's'} revoked ·{' '}
-                      <span className="font-semibold">{removeResult.closedSessions}</span> session
-                      {removeResult.closedSessions === 1 ? '' : 's'} closed ·{' '}
-                      <span className="font-semibold">{removeResult.closedItems}</span> activity item
-                      {removeResult.closedItems === 1 ? '' : 's'} closed.
-                    </p>
-                    <p className="text-muted-foreground">
-                      The employee is now <span className="font-semibold text-foreground">Untracked</span>. Device Specs
-                      and all history stay available.
-                    </p>
-                  </div>
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  To finish the handover, run this on that machine to wipe the local account:
-                </p>
-                {renderRemoveAccountCommands()}
-
-                <p className="text-xs text-muted-foreground">
-                  On the replacement machine, <span className="font-semibold text-foreground">Generate Login Secret</span>{' '}
-                  (row menu) lets the employee sign in and tracking resumes.
-                </p>
-              </>
-            ) : (
-              <>
-                <div className="flex items-start gap-2.5 bg-warning/10 border border-warning/30 rounded-xl p-3">
-                  <AlertTriangle className="w-4 h-4 text-warning mt-0.5 shrink-0" />
-                  <div className="text-xs text-foreground space-y-1.5">
-                    <p>This detaches the machine the employee is currently tracked on:</p>
-                    <ul className="list-disc pl-4 space-y-1 text-muted-foreground">
-                      <li>The device registration is revoked — that machine can no longer sync.</li>
-                      <li>Every running session and activity item is closed and the employee becomes <span className="font-semibold text-foreground">Untracked</span>.</li>
-                      <li>Nothing is deleted. Device Specs and all history stay available.</li>
-                    </ul>
-                    <p className="pt-1">Afterwards, <span className="font-semibold">Generate Login Secret</span> lets them sign in on the replacement machine and tracking resumes.</p>
-                  </div>
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  After remove, you will also need this command on the machine:
-                </p>
-                {renderRemoveAccountCommands()}
-              </>
-            )}
-
-            {removeResult ? (
-              <button
-                onClick={() => {
-                  setShowRemove(null);
-                  setRemoveResult(null);
-                  setCopiedCommand(null);
-                }}
-                className="w-full border border-border text-foreground py-2.5 rounded-lg text-sm font-medium hover:bg-muted transition-colors"
-              >
-                Close
-              </button>
-            ) : (
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setShowRemove(null)}
-                  disabled={removeDeviceMutation.isPending}
-                  className="flex-1 border border-border text-foreground py-2.5 rounded-lg text-sm font-medium hover:bg-muted transition-colors disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => showRemove && removeDeviceMutation.mutate(showRemove.id)}
-                  disabled={removeDeviceMutation.isPending}
-                  className="flex-1 bg-destructive text-destructive-foreground py-2.5 rounded-lg text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50 flex items-center justify-center gap-2"
-                >
-                  {removeDeviceMutation.isPending ? (
-                    <><Loader2 className="w-4 h-4 animate-spin" /> Removing…</>
-                  ) : (
-                    <><MonitorOff className="w-4 h-4" /> Remove Device</>
-                  )}
-                </button>
-              </div>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Issue Removal Code — one-time code for --protected-uninstall (Linux + Windows) */}
-      <Dialog
-        open={showRemovalCode !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setShowRemovalCode(null);
-            setRemovalIssued(null);
-            setRemovalDevices([]);
-            setRemovalMachineId('');
-            setCopiedRemovalCmd(null);
-          }
-        }}
-      >
-        <DialogContent className="bg-card sm:max-w-[560px]">
-          <DialogHeader>
-            <DialogTitle className="font-display">
-              {removalIssued ? 'Removal Code Issued' : 'Issue Removal Code'}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="space-y-4 mt-2">
-            {showRemovalCode && (
-              <div className="flex items-center gap-3 bg-background border border-border rounded-xl p-3.5">
-                <div
-                  className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-bold text-primary-foreground shrink-0"
-                  style={{ backgroundColor: showRemovalCode.avatarColor || '#7C3AED' }}
-                >
-                  {showRemovalCode.avatar || showRemovalCode.name.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2)}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-foreground truncate">{showRemovalCode.name}</p>
-                  <p className="text-xs text-muted-foreground truncate">{showRemovalCode.employeeId}</p>
-                </div>
-              </div>
-            )}
-
-            {removalIssued ? (
-              <>
-                <div className="flex items-start gap-2.5 bg-warning/10 border border-warning/30 rounded-xl p-3">
-                  <AlertTriangle className="w-4 h-4 text-warning mt-0.5 shrink-0" />
-                  <p className="text-xs text-foreground">
-                    This code is shown <span className="font-semibold">once</span>, expires{' '}
-                    <span className="font-mono">{new Date(removalIssued.expiresAt).toLocaleString()}</span>, and
-                    authorizes protected uninstall on that machine.
-                  </p>
-                </div>
-                <div className="bg-background border border-border rounded-xl p-1.5 flex items-center gap-1.5">
-                  <code className="flex-1 text-sm font-mono font-bold text-foreground select-all px-2.5 py-2 break-all">
-                    {removalIssued.code}
-                  </code>
-                  <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(removalIssued.code);
-                      toast.success('Code copied');
-                    }}
-                    className="px-3 py-2 rounded-lg text-xs font-semibold bg-primary text-primary-foreground shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-                <div className="border border-border rounded-xl overflow-hidden">
-                  <div className="px-3 py-2 bg-muted/40 border-b border-border flex items-center gap-2">
-                    <Terminal className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                    <p className="text-xs font-semibold text-foreground">Run on the employee machine</p>
-                  </div>
-                  <div className="p-3 space-y-2.5">
-                    {protectedUninstallCommands(removalIssued.code).map(({ os, shell, command }) => (
-                      <div key={os} className="space-y-1">
-                        <div className="flex items-baseline gap-2">
-                          <p className="text-[11px] uppercase tracking-wide text-muted-foreground font-semibold">{os}</p>
-                          <p className="text-[10px] text-muted-foreground/70">{shell}</p>
-                        </div>
-                        <div className="bg-background border border-border rounded-lg p-1.5 flex items-start gap-1.5">
-                          <code className="flex-1 text-[11px] font-mono text-foreground select-all px-2 py-1.5 break-all">{command}</code>
-                          <button
-                            onClick={async () => {
-                              const ok = await copyToClipboard(command);
-                              if (ok) {
-                                setCopiedRemovalCmd(os);
-                                setTimeout(() => setCopiedRemovalCmd(null), 2000);
-                                toast.success('Command copied');
-                              } else {
-                                toast.error('Copy failed', { description: 'Your browser blocked clipboard access. Copy the command manually.' });
-                              }
-                            }}
-                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 transition-colors shrink-0 ${
-                              copiedRemovalCmd === os
-                                ? 'bg-success/15 text-success'
-                                : 'bg-primary text-primary-foreground hover:opacity-90'
-                            }`}
-                          >
-                            {copiedRemovalCmd === os ? (
-                              <><Check className="w-3 h-3" /> Copied</>
-                            ) : (
-                              <><Copy className="w-3 h-3" /> Copy</>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <button
-                  onClick={() => { setShowRemovalCode(null); setRemovalIssued(null); }}
-                  className="w-full border border-border text-foreground py-2.5 rounded-lg text-sm font-medium hover:bg-muted"
-                >
-                  Close
-                </button>
-              </>
-            ) : (
-              <>
-                <p className="text-xs text-muted-foreground">
-                  Issues a one-time code for <span className="font-mono">--protected-uninstall</span> on Linux or
-                  Windows. On Windows the LocalSystem DLP service verifies it and unlocks its ACL; on both platforms
-                  the tracker then wipes the local account.
-                </p>
-                {removalLoading ? (
-                  <div className="flex justify-center py-6"><Loader2 className="w-6 h-6 animate-spin text-primary" /></div>
-                ) : removalDevices.length === 0 ? (
-                  <p className="text-sm text-destructive">No machines registered for this employee.</p>
-                ) : (
-                  <select
-                    value={removalMachineId}
-                    onChange={(e) => setRemovalMachineId(e.target.value)}
-                    className="w-full border border-border rounded-lg px-3 py-2 text-sm bg-background text-foreground"
-                  >
-                    {removalDevices.map((d) => (
-                      <option key={d.machineId} value={d.machineId}>
-                        {(d.hostname || d.deviceName || d.machineId)} · {d.status}
-                        {d.machineId ? ` (${d.machineId.slice(0, 12)}…)` : ''}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => setShowRemovalCode(null)}
-                    className="flex-1 border border-border text-foreground py-2.5 rounded-lg text-sm font-medium hover:bg-muted"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    disabled={!removalMachineId || !showRemovalCode || removalLoading}
-                    onClick={async () => {
-                      if (!showRemovalCode || !removalMachineId) return;
-                      setRemovalLoading(true);
-                      try {
-                        const resp = await dlpApi.issueRemovalCode({
-                          machineId: removalMachineId,
-                          employeeId: showRemovalCode.employeeId,
-                          purpose: 'both',
-                        });
-                        setRemovalIssued(resp);
-                        toast.success('Removal code issued');
-                      } catch (e) {
-                        toast.error(e instanceof Error ? e.message : 'Failed to issue code');
-                      } finally {
-                        setRemovalLoading(false);
-                      }
-                    }}
-                    className="flex-1 bg-primary text-primary-foreground py-2.5 rounded-lg text-sm font-medium hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-2"
-                  >
-                    {removalLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ShieldOff className="w-4 h-4" />}
-                    Issue Code
-                  </button>
-                </div>
-              </>
-            )}
           </div>
         </DialogContent>
       </Dialog>

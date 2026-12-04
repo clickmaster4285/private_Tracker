@@ -88,7 +88,9 @@ internal static class ServiceGuardTask
         sb.AppendLine($"$setupPattern = {Q(installer + "-Setup*")}");
         sb.AppendLine("function L([string]$m) { try { Add-Content -LiteralPath $log -Value (\"[{0}] {1}\" -f (Get-Date -Format o), $m) } catch {} }");
         // Never fight an authorised removal, a running update / install / uninstall.
-        sb.AppendLine("if (Test-Path -LiteralPath $teardown) { exit 0 }");
+        // Only a teardown.ok written by SYSTEM / Administrators counts (users can create files there).
+        sb.AppendLine("function Authorized { if (-not (Test-Path -LiteralPath $teardown)) { return $false }; try { $o = (Get-Acl -LiteralPath $teardown).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; return ($o -eq 'S-1-5-18' -or $o -eq 'S-1-5-32-544') } catch { return $false } }");
+        sb.AppendLine("if (Authorized) { exit 0 }");
         sb.AppendLine("if (-not (Test-Path -LiteralPath $exe)) { exit 0 }");
         sb.AppendLine("if ((Test-Path -LiteralPath $inProgress) -and (((Get-Date) - (Get-Item -LiteralPath $inProgress).LastWriteTime).TotalMinutes -lt 30)) { exit 0 }");
         sb.AppendLine("function Busy { [bool](Get-Process -Name $setupPattern, 'unins*' -ErrorAction SilentlyContinue) }");
@@ -99,7 +101,7 @@ internal static class ServiceGuardTask
         // Look again after 20 s: a stop/start in progress (restart, recovery action) is not an outage.
         sb.AppendLine("Start-Sleep -Seconds 20");
         sb.AppendLine("if (Busy) { exit 0 }");
-        sb.AppendLine("if (Test-Path -LiteralPath $teardown) { exit 0 }");
+        sb.AppendLine("if (Authorized) { exit 0 }");
         sb.AppendLine("$s = State");
         sb.AppendLine("if ($s -eq 'RUNNING' -or $s -eq 'PENDING') { exit 0 }");
         sb.AppendLine("if ($s -eq 'MISSING') {");

@@ -172,6 +172,9 @@ internal static class SessionGuardEnforcer
             if (exemptUsers.Any(u => u.Equals(s.User, StringComparison.OrdinalIgnoreCase) ||
                                      u.Equals(s.Domain + "\\" + s.User, StringComparison.OrdinalIgnoreCase)))
                 continue;
+            // Administrators are never signed out (no restrictions for administrators).
+            if (LocalAdmins.IsAdminUser(s.Domain, s.User))
+                continue;
             if (now - since >= grace)
                 result.Add(s);
         }
@@ -290,6 +293,8 @@ internal static class SessionGuardEnforcer
         foreach (var s in Enumerate())
         {
             if (s.Id == keepSessionId || s.Id == 0 || s.User.Length == 0) continue;
+            // Administrators are never signed out (no restrictions for administrators).
+            if (LocalAdmins.IsAdminUser(s.Domain, s.User)) continue;
             if (WTSLogoffSession(IntPtr.Zero, s.Id, false))
                 done.Add($"{s.Domain}\\{s.User}#{s.Id}");
         }

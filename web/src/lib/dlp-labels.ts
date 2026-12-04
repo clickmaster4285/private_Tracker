@@ -30,6 +30,8 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   // Live security alerts (one per event)
   usb_plugged_in: 'USB plugged in',
   usb_unplugged: 'USB unplugged',
+  tracker_uninstalled: 'Tracker uninstalled on the PC',
+  uninstall_refused: 'Uninstall attempt refused',
   app_blocked: 'App blocked',
   download_blocked: 'Download blocked',
   upload_blocked: 'Upload blocked',

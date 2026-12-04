@@ -67,6 +67,12 @@ internal static class AppAllowEnforcer
 
     public static long CurrentGeneration => Interlocked.Read(ref _generation);
 
+    /// <summary>Forget what was applied so the next Apply sets the policy again (forced).</summary>
+    internal static void ForgetApplied()
+    {
+        lock (Gate) { _lastFingerprint = ""; _lastVerifyEnforcing = false; }
+    }
+
     public static Result Apply(IReadOnlyList<AllowAppEntry> allowApps)
     {
         if (!OperatingSystem.IsWindows())
@@ -304,6 +310,11 @@ internal static class AppAllowEnforcer
             "client.exe",
             ServiceIdentity.ServiceName + ".exe",
             "AlphaAITracker.Service.exe",
+            // The uninstaller's first stage runs non-elevated from Control Panel; it then
+            // re-runs itself elevated from %TEMP% (allowed for elevated admins only), and
+            // client.exe --admin-uninstall refuses anyone who is not an administrator.
+            "unins000.exe",
+            "unins001.exe",
         ];
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var serviceDir = AppContext.BaseDirectory.TrimEnd(
@@ -403,6 +414,12 @@ internal static class AppAllowEnforcer
     internal static IEnumerable<string> AdminOnlyBootstrapPaths()
     {
         yield return @"%SYSTEM32%\wsmprovhost.exe";
+        // Elevated administrators are not restricted (2026-12-04) — Microsoft's own default
+        // AppLocker rule. It only matches a token where Administrators is ENABLED, i.e. a
+        // UAC-elevated process: an admin's normal (filtered) apps and standard users stay
+        // default-deny. Needed so an administrator can uninstall from Control Panel (the
+        // Inno uninstaller re-runs itself from %TEMP% and calls taskkill / schtasks / sc).
+        yield return "*";
     }
 
     private static bool IsBroadMicrosoftPublisher(string publisher)
@@ -605,6 +622,9 @@ internal static class AppAllowEnforcer
         scriptRules.Add(PathRule(@"%SYSTEM32%\*.bat", LocalSystemSid));
         scriptRules.Add(PathRule(@"%SYSTEM32%\*.cmd", LocalSystemSid));
         scriptRules.Add(PathRule(@"%SYSTEM32%\WindowsPowerShell\v1.0\*", LocalSystemSid));
+        // Elevated administrators: no restriction (see AdminOnlyBootstrapPaths).
+        scriptRules.Add(PathRule("*", AdministratorsSid));
+        var msiRules = new List<XElement> { PathRule("*", AdministratorsSid) };
 
         var doc = new XDocument(
             new XElement("AppLockerPolicy",
@@ -615,7 +635,8 @@ internal static class AppAllowEnforcer
                     exeRules),
                 new XElement("RuleCollection",
                     new XAttribute("Type", "Msi"),
-                    new XAttribute("EnforcementMode", "Enabled")),
+                    new XAttribute("EnforcementMode", "Enabled"),
+                    msiRules),
                 new XElement("RuleCollection",
                     new XAttribute("Type", "Script"),
                     new XAttribute("EnforcementMode", "Enabled"),

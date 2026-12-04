@@ -569,41 +569,60 @@ end;
 
 // ────────────────────────────────────────────────
 // InitializeUninstall — Alpha AI Tracker ONLY.
-// Hard gate: Apps & features uninstall is refused unless
-// teardown.ok exists (written after a verified removal code
-// via client.exe --protected-uninstall --code …).
-// No break-glass Yes — other installed software is unaffected.
+// Rule (2026-12-04): only two ways to remove the tracker —
+//   1. the web (Device Specs → PCs → Remove tracker): the service writes teardown.ok
+//      and runs this uninstaller as SYSTEM;
+//   2. a Windows ADMINISTRATOR account (Control Panel / Apps & features): client.exe
+//      --admin-uninstall asks the service, which checks the caller and the signed-in
+//      user are administrators, then clears every policy.
+// A standard account can never uninstall (not even by typing an admin password).
 // ────────────────────────────────────────────────
 function InitializeUninstall: Boolean;
 var
-  Gate: string;
   ResultCode: Integer;
 begin
-  // Always release locks first — even when refusing without teardown.ok — so a
-  // stuck client.exe from a hung protected-uninstall does not cause Error 32 on retry.
-  Exec('taskkill', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill', '/F /IM {#WINDOWS_SERVICE_EXE_NAME}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-
-  Gate := ExpandConstant('{commonappdata}\{#APP_MUTEX}\dlp\teardown.ok');
-  if not FileExists(Gate) then
+  // Only CHECK who is uninstalling here: Windows asks "Are you sure?" after this, and a "No"
+  // must leave the tracker fully working. Nothing is cleared until usUninstall below.
+  ResultCode := -1;
+  if not Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--admin-uninstall --check-only', ExpandConstant('{app}'),
+      SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  if ResultCode <> 0 then
   begin
     MsgBox(
-      '{#MyAppName} cannot be uninstalled without an authorized removal code.'#13#10#13#10 +
-      '1. On the web: Employees → Issue Removal Code'#13#10 +
-      '2. On this PC run:'#13#10 +
-      '   {#MyAppExeName} --protected-uninstall --code <code>'#13#10 +
-      '3. Then uninstall again from Apps & features.'#13#10#13#10 +
+      '{#MyAppName} can only be uninstalled by a Windows administrator.'#13#10#13#10 +
+      'Sign in with an administrator account and uninstall again, or ask your administrator '#13#10 +
+      'to remove it from the web: Device Specs → PCs → Remove tracker.'#13#10#13#10 +
       'This restriction applies only to {#MyAppName}.',
       mbError, MB_OK);
     Result := False;
     Exit;
   end;
+  Result := True;
+end;
+
+// Confirmed ("Yes" / silent): tell the web, clear every policy, then stop + delete the service
+// before any file is removed.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  Exec(ExpandConstant('{app}\{#MyAppExeName}'), '--admin-uninstall', ExpandConstant('{app}'),
+    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Safety net: never leave Windows Firewall on "block all outgoing" (Alpha's lockdown set it;
+  // Windows' default is allow) and drop any leftover Alpha firewall rule.
+  Exec(ExpandConstant('{sys}\WindowsPowerShell1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -Command "Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow; ' +
+    'Get-NetFirewallRule -DisplayName ''AlphaAI*'',''Block QUIC'' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill', '/F /IM {#WINDOWS_SERVICE_EXE_NAME}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Removal authorised: the service guard task must not bring the service back.
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "{#WINDOWS_SERVICE_NAME}-Guard" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   DeleteFile(ExpandConstant('{app}\Service\service-guard.ps1'));
-
-  Result := True;
-  // Kill + settle before SCM delete so Inno can open unins000.dat (no Error 32).
+  // Kill + settle before SCM delete so file deletion does not hit Error 32.
   KillRunningInstance;
   RemoveDlpService;
 end;

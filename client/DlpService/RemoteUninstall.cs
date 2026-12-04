@@ -36,41 +36,8 @@ internal static class RemoteUninstall
     internal static string? Run(DlpConfig cfg, ILogger log)
     {
         if (!OperatingSystem.IsWindows()) return "Remote uninstall is Windows-only";
-        Active = true;
-        Directory.CreateDirectory(WorkDir);
-        var logPath = Path.Combine(WorkDir, "uninstall.log");
-        void Note(string msg)
-        {
-            log.LogWarning("Remote uninstall: {Msg}", msg);
-            try { File.AppendAllText(logPath, $"[{DateTime.Now:o}] {msg}{Environment.NewLine}"); } catch { /* ignore */ }
-        }
-
-        Note("started from the web — clearing every policy");
-        TeardownGate.MarkAuthorized(cfg.DataDir, "uninstall");
-
-        void Step(string name, Func<string> action)
-        {
-            try { Note($"{name}: {action()}"); }
-            catch (Exception ex) { Note($"{name}: FAILED {ex.Message}"); }
-        }
-        // First: the guard task must not bring the service back while it is being removed.
-        Step("service_guard", ServiceGuardTask.Remove);
-        Step("applocker", () => { var r = AppAllowEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("wdac", () => { var r = WdacEnforcer.Clear(); return r.ToString(); });
-        Step("network_lockdown", () => { var r = LockdownNetworkEnforcer.Clear(); return r.ToString(); });
-        Step("wfp", () => { var r = WfpAppAwareEnforcer.Clear(); return r.ToString(); });
-        Step("web_block", () => { var r = DomainBlockEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("usb", () => { var r = UsbStorEnforcer.Apply(block: false); return $"changed={r.Changed} {r.Detail}"; });
-        Step("ports", () => { var r = PortDeviceEnforcer.Clear(); return r.ToString(); });
-        Step("delete_block", () => { var r = DeleteBlockAclEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("file_transfer", () => { var r = FileTransferEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("startup_apps", () => { var r = StartupAppEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("switch_user", () => { var r = SessionGuardEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("logon_hours", () => { var r = LogonHoursEnforcer.RestoreAll(); return $"changed={r.Changed} {r.Detail}"; });
-        Step("face_gate", () => { FaceGate.Apply(false, [], log); return FaceGate.Status; });
-        Step("protected_admin", () => MachineInventory.UnprotectAll());
-        Step("defender", DefenderGuard.RestoreBaseline);
-        Step("service_acl", () => { ServiceAclHardener.TryApplyOpen(log); return "opened"; });
+        var (Note, logPath) = Begin(cfg, log, "started from the web — clearing every policy", "uninstall");
+        ClearPolicies(log, Note);
 
         var appDir = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\'))?.FullName ?? "";
         var uninstaller = string.IsNullOrEmpty(appDir) ? null :
@@ -103,6 +70,85 @@ internal static class RemoteUninstall
             return "Could not start the uninstaller: " + ex.Message;
         }
         return null;
+    }
+
+    /// <summary>
+    /// Uninstall started on the PC by a Windows administrator (Control Panel → the Inno
+    /// uninstaller → client.exe --admin-uninstall → pipe "AdminUninstall"; the caller was checked
+    /// by <see cref="AdminUninstall.CheckCaller"/>). Clears every policy and writes teardown.ok;
+    /// the uninstaller then stops / deletes the service and removes the files itself.
+    /// </summary>
+    internal static void RunForLocalAdmin(DlpConfig cfg, ILogger log, string who)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var (note, _) = Begin(cfg, log, $"started on the PC by administrator {who} — clearing every policy", "admin_uninstall");
+        ClearPolicies(log, note);
+        // No helper runs afterwards on this path: drop the guard's Defender exclusions now
+        // (the antivirus guard is idle while Active, so it cannot add them back).
+        try { note("defender_exclusions: " + RemoveProductExclusions()); }
+        catch (Exception ex) { note("defender_exclusions: FAILED " + ex.Message); }
+        note("all policies cleared");
+    }
+
+    private static (Action<string> Note, string LogPath) Begin(DlpConfig cfg, ILogger log, string first, string purpose)
+    {
+        Active = true;
+        Directory.CreateDirectory(WorkDir);
+        var logPath = Path.Combine(WorkDir, "uninstall.log");
+        void Note(string msg)
+        {
+            log.LogWarning("Uninstall: {Msg}", msg);
+            try { File.AppendAllText(logPath, $"[{DateTime.Now:o}] {msg}{Environment.NewLine}"); } catch { /* ignore */ }
+        }
+        Note(first);
+        TeardownGate.MarkAuthorized(cfg.DataDir, purpose);
+        return (Note, logPath);
+    }
+
+    /// <summary>Undo every blocker this service applied (both uninstall paths).</summary>
+    private static void ClearPolicies(ILogger log, Action<string> Note)
+    {
+        void Step(string name, Func<string> action)
+        {
+            try { Note($"{name}: {action()}"); }
+            catch (Exception ex) { Note($"{name}: FAILED {ex.Message}"); }
+        }
+        // First: the guard task must not bring the service back while it is being removed.
+        Step("service_guard", ServiceGuardTask.Remove);
+        // Network first: it is the slowest step and the one that matters most if anything is cut off.
+        Step("network_lockdown", () => { var r = LockdownNetworkEnforcer.Clear(); return r.ToString(); });
+        Step("applocker", () => { var r = AppAllowEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("wdac", () => { var r = WdacEnforcer.Clear(); return r.ToString(); });
+        Step("wfp", () => { var r = WfpAppAwareEnforcer.Clear(); return r.ToString(); });
+        Step("web_block", () => { var r = DomainBlockEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("usb", () => { var r = UsbStorEnforcer.Apply(block: false); return $"changed={r.Changed} {r.Detail}"; });
+        Step("ports", () => { var r = PortDeviceEnforcer.Clear(); return r.ToString(); });
+        Step("delete_block", () => { var r = DeleteBlockAclEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("file_transfer", () => { var r = FileTransferEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("startup_apps", () => { var r = StartupAppEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("switch_user", () => { var r = SessionGuardEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("logon_hours", () => { var r = LogonHoursEnforcer.RestoreAll(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("face_gate", () => { FaceGate.Apply(false, [], log); return FaceGate.Status; });
+        Step("protected_admin", () => MachineInventory.UnprotectAll());
+        Step("defender", DefenderGuard.RestoreBaseline);
+        Step("auto_signin", MachineInventory.RestoreAutoSignIn);
+        Step("browser_policy_keys", MachineInventory.RemoveEmptyBrowserPolicyKeys);
+        Step("service_acl", () => { ServiceAclHardener.TryApplyOpen(log); return "opened"; });
+    }
+
+    private static string RemoveProductExclusions()
+    {
+        if (!OperatingSystem.IsWindows()) return "n/a";
+        var product = ProductAvExclusions.Build();
+        var n = 0;
+        void Try(string param, string value)
+        {
+            try { DefenderWmi.Remove(param, new[] { value }); n++; } catch { /* not present */ }
+        }
+        foreach (var x in product.Paths) { Try("ExclusionPath", x); Try("AttackSurfaceReductionOnlyExclusions", x); }
+        foreach (var x in product.Processes) Try("ExclusionProcess", x);
+        foreach (var x in product.InstallerAsr) Try("AttackSurfaceReductionOnlyExclusions", x);
+        return $"{n} removal call(s)";
     }
 
     private static string BuildHelperScript(string uninstaller, string logPath)
@@ -138,6 +184,10 @@ internal static class RemoteUninstall
         sb.AppendLine("foreach ($x in $paths) { try { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue; Remove-MpPreference -ExclusionProcess $x -ErrorAction SilentlyContinue } catch {} }");
         sb.AppendLine("foreach ($x in $asr) { try { Remove-MpPreference -AttackSurfaceReductionOnlyExclusions $x -ErrorAction SilentlyContinue } catch {} }");
         sb.AppendLine("L 'defender exclusions removed'");
+        // Safety net: Windows' default is "allow outbound". Alpha's lockdown set Block; make sure it
+        // is not left behind (a cut-off clear once left a PC with no internet at all).
+        sb.AppendLine("try { Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow -ErrorAction Stop; L 'firewall outbound: allow' } catch { L ('firewall outbound: ' + $_.Exception.Message) }");
+        sb.AppendLine("try { Get-NetFirewallRule -DisplayName 'AlphaAI*','Block QUIC' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; L 'leftover AlphaAI firewall rules removed' } catch {}");
         sb.AppendLine($"$data = {Q(dataDir)}");
         sb.AppendLine("try { Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction Stop; L 'ProgramData folder removed' } catch { L ('ProgramData: ' + $_.Exception.Message) }");
         sb.AppendLine("L 'done'");

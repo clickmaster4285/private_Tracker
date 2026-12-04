@@ -262,6 +262,30 @@ public sealed class MachineAccountWorker : BackgroundService
     /// Raise a security alert from inside the service (USB plug in / out, app blocked, …). Queued
     /// and sent with the PC token to POST /machines/self/alerts — one alert per call, never merged.
     /// </summary>
+    /// <summary>
+    /// An administrator is uninstalling the tracker on the PC itself (Control Panel). Sent at
+    /// once, synchronously (the service is deleted seconds later, so no queue): the web shows
+    /// "Removed on the PC by …" and a live alert. Best effort — false when the server is down.
+    /// </summary>
+    internal static async Task<bool> ReportLocalUninstallAsync(DlpConfig cfg, string by)
+    {
+        try
+        {
+            cfg.RefreshCredentials();
+            if (CurrentMachineAuth(cfg) is not { } auth) return false;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/uninstalled");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+            req.Content = JsonContent.Create(new { by, how = "control_panel" });
+            using var resp = await AlertHttp.SendAsync(req, cts.Token);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static void RaiseSecurityAlert(string type, string severity, string detail, string action = "blocked", string employeeId = "")
     {
         if (PendingAlerts.Count < 500)

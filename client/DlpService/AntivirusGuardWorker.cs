@@ -109,10 +109,12 @@ public sealed class AntivirusGuardWorker : BackgroundService
         }
     }
 
+    private bool _defenderRestoredForAdmin;
+
     private async Task TickAsync(CancellationToken ct)
     {
         // Tracker being removed: the uninstall restores Defender, so never turn anything back on.
-        if (RemoteUninstall.Active || File.Exists(TeardownGate.PathIn(_cfg.DataDir)))
+        if (RemoteUninstall.Active || TeardownGate.IsTrusted(_cfg.DataDir))
             return;
         var now = DateTimeOffset.UtcNow;
         if (now - _tamperWindowStart > TimeSpan.FromHours(24))
@@ -132,7 +134,19 @@ public sealed class AntivirusGuardWorker : BackgroundService
         }
 
         // 2. Enforce — unless a registered third-party AV legitimately owns protection.
-        if (_status is { } st && !DefenderGuard.ThirdPartyOwnsProtection(st))
+        // Administrator at the screen: no restrictions — put Defender back to its baseline once
+        // (ASR rules, network protection, PUA, cloud level); hardened again for a standard user.
+        if (!AdminConsole.Active) _defenderRestoredForAdmin = false;
+        if (AdminConsole.Active)
+        {
+            if (!_defenderRestoredForAdmin)
+            {
+                var r = await Task.Run(DefenderGuard.RestoreBaseline, ct);
+                _logger.LogInformation("Administrator at the screen — Defender hardening restored to baseline: {R}", r);
+                _defenderRestoredForAdmin = true;
+            }
+        }
+        else if (_status is { } st && !DefenderGuard.ThirdPartyOwnsProtection(st))
         {
             var hardening = new DefenderGuard.HardeningOptions(
                 Enabled: _cfg.AvHardening,

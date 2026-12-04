@@ -34,6 +34,7 @@ internal static class AppProcessGuard
         var killed = 0;
         var examined = 0;
         var examples = new List<string>();
+        var adminSession = new Dictionary<int, bool>();
 
         foreach (var proc in Process.GetProcesses())
         {
@@ -75,6 +76,16 @@ internal static class AppProcessGuard
                     // processes, the product's own PowerShell) stays up. A Start-menu
                     // or Explorer launch has no product parent and is still killed.
                     if (sessionId == 0 || IsOwnedByProduct(proc.Id))
+                        continue;
+
+                    // Elevated administrators are not restricted (same rule as AppLocker):
+                    // e.g. the Control Panel uninstaller running from %TEMP%.
+                    if (IsElevatedAdmin(proc.Id))
+                        continue;
+                    // Nor anything in an administrator's own Windows session.
+                    if (!adminSession.TryGetValue(sessionId, out var isAdminSession))
+                        adminSession[sessionId] = isAdminSession = LocalAdmins.IsAdminSession(sessionId);
+                    if (isAdminSession)
                         continue;
 
                     // Spare Windows System32 / SystemApps and bootstrap shell Appx only.
@@ -489,6 +500,29 @@ internal static class AppProcessGuard
             CloseHandle(handle);
         }
     }
+
+    /// <summary>The process runs with an elevated administrator token (Administrators enabled).</summary>
+    private static bool IsElevatedAdmin(int pid)
+    {
+        var h = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, (uint)pid);
+        if (h == IntPtr.Zero) return false;
+        try
+        {
+            if (!OpenProcessToken(h, 0x0008 | 0x0002 /* TOKEN_QUERY | TOKEN_DUPLICATE (IsInRole needs it) */, out var tok)) return false;
+            try
+            {
+                using var id = new System.Security.Principal.WindowsIdentity(tok);
+                return !id.IsSystem && new System.Security.Principal.WindowsPrincipal(id)
+                    .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            finally { CloseHandle(tok); }
+        }
+        catch { return false; }
+        finally { CloseHandle(h); }
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
 
     private static int SafeSessionId(Process proc)
     {

@@ -30,7 +30,7 @@ public sealed class AppLaunchWatcher : BackgroundService
             try
             {
                 var (armed, apps) = EnforceStatus.Shared.WatchSnapshot();
-                if (armed)
+                if (armed && !AdminConsole.Active)
                 {
                     var sweep = AppProcessGuard.Sweep(apps, (name, path) =>
                     {

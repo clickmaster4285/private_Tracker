@@ -215,6 +215,15 @@ if (isProtectedUninstall || isRemoveAccount)
     }
 }
 
+// Control Panel uninstall (run by the Inno uninstaller): the DLP service checks that an
+// administrator is uninstalling and clears every policy. Exit 0 = allowed.
+// Before the VC++ / native checks: nothing here may block or prompt during uninstall.
+if (args.Contains("--admin-uninstall"))
+{
+    Environment.ExitCode = await client.Services.AdminUninstallCli.RunAsync(checkOnly: args.Contains("--check-only"));
+    return;
+}
+
 var isCliConsoleMode = isProtectedUninstall || isRemoveAccount || isTeardownCleanupElevated
     || args.Contains("--print-config")
     || args.Contains("--encrypt-config");

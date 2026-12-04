@@ -3,6 +3,94 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-04: **Admin sign-in opens the internet at once; standard sign-in forces every policy
+>   back (0.0.18, DlpService).** Lab PC on 0.0.17 stayed without internet for the admin although
+>   apps / USB were open: `LockdownNetworkEnforcer.Clear` skipped the reset when the full ActiveStore
+>   proof said "not locked" — that proof also needs Alpha's QUIC rule, so after an earlier cut-off
+>   uninstall (Block left, 0 rules) it never switched outbound back to Allow. Clear now checks
+>   Windows' own setting (`OutboundBlockSet`: `SharedAccess\Parameters\FirewallPolicy\*Profile\
+>   DefaultOutboundAction` = 1). `AdminConsoleWatcher`: administrator signs in → at once
+>   `EnsureOutboundAllowed` (= `Set-NetFirewallProfile -DefaultOutboundAction Allow`), then the full
+>   clear; standard user / nobody at the screen → `EnforceWorker` forgets every "already applied"
+>   fingerprint (lockdown, AppLocker, delete-block, USB, web, ports, app sweep, policy version) and
+>   re-applies everything (audit `admin_console_off` / `admin_console_on`). Rebuild Windows Setup.
+>
+> - 2026-12-04: **Uninstall left "block all outgoing" on + admin audit + local uninstall shows on the
+>   web (0.0.17, DlpService + client + installer + server + web).** Lab PC (192.168.88.65): after a
+>   Control Panel uninstall by `amirj`, Windows Firewall stayed on `DefaultOutboundAction=Block`
+>   with no Alpha rules left = no internet. Cause: `DlpPipeClient` capped every reply at 30 s; the
+>   admin clear deletes hundreds of firewall rules one by one (> 30 s), so `--admin-uninstall` timed
+>   out, treated it as "service unreachable", fell back to the local admin check and returned 0 —
+>   Inno then killed the service half-way (log stops after `wdac`). Fixes: pipe reply cap 10 min;
+>   a timeout is never "unreachable" (exit 5); `LockdownNetworkEnforcer.Clear` sets outbound Allow
+>   FIRST (and on every failure path); `ClearPolicies` runs `network_lockdown` first; Inno
+>   `usUninstall` + the web helper script both run `Set-NetFirewallProfile -DefaultOutboundAction
+>   Allow` and remove leftover `AlphaAI*` / `Block QUIC` rules. Uninstall also removes
+>   `DisableAutomaticRestartSignOn` and empty Chrome/Edge/Brave/Chromium policy keys. The admin
+>   check now runs BEFORE Windows' "Are you sure?" (pipe `AdminUninstallCheck`,
+>   `--admin-uninstall --check-only`) and the clearing only after "Yes" (`usUninstall`) — before, a
+>   "No" left an unprotected tracker. Fixed `AdminUninstall.CheckCaller` "Access is denied"
+>   (`IsInRole` needs TOKEN_DUPLICATE). **Local uninstall on the web:** the service calls machine-token
+>   `POST /machines/self/uninstalled {by}` before clearing → `machine_commands` row (kind uninstall,
+>   status applied, target_user `local:<account>`) + `dlp_alerts` `tracker_uninstalled` (live feed);
+>   PC page says "uninstalled on the PC by Windows administrator …", PC list shows "Tracker removed".
+>   **Admin accounts:** new `LocalAdmins`; never signed out by the session guard / switch-user,
+>   startup apps in admin profiles untouched, app-kill skips admin sessions. Restart API (new route,
+>   no migration); redeploy web; rebuild Windows Setup.
+>
+> - 2026-12-04: **No restrictions while an administrator is at the screen (DlpService).** Most
+>   blocking is machine-wide in Windows (firewall lockdown, hosts web block, USBSTOR, device
+>   disable, AppLocker, delete-block ACL, browser HKLM policies, startup apps, Defender ASR), so an
+>   admin account like `amirj` was blocked exactly like an employee. New `AdminConsole` +
+>   `AdminConsoleWatcher` (every 2 s): the user signed in at the console is a Windows administrator
+>   (UAC-split token or Administrators group) → `EnforceWorker` treats every blocker as paused with
+>   reason `admin_console` (allowed by `ProductionFailClosed`, reported "off", not "failed"; camera
+>   gate does not force lockdown), USB / web domains / ports are not applied, `PortGuardWorker` and
+>   `AppLaunchWatcher` idle, and `AntivirusGuardWorker` restores the Defender baseline once
+>   (re-hardened when a standard user is back). A change wakes the enforce loop at once; for a
+>   standard user everything is back within seconds and the tracker's policy screen holds the
+>   desktop until verified. Unchanged: session guard (one user at a time), logon hours and
+>   shift-end sign-out (already skip admins), Face Gate at the Windows sign-in screen. Limits: a
+>   USB stick plugged in during the admin session stays usable until unplugged; Defender is
+>   re-written on every admin ↔ employee switch.
+>
+> - 2026-12-04: **Fix: an administrator could not uninstall from Control Panel under lockdown
+>   (DlpService).** AppLocker Exe default-deny allowed only `client.exe` / the service exe in the
+>   install folder, so `unins000.exe` itself, its elevated copy in `%TEMP%` (`_iu*.tmp` /
+>   `is-*.tmp\_unins*.tmp`) and the tools it calls (`taskkill`, `schtasks`, `sc` — SYSTEM-only) were
+>   blocked for everyone, admins included; `AppProcessGuard` would also kill the uninstaller (any
+>   session > 0 process not on the allow list). The new admin-uninstall check never got to run.
+>   Now: AppLocker allows `*` for **BUILTIN\Administrators** in Exe, Script and Msi (Microsoft's
+>   default admin rule — matches only an ELEVATED token; an admin's normal apps and standard users
+>   stay default-deny; the deny-canary is tested as Everyone, unaffected), `unins000.exe` /
+>   `unins001.exe` in the install folder for Everyone (a standard user's run is refused by
+>   `--admin-uninstall`), and `AppProcessGuard` skips elevated-administrator processes. Fingerprint
+>   changes, so the policy re-applies on the next enforce tick after the update.
+>
+> - 2026-12-04: **Web: "Remove Current Device" and "Issue Removal Code" removed (web).** The tracker
+>   is removed only from the web (Device Specs → PCs → Remove tracker) or by a Windows administrator
+>   on the PC. Employees ⋮ menu items + both dialogs, `employeesApi.removeDevice`,
+>   `dlpApi.issueRemovalCode` and `lib/client-commands.ts` deleted. Server routes
+>   (`POST /employees/:id/devices/remove`, `POST /devices/removal-code`) are unchanged but unused by the web.
+>
+> - 2026-12-04: **Uninstall: administrators only, standard accounts never (client + DlpService +
+>   installer).** Two ways to remove the tracker: the web (Device Specs → PCs → Remove tracker) and a
+>   Windows **administrator** account (Control Panel / Apps & features, no code needed). Inno
+>   `InitializeUninstall` runs `client.exe --admin-uninstall` (handled before VC++/native checks) →
+>   pipe `AdminUninstall` → `AdminUninstall.CheckCaller`: the caller's own process token must be an
+>   elevated administrator (or SYSTEM) AND the user signed in to that session must be an
+>   administrator (WTSQueryUserToken: UAC-split or Administrators group) — so a standard user who
+>   types an admin password at UAC is still refused (alert `uninstall_refused`). Allowed →
+>   `RemoteUninstall.RunForLocalAdmin`: same policy clear as the web path (shared `ClearPolicies`)
+>   + Defender exclusions, writes teardown.ok; Inno then stops/deletes the service. Service
+>   unreachable → the client allows only an elevated admin whose session user is an admin (or
+>   SYSTEM in session 0 = the web helper). Pipe `AuthorizeTeardown` / `ApplyTeardownGate` (removal
+>   code typed on the PC) now refuse non-administrators too. **Hole closed:** `BUILTIN\Users` can
+>   create files in `%ProgramData%\…\dlp`, so a planted `teardown.ok` used to stop the watchdog,
+>   idle the AV guard and (via ApplyTeardownGate) clear every policy and stop the service; now
+>   `TeardownGate.IsTrusted` accepts it only when owned by SYSTEM / Administrators (watchdog, AV
+>   guard, pipe, guard task script) and `MarkAuthorized` re-creates the file. Rebuild Windows Setup.
+>
 > - 2026-12-04: **Desktop window removed — the tracker is headless only (client).** Employees are
 >   signed in from the web (Windows account assigned to the employee on the PC), so the Avalonia
 >   main window is gone: Splash / Login / Permission Setup / Dashboard / System Specs / Installed

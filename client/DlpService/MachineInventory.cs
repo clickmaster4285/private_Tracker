@@ -256,6 +256,58 @@ internal static class MachineInventory
     }
 
     /// <summary>Remove the profile protection this service added (admin protect turned off).</summary>
+    /// <summary>
+    /// Uninstall: undo DisableAutoSignIn — remove the "sign in automatically after a restart"
+    /// policy we set (Windows default = value absent). AutoAdminLogon=0 is already the default.
+    /// </summary>
+    internal static string RestoreAutoSignIn()
+    {
+        if (!OperatingSystem.IsWindows()) return "unsupported_os";
+        try
+        {
+            using var pol = Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", writable: true);
+            if (pol?.GetValue("DisableAutomaticRestartSignOn") is int v && v == 1)
+            {
+                pol.DeleteValue("DisableAutomaticRestartSignOn", throwOnMissingValue: false);
+                return "removed DisableAutomaticRestartSignOn";
+            }
+            return "absent";
+        }
+        catch (Exception ex) { return "failed: " + ex.Message; }
+    }
+
+    /// <summary>
+    /// Uninstall: browser policy keys Alpha created (Chrome / Edge / Brave / Chromium) are left
+    /// empty after their values are removed — delete them when empty so the browser no longer
+    /// says "managed by your organization" and gpedit / regedit show nothing of ours.
+    /// </summary>
+    internal static string RemoveEmptyBrowserPolicyKeys()
+    {
+        if (!OperatingSystem.IsWindows()) return "unsupported_os";
+        var removed = new List<string>();
+        foreach (var path in new[]
+                 {
+                     @"SOFTWARE\Policies\Google\Chrome", @"SOFTWARE\Policies\Google",
+                     @"SOFTWARE\Policies\Microsoft\Edge",
+                     @"SOFTWARE\Policies\BraveSoftware\Brave", @"SOFTWARE\Policies\BraveSoftware",
+                     @"SOFTWARE\Policies\Chromium",
+                 })
+        {
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(path))
+                {
+                    if (k == null || k.ValueCount > 0 || k.SubKeyCount > 0) continue;
+                }
+                Registry.LocalMachine.DeleteSubKey(path, throwOnMissingSubKey: false);
+                removed.Add(path);
+            }
+            catch { /* best effort */ }
+        }
+        return removed.Count == 0 ? "none" : "removed " + string.Join(", ", removed);
+    }
+
     internal static string UnprotectAll()
     {
         try
