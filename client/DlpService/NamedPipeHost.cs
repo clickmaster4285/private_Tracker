@@ -700,6 +700,7 @@ public sealed class NamedPipeHost : BackgroundService
                     _logger.LogWarning(
                         "Teardown restored Windows logon hours (changed={Changed}, detail={Detail})",
                         lh.Changed, lh.Detail);
+                    _logger.LogWarning("Teardown restored Defender ({Detail})", DefenderGuard.RestoreBaseline());
                     ServiceAclHardener.TryApplyOpen(_logger);
                 }
 

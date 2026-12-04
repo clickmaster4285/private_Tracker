@@ -27,6 +27,11 @@ type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCompleted?: () => void;
+  /**
+   * Open on an existing job to retake only its rejected angles (employee page → "Retake
+   * rejected images"). Images that passed stay; the replacements go to the same job.
+   */
+  resume?: { job: FaceEnrollmentJob; samples: FaceEnrollmentSample[] } | null;
 };
 
 type Phase = 'capture' | 'review';
@@ -55,7 +60,7 @@ function rejectLabel(sample: FaceEnrollmentSample): string {
   return sample.rejectReason || 'rejected';
 }
 
-export function EnrollFaceDialog({ employee, open, onOpenChange, onCompleted }: Props) {
+export function EnrollFaceDialog({ employee, open, onOpenChange, onCompleted, resume }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
@@ -148,6 +153,14 @@ export function EnrollFaceDialog({ employee, open, onOpenChange, onCompleted }: 
       stopCamera();
       resetLocal();
       return;
+    }
+    const rejected = resume?.samples.filter((x) => x.processStatus === 'rejected') ?? [];
+    if (resume && rejected.length > 0) {
+      setJob(resume.job);
+      setServerSamples(resume.samples);
+      setRetryMode(true);
+      const idx = FACE_POSES.findIndex((p) => p.id === rejected[0].poseId);
+      if (idx >= 0) setPoseIndex(idx);
     }
     void startCamera();
     return () => {

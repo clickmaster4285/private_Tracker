@@ -3,6 +3,36 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-04: **Desktop window removed — the tracker is headless only (client).** Employees are
+>   signed in from the web (Windows account assigned to the employee on the PC), so the Avalonia
+>   main window is gone: Splash / Login / Permission Setup / Dashboard / System Specs / Installed
+>   Apps pages, `MainWindow`, `MainViewModel` + page view models and the tray icon. New hosted
+>   service `Services/MachineAutoLoginService.cs` (Windows, tracker process) does the sign-in that
+>   lived in `MainViewModel`: while no employee is stored it asks the DLP pipe `MachineAutoLogin`
+>   for a one-time secret → `POST /auth/employee-login` → save, start tracking, auto-start, sync
+>   with jitter + re-collect, then the policy screen and face lock. 404 (account not assigned) →
+>   re-check every 5 min; after a wipe it signs in again. Opening the app by hand (Start menu,
+>   installer "Launch") now just runs the background tracker; a second launch exits quietly;
+>   `--gui` exits. **Kept** (separate processes): face lock / Face Gate, ScreenGuard lock, policy
+>   screen, Update Tracker screen, clock warning (`--timedatewarning` still uses Avalonia).
+>   Limits: a Windows account not assigned on the web is not tracked; Linux/macOS have no sign-in
+>   path anymore (auto sign-in is Windows-only). `client/UI_ARCHITECTURE.md` describes the removed
+>   window. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-12-04: **Removing the tracker now turns Defender back to how it was (DlpService).** A PC
+>   uninstalled from the web kept the antivirus guard's hardening: all 16 ASR rules on Block,
+>   network protection, PUA blocking, cloud block level High — only the exclusions were removed,
+>   so the prevalence ASR rule then blocked our own installer (event 1121) on a PC without the
+>   tracker. New `DefenderBaseline` writes `dlp\defender_baseline.json` the first time the guard
+>   is about to harden Defender (if every one of our ASR rules is already at the guard's action, an
+>   older build did it → Windows defaults are recorded). `DefenderGuard.RestoreBaseline()` puts back
+>   our ASR rules (removed or old action), CFA, network protection, PUA, CloudBlockLevel,
+>   CloudExtendedTimeout and the CFA allow entries we added; real-time scanning etc. stay on. Runs
+>   in web "Remove tracker" (`RemoteUninstall` step `defender`) and protected uninstall (pipe
+>   teardown). `AntivirusGuardWorker` does nothing while `RemoteUninstall.Active` or `teardown.ok`
+>   exists, so it cannot re-apply during removal. PCs already uninstalled need the rules removed by
+>   hand (`Remove-MpPreference -AttackSurfaceReductionRules_Ids (Get-MpPreference).AttackSurfaceReductionRules_Ids`).
+>
 > - 2026-12-03: **A PC can no longer be left without the Alpha service after an update (0.0.9,
 >   DlpService + client + installer).** Lab PC (Face Gate on) sat on "Update Tracker" > 10 min, then
 >   after a restart the camera screen recognised the employee but "profile could not be opened" and

@@ -11,7 +11,8 @@ namespace AlphaAITracker.Service;
 ///   1. stop enforcing (<see cref="Active"/>) and write teardown.ok — the Inno uninstaller's gate;
 ///   2. undo every blocker this service applied: AppLocker, WDAC, network lockdown + web block,
 ///      USB / port blocks, delete-block ACLs, browser file-transfer policies, startup apps,
-///      Switch user, logon hours, Face Gate auto sign-in, protected admin;
+///      Switch user, logon hours, Face Gate auto sign-in, protected admin, and the Defender
+///      settings the antivirus guard turned on (ASR rules, network protection, PUA, cloud level);
 ///   3. start a detached SYSTEM helper that stops this service, runs unins000.exe silently,
 ///      removes the Defender exclusions the antivirus guard added and the ProgramData folder.
 ///
@@ -68,6 +69,7 @@ internal static class RemoteUninstall
         Step("logon_hours", () => { var r = LogonHoursEnforcer.RestoreAll(); return $"changed={r.Changed} {r.Detail}"; });
         Step("face_gate", () => { FaceGate.Apply(false, [], log); return FaceGate.Status; });
         Step("protected_admin", () => MachineInventory.UnprotectAll());
+        Step("defender", DefenderGuard.RestoreBaseline);
         Step("service_acl", () => { ServiceAclHardener.TryApplyOpen(log); return "opened"; });
 
         var appDir = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\'))?.FullName ?? "";

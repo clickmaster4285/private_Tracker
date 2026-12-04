@@ -111,6 +111,9 @@ public sealed class AntivirusGuardWorker : BackgroundService
 
     private async Task TickAsync(CancellationToken ct)
     {
+        // Tracker being removed: the uninstall restores Defender, so never turn anything back on.
+        if (RemoteUninstall.Active || File.Exists(TeardownGate.PathIn(_cfg.DataDir)))
+            return;
         var now = DateTimeOffset.UtcNow;
         if (now - _tamperWindowStart > TimeSpan.FromHours(24))
         {

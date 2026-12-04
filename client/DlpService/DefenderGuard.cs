@@ -319,6 +319,12 @@ oot\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct"))
             return new EnforceResult(changed, [], errors, hardened);
         }
 
+        // Before the guard turns anything on for the first time, remember how Defender was set,
+        // so removing the tracker can put it back (DefenderBaseline / RestoreBaseline).
+        if (hardening.Enabled)
+            DefenderBaseline.CaptureIfMissing(() =>
+                DefenderBaseline.FromPrefs(prefs, AsrRuleIds, hardening.AsrAudit ? 2 : 1));
+
         // One snapshot drives every decision; only drifted / missing values are written.
         var ops = new List<DefenderPlan.Op>();
         ops.AddRange(DefenderPlan.TamperFixes(prefs, allowed));
@@ -337,6 +343,32 @@ oot\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct"))
             catch (Exception ex) { errors.Add("drift_read_failed " + Trim(ex.Message, 120)); }
         }
         return new EnforceResult(changed, drift, errors, hardened);
+    }
+
+    /// <summary>
+    /// Tracker removal: undo what the guard turned on (ASR rules, network protection, PUA blocking,
+    /// cloud block level / timeout, Controlled Folder Access + its allow entries) back to the
+    /// values recorded before the first change, or Windows defaults when none were recorded.
+    /// Defender itself (real-time scanning etc.) stays on.
+    /// </summary>
+    public static string RestoreBaseline()
+    {
+        if (!OperatingSystem.IsWindows()) return "n/a";
+        var b = DefenderBaseline.Load();
+        DefenderWmi.Prefs prefs;
+        try { prefs = DefenderWmi.ReadPrefs(); }
+        catch (Exception ex) { return "read failed: " + Trim(ex.Message, 160); }
+
+        var product = ProductAvExclusions.BuildCached();
+        var ops = DefenderBaseline.RestoreOps(prefs, b, AsrRuleIds, product.CfaAllowedApps);
+        var done = new List<string>();
+        var errors = new List<string>();
+        foreach (var op in ops)
+            if (Apply(op, errors)) done.Add(op.Name);
+        try { File.Delete(DefenderBaseline.FilePath); } catch { /* ignore */ }
+        var src = b.Assumed ? "windows defaults" : "saved baseline " + b.CapturedAt.ToString("u");
+        return $"from {src}: restored [{string.Join(", ", done)}]" +
+               (errors.Count > 0 ? " errors [" + string.Join("; ", errors) + "]" : "");
     }
 
     /// <summary>Execute one plan operation through WMI. Errors are collected, never thrown.</summary>
