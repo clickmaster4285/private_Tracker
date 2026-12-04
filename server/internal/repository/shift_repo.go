@@ -268,7 +268,10 @@ func (r *ShiftRepo) Update(ctx context.Context, id int, s *models.Shift) (*model
 func (r *ShiftRepo) CountShiftUsage(ctx context.Context, id int) (int, error) {
 	var count int
 	err := r.pool.QueryRow(ctx,
-		"SELECT COUNT(*) FROM employees WHERE shift_id = $1 AND deleted_at IS NULL", id,
+		`SELECT (SELECT COUNT(*) FROM employees WHERE shift_id = $1 AND deleted_at IS NULL)
+		      + (SELECT COUNT(DISTINCT employee_id) FROM employee_shift_assignments
+		         WHERE shift_id = $1 AND deleted_at IS NULL
+		           AND (end_date IS NULL OR end_date >= CURRENT_DATE))`, id,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count shift usage: %w", err)

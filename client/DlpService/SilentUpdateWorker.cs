@@ -114,9 +114,9 @@ public sealed class SilentUpdateWorker : BackgroundService
     }
 
     /// <summary>Pipe <c>RequestUpdateCheck</c> — wake an immediate pass.</summary>
-    public void RequestImmediateCheck()
+    public void RequestImmediateCheck(bool userInitiated = false)
     {
-        _state.RequestCheck();
+        _state.RequestCheck(userInitiated);
         _nextAllowedAttempt = DateTimeOffset.MinValue;
         try { _wake.Release(); } catch (SemaphoreFullException) { /* already awake */ }
     }
@@ -222,6 +222,20 @@ public sealed class SilentUpdateWorker : BackgroundService
                 UpdatePaths.ClearUpdatePriority();
                 _state.MarkFailure("installer_missing_after_download");
                 ScheduleBackoff();
+                return;
+            }
+
+            // "Update tracker" screen first. The installer starts only once that screen is on the
+            // display (or nobody is signed in); if it cannot be shown, try again in 2 minutes.
+            _state.Set("applying", "showing_update_screen");
+            var procNameForCover = Path.GetFileNameWithoutExtension(ResolveClientExePath() ?? ServiceIdentity.ExecutableName);
+            var cover = await Task.Run(() => UpdateCover.ShowAndWait(procNameForCover, _log, ct), ct);
+            if (cover == UpdateCover.Outcome.Failed)
+            {
+                UpdatePaths.ClearUpdatePriority();
+                _state.Set("available", $"update_screen_not_shown:{info.Version}");
+                _log.LogWarning("Silent update to {Ver} postponed: the update screen did not load", info.Version);
+                _nextAllowedAttempt = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(2);
                 return;
             }
 
@@ -575,9 +589,28 @@ public sealed class SilentUpdateWorker : BackgroundService
         sb.AppendLine($"$serviceExeName = '{PsQuote(serviceExeName)}'");
         // Recovery used by every failure branch after the service was pre-stopped: bring the
         // still-installed service back so the PC is never left without enforcement/tracking.
+        sb.AppendLine($"$coverMarker = '{PsQuote(UpdateCover.MarkerPath)}'");
+        // Admin / IT sessions have no face lock to wait for: the update screen closes when the
+        // helper is done (employee sessions: when the new tracker / face lock is up).
+        sb.AppendLine("function Close-UpdateScreenForOthers {");
+        sb.AppendLine("  try { if ((Get-Content -LiteralPath $coverMarker -ErrorAction Stop) -like '*|other') { Remove-Item -LiteralPath $coverMarker -Force -ErrorAction SilentlyContinue } } catch {}");
+        sb.AppendLine("}");
+        sb.AppendLine($"$serviceExePath = '{PsQuote(Path.Combine(AppContext.BaseDirectory, serviceExeName))}'");
+        sb.AppendLine($"$serviceDisplay = '{PsQuote(ServiceIdentity.ServiceDisplayName)}'");
         sb.AppendLine("function Restore-ServiceAfterFailedApply {");
+        // A failed update leaves the old tracker: close the update screen in every session
+        // (employee too) — never leave a PC behind a screen nobody can close.
+        sb.AppendLine("  Remove-Item -LiteralPath $coverMarker -Force -ErrorAction SilentlyContinue");
         sb.AppendLine("  Write-UpdateLog 'Install failed — restarting existing service so DLP is not left stopped'");
         sb.AppendLine("  try {");
+        // The installer deletes the service before copying files; if it failed after that the
+        // service no longer exists and 'sc start' alone can never bring it back.
+        sb.AppendLine("    $q0 = & sc.exe query $serviceName 2>$null | Out-String");
+        sb.AppendLine("    if (($q0 -match '1060' -or $q0 -match 'does not exist') -and (Test-Path -LiteralPath $serviceExePath)) {");
+        sb.AppendLine("      Write-UpdateLog 'Service registration missing — re-creating it'");
+        sb.AppendLine("      New-Service -Name $serviceName -BinaryPathName ('\"' + $serviceExePath + '\"') -DisplayName $serviceDisplay -StartupType Automatic -ErrorAction SilentlyContinue | Out-Null");
+        sb.AppendLine("      & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 2>$null | Out-Null");
+        sb.AppendLine("    }");
         sb.AppendLine("    & sc.exe start $serviceName 2>$null | Out-Null");
         sb.AppendLine("    for ($i = 0; $i -lt 30; $i++) {");
         sb.AppendLine("      $q = & sc.exe query $serviceName 2>$null | Out-String");
@@ -630,8 +663,17 @@ public sealed class SilentUpdateWorker : BackgroundService
         sb.AppendLine("try {");
         sb.AppendLine("  $setup = Start-Process -FilePath $installer `");
         sb.AppendLine("    -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' `");
-        sb.AppendLine("    -Wait -PassThru");
-        sb.AppendLine("  if ($null -ne $setup) { $exitCode = $setup.ExitCode }");
+        sb.AppendLine("    -PassThru");
+        // 15 min is far above a normal install (~1–3 min). A hung setup is ended and treated as
+        // failed, so the service is restored instead of the PC waiting forever.
+        sb.AppendLine("  if ($null -ne $setup) {");
+        sb.AppendLine("    if (-not $setup.WaitForExit(900000)) {");
+        sb.AppendLine("      Write-UpdateLog 'Installer still running after 15 min — ending it'");
+        sb.AppendLine("      try { $setup.Kill() } catch {}");
+        sb.AppendLine("      Get-Process | Where-Object { $_.Path -match '\\\\is-[0-9A-Za-z]+[.]tmp\\\\' } | Stop-Process -Force -ErrorAction SilentlyContinue");
+        sb.AppendLine("      $exitCode = 124");
+        sb.AppendLine("    } else { $exitCode = $setup.ExitCode }");
+        sb.AppendLine("  }");
         sb.AppendLine("  Write-UpdateLog (\"Installer finished (exit {0})\" -f $exitCode)");
         sb.AppendLine("} catch {");
         sb.AppendLine("  Write-UpdateLog (\"Installer failed: {0}\" -f $_.Exception.Message)");
@@ -688,14 +730,19 @@ public sealed class SilentUpdateWorker : BackgroundService
         sb.AppendLine("} catch {");
         sb.AppendLine("  Write-UpdateLog (\"Service ensure-start failed: {0}\" -f $_.Exception.Message)");
         sb.AppendLine("}");
+        sb.AppendLine("Close-UpdateScreenForOthers");
+        sb.AppendLine("for ($i = 0; $i -lt 240; $i++) {");
+        sb.AppendLine("  if (-not (Test-Path -LiteralPath $coverMarker)) { break }");
+        sb.AppendLine("  if (Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object { ((Get-Date) - $_.StartTime).TotalSeconds -ge 45 }) { break }");
+        sb.AppendLine("  Start-Sleep -Seconds 1");
+        sb.AppendLine("}");
+        sb.AppendLine("Remove-Item -LiteralPath $coverMarker -Force -ErrorAction SilentlyContinue");
         sb.AppendLine("Write-UpdateLog 'SYSTEM silent apply done (service ensure + tracker relaunch requested)'");
         sb.AppendLine("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue");
         var scriptPath = UpdatePaths.ApplyScriptPath;
         File.WriteAllText(scriptPath, sb.ToString());
 
-        // Face Gate PCs: cover the screen BEFORE the installer closes the face lock, so the
-        // employee's desktop is never open during the update.
-        UpdateCover.Show(procName, _log);
+        // The "Update tracker" screen is already up (UpdateCover.ShowAndWait, before this call).
 
         // Detach so Inno can stop/delete this service without killing the helper.
         try

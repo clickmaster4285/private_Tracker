@@ -61,8 +61,17 @@ public sealed class SilentUpdateState
         }
     }
 
-    public void RequestCheck() => Interlocked.Exchange(ref _checkRequested, 1);
+    /// <summary>
+    /// Queue a check. Only a person pressing Update (userInitiated) may skip the 1-hour wait after
+    /// a failed install; the tracker's automatic once-a-minute request must not — it used to, so a
+    /// failing installer was re-run every minute (tracker stopped + restarted each time).
+    /// </summary>
+    public void RequestCheck(bool userInitiated)
+    {
+        if (userInitiated) Interlocked.Exchange(ref _checkRequested, 1);
+    }
 
+    /// <summary>True once after a user-initiated request (force pass).</summary>
     public bool ConsumeCheckRequest() => Interlocked.Exchange(ref _checkRequested, 0) == 1;
 
     public object Snapshot()

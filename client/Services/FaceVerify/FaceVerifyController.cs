@@ -34,6 +34,35 @@ public sealed class FaceVerifyController : IDisposable
     public string StatusTitle { get; private set; } = "Face verification";
     public string StatusDetail { get; private set; } = "Preparing…";
     public string ReferenceImagePath { get; private set; } = "";
+
+    /// <summary>Why this lock opened (banner at the top of the lock screen). Empty = no banner.</summary>
+    public string ReasonTitle { get; private set; } = "";
+    public string ReasonDetail { get; private set; } = "";
+    /// <summary>Warning (red) vs. routine (blue) banner.</summary>
+    public bool ReasonIsWarning { get; private set; }
+
+    /// <summary>Banner text for each way the face lock can be opened (FaceVerifySession.Trigger).</summary>
+    internal static (string Title, string Detail, bool Warning) DescribeTrigger(string? trigger) => (trigger ?? "") switch
+    {
+        "multiple_persons" => ("MORE THAN ONE PERSON DETECTED",
+            "More than one person was in front of this screen. Only you may be in front of the camera — "
+            + "the screen unlocks when only your face is seen.", true),
+        "stranger" => ("UNKNOWN PERSON DETECTED",
+            "Someone who is not the signed-in employee was in front of this screen. "
+            + "The screen unlocks when your own face is seen.", true),
+        "away" => ("YOU LEFT THE PC",
+            "Your face was not seen for a while, so the screen was locked. Look at the camera to continue.", false),
+        "camera_off" => ("CAMERA NOT AVAILABLE",
+            "The camera stopped sending a picture, so the screen was locked. Make sure the camera is connected, "
+            + "switched on and not covered.", true),
+        "update" => ("FACE CHECK AFTER UPDATE",
+            "The tracker was just updated. Look at the camera to confirm it is you.", false),
+        "unlock" => ("WELCOME BACK",
+            "The PC was unlocked. Look at the camera to confirm it is you.", false),
+        "login" or "boot" or "supervisor" => ("SIGN-IN FACE CHECK",
+            "Every sign-in is confirmed with your face. Look at the camera.", false),
+        _ => ("FACE CHECK REQUIRED", "Look at the camera to confirm it is you.", false),
+    };
     public bool AllowClose => _allowClose;
     public string Mode => _mode;
     public double EffectiveThreshold => _effectiveThreshold;
@@ -62,6 +91,7 @@ public sealed class FaceVerifyController : IDisposable
             RaiseChanged();
 
             _session = FaceVerifySession.TryRead();
+            (ReasonTitle, ReasonDetail, ReasonIsWarning) = DescribeTrigger(_session?.Trigger);
             if (_session == null || string.IsNullOrWhiteSpace(_session.EmployeeId))
             {
                 StatusTitle = "Cannot verify";
@@ -447,7 +477,8 @@ public sealed class FaceVerifyController : IDisposable
                     StatusDetail = result.Detail switch
                     {
                         "no_face" => "No face detected — center your face.",
-                        "multiple_faces" => "Only one person in frame.",
+                        "multiple_faces" => "More than one person is in front of the camera — only you may be in view. "
+                            + "The screen unlocks when only your face is seen.",
                         "pad_static" => "Move slightly — static image rejected.",
                         "low_quality" => "Move closer / improve lighting.",
                         "too_far" => "Too far — sit 50–70 cm from the camera.",

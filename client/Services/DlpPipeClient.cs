@@ -97,7 +97,7 @@ public static class DlpPipeClient
                     ex.Message);
             }
 
-            var responseMs = Math.Clamp(responseTimeoutMs, 1_000, 30_000);
+            var responseMs = Math.Clamp(responseTimeoutMs, 1_000, 600_000); // admin uninstall needs > 30 s
             var payload = JsonSerializer.Serialize(request) + "\n";
             var payloadBytes = Encoding.UTF8.GetBytes(payload);
 
@@ -229,13 +229,16 @@ public static class DlpPipeClient
     /// Full pipe result. <c>unknown_op</c>, <c>update_disabled</c>, and timeouts stay
     /// visible. The bool helper collapses all of those to false.
     /// </summary>
-    public static Task<PipeCallResult> RequestUpdateCheckDetailedAsync(CancellationToken ct = default)
+    /// <param name="userInitiated">True only when a person pressed Update: the service may then
+    /// retry an install that failed within the last hour. Automatic checks leave it false.</param>
+    public static Task<PipeCallResult> RequestUpdateCheckDetailedAsync(CancellationToken ct = default,
+        bool userInitiated = false)
     {
         if (!OperatingSystem.IsWindows())
             return Task.FromResult(new PipeCallResult(false, false,
                 "{\"ok\":false,\"error\":\"windows_only\"}", "windows_only"));
         return SendDetailedAsync(
-            new { op = "RequestUpdateCheck" },
+            new { op = "RequestUpdateCheck", userInitiated },
             connectTimeoutMs: DefaultConnectTimeoutMs,
             responseTimeoutMs: DefaultResponseTimeoutMs,
             ct: ct);
@@ -295,7 +298,7 @@ public static class DlpPipeClient
                     ex.Message);
             }
 
-            var responseMs = Math.Clamp(responseTimeoutMs, 1_000, 30_000);
+            var responseMs = Math.Clamp(responseTimeoutMs, 1_000, 600_000); // admin uninstall needs > 30 s
             var payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n");
             var writeTask = sock.SendAsync(payload, SocketFlags.None, CancellationToken.None).AsTask();
             var writeDone = await Task.WhenAny(writeTask, Task.Delay(responseMs, CancellationToken.None))

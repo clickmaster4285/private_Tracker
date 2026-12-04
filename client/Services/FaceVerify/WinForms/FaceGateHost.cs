@@ -119,6 +119,12 @@ internal sealed class FaceGateForm : Form
         base.OnFormClosing(e);
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ExitWindowsEx(uint flags, uint reason);
+
+    /// <summary>Sign the gate session out (EWX_LOGOFF | EWX_FORCE).</summary>
+    private static void SignOutThisSession() => ExitWindowsEx(0x0 | 0x4, 0x80000000);
+
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Control && e.Shift && e.KeyCode == Keys.F12)
@@ -127,10 +133,23 @@ internal sealed class FaceGateForm : Form
             SetStatus("Opening the administrator sign-in…");
             _ = Task.Run(async () =>
             {
-                var (ok, body) = await DlpPipeClient.SendAsync(new { op = "GateAdmin" },
+                var r = await DlpPipeClient.SendDetailedAsync(new { op = "GateAdmin" },
                     connectTimeoutMs: 3_000, responseTimeoutMs: 10_000);
-                if (!ok || !body.Contains("\"ok\":true"))
-                    SetStatus("Could not open the administrator sign-in — is the Alpha service running?");
+                if (r.Connected && !r.TimedOut && r.Body.Contains("\"ok\":true")) return;
+                if (!r.Connected)
+                {
+                    // The Alpha service is not running, so it cannot switch Windows to the normal
+                    // sign-in. Never leave the PC with no way in: sign this gate session out; with
+                    // Shift held Windows skips the automatic gate sign-in and shows the sign-in screen.
+                    for (var i = 8; i > 0; i--)
+                    {
+                        SetStatus($"The Alpha service is not running. Press and HOLD the Shift key now — signing out in {i} s. Keep holding Shift until the Windows sign-in appears.");
+                        await Task.Delay(1000);
+                    }
+                    SignOutThisSession();
+                    return;
+                }
+                SetStatus("Could not open the administrator sign-in — try again.");
             });
         }
         else if (e.Alt && e.KeyCode == Keys.F4)
@@ -244,7 +263,9 @@ internal sealed class FaceGateForm : Form
             _stop = true; // the service signs this gate session out in a moment
             return true;
         }
-        SetStatus($"Recognised {name}, but the profile could not be opened. Trying again…");
+        SetStatus(ok
+            ? $"Recognised {name}, but the profile could not be opened. Trying again…"
+            : $"Recognised {name}, but the Alpha service is not running, so no profile can open. Administrator: Ctrl + Shift + F12.");
         Thread.Sleep(2000);
         return false;
     }

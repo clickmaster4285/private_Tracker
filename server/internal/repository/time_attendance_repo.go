@@ -13,6 +13,7 @@ import (
 
 type ScheduleRecord struct {
 	ShiftID      int
+	Name         string
 	StartTime    string
 	EndTime      string
 	WorkingDays  string
@@ -39,13 +40,13 @@ func NewTimeAttendanceRepo(pool *pgxpool.Pool) *TimeAttendanceRepo {
 func (r *TimeAttendanceRepo) GetScheduleForEmployee(ctx context.Context, employeeID string) (*ScheduleRecord, error) {
 	var row ScheduleRecord
 	err := r.pool.QueryRow(ctx, `
-		SELECT s.id, s.start_time::TEXT, s.end_time::TEXT,
+		SELECT s.id, s.name, s.start_time::TEXT, s.end_time::TEXT,
 		       s.working_days, s.timezone, s.grace_minutes, e.created_at
 		FROM employees e
 		JOIN shifts s ON s.id = e.shift_id AND s.deleted_at IS NULL
 		WHERE e.employee_id = $1 AND e.deleted_at IS NULL
 	`, employeeID).Scan(
-		&row.ShiftID, &row.StartTime, &row.EndTime, &row.WorkingDays,
+		&row.ShiftID, &row.Name, &row.StartTime, &row.EndTime, &row.WorkingDays,
 		&row.Timezone, &row.GraceMinutes, &row.ValidFrom,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {

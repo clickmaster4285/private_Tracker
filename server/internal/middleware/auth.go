@@ -1,11 +1,11 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
-	"github.com/alpha-ai-tracker/server/internal/handlers"
 	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/labstack/echo/v4"
 )
@@ -49,22 +49,24 @@ func JWTAuth(authService *services.AuthService) echo.MiddlewareFunc {
 				})
 			}
 
-			// Set user info in context
-			c.Set("user_id", claims.UserID)
-
-			// Check user status — if not active, clear the cookie and deny access
-			user, err := authService.GetUserByID(c.Request().Context(), claims.UserID)
-			if err != nil {
-				c.Logger().Errorf("failed to load user %s for status check: %v", claims.UserID, err)
-				return next(c)
-			}
-			if user != nil && user.Status != "active" {
-				handlers.ClearAuthCookie(c)
+			// The session must still be live: not logged out by an admin, not expired, user
+			// active. One Redis GET normally (Postgres on a cache miss). Fail closed: a
+			// check that cannot run refuses the request instead of letting it through.
+			if err := authService.CheckSession(c.Request().Context(), claims); err != nil {
+				if errors.Is(err, services.ErrSessionUnavailable) {
+					return c.JSON(http.StatusServiceUnavailable, dto.APIError{
+						Code:    http.StatusServiceUnavailable,
+						Message: "Session check unavailable, try again",
+					})
+				}
 				return c.JSON(http.StatusUnauthorized, dto.APIError{
 					Code:    http.StatusUnauthorized,
-					Message: "Account is not active",
+					Message: "Session ended — sign in again",
 				})
 			}
+
+			c.Set("user_id", claims.UserID)
+			c.Set("session_id", claims.SessionID)
 
 			return next(c)
 		}
@@ -92,8 +94,10 @@ func OptionalAuth(authService *services.AuthService) echo.MiddlewareFunc {
 
 			if tokenString != "" {
 				claims, err := authService.ValidateToken(tokenString)
-				if err == nil && claims.Issuer == "alpha-ai-tracker" {
+				if err == nil && claims.Issuer == "alpha-ai-tracker" &&
+					authService.CheckSession(c.Request().Context(), claims) == nil {
 					c.Set("user_id", claims.UserID)
+					c.Set("session_id", claims.SessionID)
 				}
 			}
 

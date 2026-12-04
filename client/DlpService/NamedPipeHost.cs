@@ -352,7 +352,8 @@ public sealed class NamedPipeHost : BackgroundService
             return op switch
             {
                 "GetUpdateStatus" => JsonSerializer.Serialize(_updateState.Snapshot()),
-                "RequestUpdateCheck" => RequestUpdateCheckJson(),
+                "RequestUpdateCheck" => RequestUpdateCheckJson(
+                    doc.RootElement.TryGetProperty("userInitiated", out var ui) && ui.ValueKind == JsonValueKind.True),
                 // Never gated by DLP on/off: the server's "policy_changed" push must always reach
                 // the pull, or a PC with DLP off would never get the policy that changes it.
                 "RequestPolicyPull" => RequestPolicyPullJson(),
@@ -371,8 +372,15 @@ public sealed class NamedPipeHost : BackgroundService
                 // Teardown unlock must work even when ALPHA_DLP_ENABLED=false (pipe still
                 // listens for update IPC). RequireDlp would return dlp_disabled and leave
                 // AppLocker / USB / hosts stuck after --protected-uninstall.
-                "AuthorizeTeardown" => await AuthorizeTeardownJson(doc.RootElement, ct),
-                "ApplyTeardownGate" => ApplyTeardownGateJson(doc.RootElement),
+                // Removal code typed on the PC: administrators only (a standard account can
+                // never uninstall — 2026-12-04). Same check as AdminUninstall.
+                "AuthorizeTeardown" => RefuseNonAdmin(pipeServer) ?? await AuthorizeTeardownJson(doc.RootElement, ct),
+                // Control Panel uninstall from an administrator account (client.exe --admin-uninstall).
+                // Inno InitializeUninstall: only check who is uninstalling (before "Are you sure?").
+                "AdminUninstallCheck" => await AdminUninstallJson(pipeServer, checkOnly: true),
+                // Inno usUninstall (after "Yes"): tell the web, clear every policy.
+                "AdminUninstall" => await AdminUninstallJson(pipeServer, checkOnly: false),
+                "ApplyTeardownGate" => RefuseNonAdmin(pipeServer) ?? ApplyTeardownGateJson(doc.RootElement),
                 // Tracker in an Alpha-created Windows account asks "who am I?". The SID comes
                 // from the caller's own process token, never from the request body.
                 "MachineAutoLogin" => await MachineAutoLoginJson(pipeServer, ct),
@@ -415,6 +423,39 @@ public sealed class NamedPipeHost : BackgroundService
         return JsonSerializer.Serialize(action(session));
     }
 
+    /// <summary>Windows pipe caller that is not an administrator → refusal JSON; otherwise null.</summary>
+    private static string? RefuseNonAdmin(NamedPipeServerStream? pipeServer)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows()) return null; // Linux socket: unchanged
+        var (ok, reason) = AdminUninstall.CheckCaller(pipeServer);
+        return ok ? null : JsonSerializer.Serialize(new { ok = false, error = reason, message = AdminUninstall.Explain(reason) });
+    }
+
+    private async Task<string> AdminUninstallJson(NamedPipeServerStream? pipeServer, bool checkOnly)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows())
+            return JsonSerializer.Serialize(new { ok = false, error = "windows_only" });
+        var (ok, reason) = AdminUninstall.CheckCaller(pipeServer);
+        var (sid, session) = MachineAccountWorker.PipeClient(pipeServer);
+        var who = MachineInventory.SessionUserName(session);
+        if (!ok)
+        {
+            _logger.LogWarning("Uninstall refused for {Sid} (session {Session} user {User}): {Reason}", sid, session, who, reason);
+            MachineAccountWorker.RaiseSecurityAlert("uninstall_refused", "high",
+                $"Someone tried to uninstall the tracker from Windows account '{who}' — refused ({reason}).", action: "blocked");
+            return JsonSerializer.Serialize(new { ok = false, error = reason, message = AdminUninstall.Explain(reason) });
+        }
+        if (checkOnly)
+            return JsonSerializer.Serialize(new { ok = true, checkOnly = true });
+        var by = string.IsNullOrEmpty(who) ? sid ?? "?" : who;
+        _logger.LogWarning("Uninstall authorized for administrator {User} ({Sid}, {Reason})", by, sid, reason);
+        // Tell the web BEFORE anything is cleared (the PC is gone a few seconds later).
+        var reported = await MachineAccountWorker.ReportLocalUninstallAsync(_cfg, by);
+        _logger.LogInformation("Local uninstall reported to the server: {Reported}", reported);
+        RemoteUninstall.RunForLocalAdmin(_cfg, _logger, by);
+        return JsonSerializer.Serialize(new { ok = true, reported });
+    }
+
     private async Task<string> MachineAutoLoginJson(NamedPipeServerStream? pipeServer, CancellationToken ct)
     {
         if (pipeServer == null || !OperatingSystem.IsWindows())
@@ -452,11 +493,11 @@ public sealed class NamedPipeHost : BackgroundService
         });
     }
 
-    private string RequestUpdateCheckJson()
+    private string RequestUpdateCheckJson(bool userInitiated)
     {
         if (!_cfg.UpdateEnabled)
             return JsonSerializer.Serialize(new { ok = false, error = "update_disabled" });
-        _updateWorker.RequestImmediateCheck();
+        _updateWorker.RequestImmediateCheck(userInitiated);
         return JsonSerializer.Serialize(new { ok = true, queued = true });
     }
 
@@ -642,6 +683,8 @@ public sealed class NamedPipeHost : BackgroundService
         var gate = TeardownGate.PathIn(_cfg.DataDir);
         if (!File.Exists(gate))
             return JsonSerializer.Serialize(new { ok = false, error = "teardown_ok_missing" });
+        if (!TeardownGate.IsTrusted(_cfg.DataDir))
+            return JsonSerializer.Serialize(new { ok = false, error = "teardown_ok_untrusted" });
 
         try
         {
@@ -699,6 +742,7 @@ public sealed class NamedPipeHost : BackgroundService
                     _logger.LogWarning(
                         "Teardown restored Windows logon hours (changed={Changed}, detail={Detail})",
                         lh.Changed, lh.Detail);
+                    _logger.LogWarning("Teardown restored Defender ({Detail})", DefenderGuard.RestoreBaseline());
                     ServiceAclHardener.TryApplyOpen(_logger);
                 }
 

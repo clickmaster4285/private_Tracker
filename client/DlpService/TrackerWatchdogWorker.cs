@@ -70,7 +70,7 @@ internal sealed class TrackerWatchdogWorker : BackgroundService
 
     private void Tick()
     {
-        if (File.Exists(TeardownGate.PathIn(_cfg.DataDir)))
+        if (TeardownGate.IsTrusted(_cfg.DataDir))
             return;
 
         // (One user at a time is enforced by SessionSwitchWorker every 2 s.)

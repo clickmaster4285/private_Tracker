@@ -156,6 +156,68 @@ internal static class UserSessionProcessLauncher
         }
     }
 
+    /// <summary>
+    /// Start <paramref name="exePath"/> as LocalSystem on the desktop of the active console
+    /// session (this service's own token moved to that session). Used for the update screen:
+    /// under lockdown AppLocker lets only SYSTEM run powershell.exe, so a user-token launch was
+    /// refused and the screen never appeared. Returns the process id, or 0 on failure.
+    /// </summary>
+    public static int TryLaunchAsSystemInSession(string exePath, string arguments, ILogger? log = null)
+    {
+        if (!OperatingSystem.IsWindows() || !File.Exists(exePath)) return 0;
+        var sessionId = WTSGetActiveConsoleSessionId();
+        if (sessionId == 0xFFFFFFFF || sessionId == 0) return 0;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, out var own))
+        {
+            log?.LogWarning("Update screen: OpenProcessToken failed (err={Err})", Marshal.GetLastWin32Error());
+            return 0;
+        }
+        try
+        {
+            if (!DuplicateTokenEx(own, TOKEN_ALL_ACCESS, IntPtr.Zero,
+                    SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation, TOKEN_TYPE.TokenPrimary, out var tok))
+            {
+                log?.LogWarning("Update screen: DuplicateTokenEx failed (err={Err})", Marshal.GetLastWin32Error());
+                return 0;
+            }
+            try
+            {
+                var sid = (int)sessionId;
+                if (!SetTokenInformation(tok, TokenSessionId, ref sid, sizeof(int)))
+                {
+                    log?.LogWarning("Update screen: SetTokenInformation failed (err={Err})", Marshal.GetLastWin32Error());
+                    return 0;
+                }
+                var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>(), lpDesktop = @"winsta0\default" };
+                var cmd = new StringBuilder();
+                cmd.Append('"').Append(exePath).Append('"');
+                if (!string.IsNullOrWhiteSpace(arguments)) cmd.Append(' ').Append(arguments);
+                if (!CreateProcessAsUser(tok, null, cmd, IntPtr.Zero, IntPtr.Zero, false,
+                        CREATE_NO_WINDOW, IntPtr.Zero, Path.GetDirectoryName(exePath), ref si, out var pi))
+                {
+                    log?.LogWarning("Update screen: CreateProcessAsUser failed (err={Err})", Marshal.GetLastWin32Error());
+                    return 0;
+                }
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return pi.dwProcessId;
+            }
+            finally { CloseHandle(tok); }
+        }
+        finally { CloseHandle(own); }
+    }
+
+    private const int TokenSessionId = 12;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int infoClass, ref int info, int length);
+
     private const uint TOKEN_ALL_ACCESS = 0x000F01FF;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint CREATE_NO_WINDOW = 0x08000000;

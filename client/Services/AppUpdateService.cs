@@ -324,7 +324,7 @@ public class AppUpdateService : ObservableObject, IHostedService
         }
 
         StatusText = "Asking AlphaAITracker.Service to install the update…";
-        var request = await DlpPipeClient.RequestUpdateCheckDetailedAsync(ct);
+        var request = await DlpPipeClient.RequestUpdateCheckDetailedAsync(ct, userInitiated: true);
         // Status poll distinguishes "already applying" / old service from a dead pipe.
         var status = await DlpPipeClient.GetUpdateStatusDetailedAsync(ct);
         var route = UpdateInstallDecision.Decide(

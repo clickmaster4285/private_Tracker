@@ -90,6 +90,7 @@ func (h *MachineHandler) SecurityAlert(c echo.Context) error {
 		EmployeeID string     `json:"employeeId"`
 		Detail     string     `json:"detail"`
 		OccurredAt *time.Time `json:"occurredAt"`
+		Action     string     `json:"action"`
 	}
 	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.Type) == "" {
 		return apiErr(c, http.StatusBadRequest, "type is required")
@@ -101,6 +102,10 @@ func (h *MachineHandler) SecurityAlert(c echo.Context) error {
 	at := time.Now()
 	if req.OccurredAt != nil && !req.OccurredAt.IsZero() && req.OccurredAt.Before(time.Now().Add(5*time.Minute)) {
 		at = *req.OccurredAt
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action != "alerted" && action != "blocked_failed" {
+		action = "blocked"
 	}
 	ctx := c.Request().Context()
 	screenEmp, deviceMachineID, regMachineID := h.currentDevice(ctx, c.Get("machineUuid").(string))
@@ -115,9 +120,9 @@ func (h *MachineHandler) SecurityAlert(c echo.Context) error {
 	var id string
 	err := h.pool.QueryRow(ctx, `
 		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, 'blocked', $5, 'open', $6)
+		VALUES (gen_random_uuid(), $1, $2, $3, $4, $7, $5, 'open', $6)
 		RETURNING id::text`,
-		clip(emp, 50), machineID, clip(strings.TrimSpace(req.Type), 64), sev, at, clip(req.Detail, 1000)).Scan(&id)
+		clip(emp, 50), machineID, clip(strings.TrimSpace(req.Type), 64), sev, at, clip(req.Detail, 1000), action).Scan(&id)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to save alert")
 	}

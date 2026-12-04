@@ -20,7 +20,15 @@ internal static class LogonHoursPlan
         string Timezone,
         IReadOnlyDictionary<string, string> WeeklyPattern, // "mon" → "09:00-17:00"
         IReadOnlySet<string> HolidayDates,                  // "yyyy-MM-dd" in the shift timezone
-        IReadOnlyDictionary<string, Extra>? Extensions = null); // "yyyy-MM-dd" → extra minutes
+        IReadOnlyDictionary<string, Extra>? Extensions = null, // "yyyy-MM-dd" → extra minutes
+        // Server sent datedShifts=true: every shift per work date (several per day, replaced
+        // dates removed). Replaces WeeklyPattern. Null = older server.
+        IReadOnlyList<(string Date, string Start, string End)>? Dated = null);
+
+    /// <summary>The employee has a schedule: main working days, or the server's dated list (an
+    /// empty dated list = every shift this week is replaced / off → account stays closed).</summary>
+    public static bool HasAny([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] Shift? shift) =>
+        shift != null && (shift.WeeklyPattern.Count > 0 || shift.Dated != null);
 
     public const int Bytes = 21;
 
@@ -42,10 +50,18 @@ internal static class LogonHoursPlan
         // Every shift window that can touch the next 168 h (one day of slack each side).
         var windows = new List<(DateTimeOffset Start, DateTimeOffset End)>();
         var firstLocal = TimeZoneInfo.ConvertTime(hour0, zone).Date.AddDays(-1);
-        for (var d = 0; d <= 9; d++)
+        if (shift.Dated != null)
         {
-            if (TryWindow(firstLocal.AddDays(d), shift, zone, out var s, out var e))
+            foreach (var (s, e) in DatedWindows(shift, zone))
                 windows.Add((s - early, e));
+        }
+        else
+        {
+            for (var d = 0; d <= 9; d++)
+            {
+                if (TryWindow(firstLocal.AddDays(d), shift, zone, out var s, out var e))
+                    windows.Add((s - early, e));
+            }
         }
 
         for (var h = 0; h < 168; h++)
@@ -71,6 +87,42 @@ internal static class LogonHoursPlan
     {
         var bit = (int)utc.UtcDateTime.DayOfWeek * 24 + utc.UtcDateTime.Hour;
         return (mask[bit / 8] & (1 << (bit % 8))) != 0;
+    }
+
+    /// <summary>Dated shifts as UTC windows; the date's extra time widens its first start and
+    /// last end (same rule as the tracker's ShiftUnlockGate).</summary>
+    private static List<(DateTimeOffset Start, DateTimeOffset End)> DatedWindows(Shift shift, TimeZoneInfo zone)
+    {
+        var raw = new List<(string Date, DateTime S, DateTime E)>();
+        foreach (var (date, st, en) in shift.Dated ?? [])
+        {
+            if (shift.HolidayDates.Contains(date)) continue;
+            if (!DateTime.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                || !TimeSpan.TryParse(st, CultureInfo.InvariantCulture, out var s)
+                || !TimeSpan.TryParse(en, CultureInfo.InvariantCulture, out var e))
+                continue;
+            var start = day + s;
+            var end = day + e;
+            if (end <= start) end = end.AddDays(1);
+            raw.Add((date, start, end));
+        }
+        if (shift.Extensions != null)
+        {
+            foreach (var date in raw.Select(r => r.Date).Distinct().ToList())
+            {
+                if (!shift.Extensions.TryGetValue(date, out var extra)) continue;
+                int first = -1, last = -1;
+                for (var i = 0; i < raw.Count; i++)
+                {
+                    if (raw[i].Date != date) continue;
+                    if (first < 0 || raw[i].S < raw[first].S) first = i;
+                    if (last < 0 || raw[i].E > raw[last].E) last = i;
+                }
+                raw[first] = (raw[first].Date, raw[first].S.AddMinutes(-Math.Max(0, extra.BeforeMinutes)), raw[first].E);
+                raw[last] = (raw[last].Date, raw[last].S, raw[last].E.AddMinutes(Math.Max(0, extra.AfterMinutes)));
+            }
+        }
+        return raw.Select(r => (new DateTimeOffset(r.S, zone.GetUtcOffset(r.S)), new DateTimeOffset(r.E, zone.GetUtcOffset(r.E)))).ToList();
     }
 
     private static bool TryWindow(DateTime localDate, Shift shift, TimeZoneInfo zone,

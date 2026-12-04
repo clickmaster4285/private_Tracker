@@ -593,6 +593,7 @@ func (s *FaceService) NotifyWorker(jobID string) {
 	if jobID == "" || s.workerURL == "" || s.workerAPIKey == "" || s.httpClient == nil {
 		return
 	}
+	s.markNotified(jobID) // the stuck-job sweep waits a lease window before re-sending it
 	go func() {
 		body, _ := json.Marshal(map[string]string{"jobId": jobID})
 		req, err := http.NewRequest(http.MethodPost, s.workerURL+"/v1/process", bytes.NewReader(body))

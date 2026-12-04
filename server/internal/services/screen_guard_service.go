@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,12 +84,25 @@ func (s *ScreenGuardService) resolveModel(name string) string {
 
 // modelDirs: the configured dir as given (relative to the working dir), then relative to the
 // server folder next to bin\ — the API finds its models however it was started.
+//
+// The phone_worker handover keeps its models in phone_worker/models (the old default was
+// phone_worker/screenguard/models). Both are searched, so a moved folder never leaves the PCs
+// without models — the face lock waits for them, so a missing model locks every PC.
 func (s *ScreenGuardService) modelDirs() []string {
-	dirs := []string{s.modelsDir}
-	if !filepath.IsAbs(s.modelsDir) {
-		if exe, err := os.Executable(); err == nil {
-			base := filepath.Dir(filepath.Dir(exe)) // …/server/bin/x.exe → …/server
-			dirs = append(dirs, filepath.Join(base, s.modelsDir), filepath.Join(filepath.Dir(exe), s.modelsDir))
+	rels := []string{s.modelsDir}
+	for _, alt := range []string{"phone_worker/models", "phone_worker/screenguard/models"} {
+		if filepath.Clean(alt) != filepath.Clean(s.modelsDir) {
+			rels = append(rels, alt)
+		}
+	}
+	var dirs []string
+	for _, rel := range rels {
+		dirs = append(dirs, rel)
+		if !filepath.IsAbs(rel) {
+			if exe, err := os.Executable(); err == nil {
+				base := filepath.Dir(filepath.Dir(exe)) // …/server/bin/x.exe → …/server
+				dirs = append(dirs, filepath.Join(base, rel), filepath.Join(filepath.Dir(exe), rel))
+			}
 		}
 	}
 	return dirs
@@ -170,6 +184,17 @@ func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuar
 	if err != nil {
 		return false, err
 	}
+	// Every ScreenGuard alert also lands in the one alert inbox (bell / pop-up / All alerts page).
+	if inserted && (ev.EventType == "CAPTURE_ALERT" || ev.EventType == "PERSON_ALERT") {
+		t, sev, note := screenGuardAlertText(ev)
+		action := "alerted"
+		if isLockingAlert(ev) {
+			action = "blocked"
+		}
+		if err := s.repo.MirrorToAlertInbox(ctx, ev, t, sev, action, note); err != nil {
+			log.Printf("[screen-guard] copy alert %s to the alert inbox failed: %v", ev.ID, err)
+		}
+	}
 	// The PC locked its screen for this alert: record the lock so an admin can unlock it.
 	if isLockingAlert(ev) {
 		if err := s.repo.CreateLock(ctx, ev); err != nil {
@@ -249,4 +274,42 @@ func payloadFlag(payload json.RawMessage, key string) bool {
 	}
 	v, ok := m[key].(bool)
 	return ok && v
+}
+
+// screenGuardAlertText: inbox type, severity and a plain sentence for a ScreenGuard alert.
+func screenGuardAlertText(ev *repository.ScreenGuardEvent) (string, string, string) {
+	var p struct {
+		Reason    string `json:"reason"`
+		FaceCount int    `json:"face_count"`
+		Lock      bool   `json:"lock"`
+	}
+	_ = json.Unmarshal(ev.Payload, &p)
+	locked := ""
+	if p.Lock {
+		locked = " The screen was locked."
+	}
+	switch {
+	case p.Reason == "multiple_persons":
+		n := ""
+		if p.FaceCount > 1 {
+			n = fmt.Sprintf(" (%d faces)", p.FaceCount)
+		}
+		return "multiple_persons", "high", "More than one person at the PC" + n + "." + locked
+	case p.Reason == "unknown_person":
+		return "unknown_person", "high", "A person who is not the signed-in employee was at the PC." + locked
+	case p.Reason == "camera_blocked" || p.Reason == "camera_covered":
+		return "camera_covered", "critical", "The camera was covered or blocked." + locked
+	case ev.EventType == "CAPTURE_ALERT":
+		prob := ""
+		if ev.CaptureProb != nil {
+			prob = fmt.Sprintf(" (%.0f%% sure)", *ev.CaptureProb*100)
+		}
+		return "phone_capture", "critical", "A phone was pointed at the screen" + prob + "." + locked
+	default:
+		r := p.Reason
+		if r == "" {
+			r = "screen_guard"
+		}
+		return r, "high", "ScreenGuard alert: " + strings.ReplaceAll(r, "_", " ") + "." + locked
+	}
 }

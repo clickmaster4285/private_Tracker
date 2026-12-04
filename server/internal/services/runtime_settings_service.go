@@ -77,7 +77,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		FaceVerify: true, ScreenGuard: true, Webcam: true, Screenshots: true,
 		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
-		DownloadBlock: false, UploadBlock: false,
+		DownloadBlock: false, UploadBlock: false, PortBlock: true,
 	}
 }
 
@@ -110,6 +110,7 @@ var RuntimeDependsOn = map[string][]string{
 	"fileTransferBlock": {"dlpEnabled"},
 	"downloadBlock":     {"dlpEnabled"},
 	"uploadBlock":       {"dlpEnabled"},
+	"portBlock":         {"dlpEnabled"},
 	"networkLockdown":   {"dlpEnabled"},
 	"appBlock":          {"dlpEnabled"},
 	"logonHours":        {"dlpEnabled"},
@@ -146,6 +147,7 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("dlpEnabled", req.DlpEnabled)
 	put("downloadBlock", req.DownloadBlock)
 	put("uploadBlock", req.UploadBlock)
+	put("portBlock", req.PortBlock)
 
 	// A switch turned OFF also turns off everything that needs it (DLP master off = every blocker
 	// off; webcam off = ScreenGuard off). An explicit "off" wins over an "on" in the same request.

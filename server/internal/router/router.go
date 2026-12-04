@@ -46,6 +46,7 @@ func Setup(
 	controlRoomHandler *handlers.ControlRoomHandler,
 	cameraAttendanceHandler *handlers.CameraAttendanceHandler,
 	runtimeSettingsHandler *handlers.RuntimeSettingsHandler,
+	webSessionHandler *handlers.WebSessionHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -260,6 +261,16 @@ func Setup(
 	protected.GET("/auth/profile", authHandler.GetProfile)
 	protected.POST("/auth/logout", authHandler.Logout)
 
+	// Web sessions: Settings → Active Sessions (list + log out now) and the per-tab push
+	// socket that logs a revoked browser out immediately. The WS uses a one-time ticket.
+	if webSessionHandler != nil {
+		protected.GET("/auth/sessions", webSessionHandler.List)
+		protected.DELETE("/auth/sessions/:id", webSessionHandler.Revoke)
+		protected.DELETE("/auth/sessions/users/:userId", webSessionHandler.RevokeUser)
+		protected.GET("/auth/session-ticket", webSessionHandler.Ticket)
+		e.GET("/api/v1/auth/session-events", webSessionHandler.Events)
+	}
+
 	// Users
 	users := protected.Group("/users")
 	users.GET("", userHandler.ListUsers)
@@ -287,6 +298,8 @@ func Setup(
 	if faceHandler != nil {
 		employees.POST("/:id/face-enrollment", faceHandler.CreateEnrollment)
 		employees.POST("/:id/face-enrollment/:jobId/retry", faceHandler.RetryEnrollment)
+		employees.POST("/:id/face-enrollment/:jobId/reprocess", faceHandler.ReprocessEnrollment)
+		protected.GET("/face-worker/status", faceHandler.WorkerStatus)
 		// Static "samples" segment before :jobId so image URLs never bind jobId="samples".
 		employees.GET("/:id/face-enrollment/samples/:sampleId/image", faceHandler.GetEnrollmentSampleImage)
 		employees.GET("/:id/face-enrollment/:jobId", faceHandler.GetEnrollmentJob)
@@ -476,6 +489,12 @@ func Setup(
 	extensions.GET("", timeAttendanceHandler.ListShiftExtensions)
 	extensions.POST("", timeAttendanceHandler.CreateShiftExtension)
 	extensions.DELETE("/:id", timeAttendanceHandler.DeleteShiftExtension)
+
+	// Extra shifts per employee per PC, optionally replacing another employee on the same PC.
+	assignments := protected.Group("/shift-assignments")
+	assignments.GET("", timeAttendanceHandler.ListShiftAssignments)
+	assignments.POST("", timeAttendanceHandler.CreateShiftAssignment)
+	assignments.DELETE("/:id", timeAttendanceHandler.DeleteShiftAssignment)
 
 	holidays := protected.Group("/holidays")
 	holidays.GET("", timeAttendanceHandler.ListHolidays)

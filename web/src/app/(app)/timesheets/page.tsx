@@ -27,6 +27,7 @@ const STATUS_LABEL: Record<AttendanceStatus, string> = {
   absent: 'Absent',
   half_day: 'Half Day',
   off_shift: 'Off Shift',
+  replaced: 'Replaced',
   unknown: 'Unknown',
 };
 
@@ -36,6 +37,7 @@ const statusColors: Record<AttendanceStatus, string> = {
   absent: 'bg-destructive/15 text-destructive',
   half_day: 'bg-warning/15 text-warning',
   off_shift: 'bg-info/15 text-info',
+  replaced: 'bg-warning/15 text-warning',
   unknown: 'bg-muted text-muted-foreground',
 };
 

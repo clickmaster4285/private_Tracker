@@ -344,3 +344,16 @@ func (r *ScreenGuardRepo) Unlock(ctx context.Context, id int64, userID, note str
 	}
 	return tag.RowsAffected() > 0, nil
 }
+
+// MirrorToAlertInbox copies a ScreenGuard alert (phone at the screen, more than one person,
+// unknown person, camera covered) into dlp_alerts with the SAME id, so every alert shows in one
+// inbox (web "All alerts", bell, pop-ups). Images stay in screen_guard_events and are fetched by
+// that id. Idempotent (ON CONFLICT DO NOTHING).
+func (r *ScreenGuardRepo) MirrorToAlertInbox(ctx context.Context, ev *ScreenGuardEvent, alertType, severity, action, note string) error {
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'open', $8)
+		ON CONFLICT (id) DO NOTHING`,
+		ev.ID, ev.EmployeeID, ev.MachineID, alertType, severity, action, ev.OccurredAt, note)
+	return err
+}

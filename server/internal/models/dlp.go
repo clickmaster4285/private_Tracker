@@ -107,6 +107,10 @@ type DlpAlert struct {
 	CreatedAt     time.Time         `json:"createdAt"`
 	UpdatedAt     time.Time         `json:"updatedAt"`
 	EmployeeName  string            `json:"employeeName,omitempty"`
+	PcName        string            `json:"pcName,omitempty"`
+	// ScreenGuard alerts (same id as screen_guard_events): camera photo / desktop screenshot.
+	HasSnapshot bool `json:"hasSnapshot"`
+	HasScreen   bool `json:"hasScreen"`
 }
 
 // DlpAlertEvent is one field change in the triage audit trail.

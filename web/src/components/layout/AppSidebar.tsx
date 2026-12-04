@@ -376,6 +376,11 @@ const navSections: NavSection[] = [
         icon: AlertTriangle,
         children: [
           {
+            label: "All Alerts",
+            path: "/alerts",
+            module: "alerts",
+          },
+          {
             label: "DLP Alerts",
             path: "/dlp-alerts",
             module: "dlp-alerts",
@@ -488,6 +493,11 @@ const navSections: NavSection[] = [
             label: "User Management",
             path: "/settings/user-management",
             module: "settings/user-management",
+          },
+          {
+            label: "Active Sessions",
+            path: "/settings/sessions",
+            module: "settings/sessions",
           },
           {
             label: "Notifications",

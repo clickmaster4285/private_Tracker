@@ -298,6 +298,7 @@ internal static class StartupAppEnforcer
             if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
                 !sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (LocalAdmins.IsAdminSid(sid)) continue; // administrators keep their startup apps
             var keyLabel = "HKU\\" + sid;
             try
             {
@@ -394,6 +395,7 @@ internal static class StartupAppEnforcer
                 if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
                     sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
                     continue;
+                if (LocalAdmins.IsAdminSid(sid)) continue; // administrators keep their startup apps
                 var profile = UserProfileDir(sid);
                 ReadRunKey(list, RegistryHive.Users, sid, RunPath, "Run", profile, errors);
                 var folder = UserStartupFolder(sid, profile);

@@ -26,6 +26,9 @@ internal static class DeleteBlockAclEnforcer
     private static string _lastClearFingerprint = "\0";
     private static bool _clearVerified;
 
+    /// <summary>Forget what was applied so the next Apply writes every root again (forced).</summary>
+    internal static void ForgetApplied() => _lastRootsFingerprint = "\0";
+
     public sealed record Result(bool Changed, bool Applied, string Detail);
 
     public static Result Apply() => Apply(TimeSpan.FromSeconds(300));

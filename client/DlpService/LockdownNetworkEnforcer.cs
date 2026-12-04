@@ -91,6 +91,47 @@ internal static class LockdownNetworkEnforcer
     private static DateTimeOffset _lastVerifyUtc = DateTimeOffset.MinValue;
     private static bool _rulesMaybePresent = true; // unknown at boot → verify once
     private static DateTimeOffset _cleanVerifiedUtc = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Windows Firewall is set to "block outgoing" on any profile (registry of the local firewall
+    /// store; 1 = Block). Cheap, and true even when none of Alpha's rules exist anymore — the full
+    /// ActiveStore proof also needs the QUIC rule, so after a cut-off uninstall it said "not
+    /// locked" and Clear skipped the reset, leaving a PC with no internet (lab, 2026-12-04).
+    /// </summary>
+    internal static bool OutboundBlockSet()
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        foreach (var profile in new[] { "DomainProfile", "StandardProfile", "PublicProfile" })
+        {
+            try
+            {
+                using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\" + profile);
+                if (k?.GetValue("DefaultOutboundAction") is int v && v == 1) return true;
+            }
+            catch { /* unreadable → keep checking */ }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// An administrator signed in: put outbound back to Allow right away (same as
+    /// <c>Set-NetFirewallProfile -DefaultOutboundAction Allow</c>), before the slower full Clear.
+    /// </summary>
+    internal static string EnsureOutboundAllowed()
+    {
+        if (!OperatingSystem.IsWindows()) return "unsupported_os";
+        if (!OutboundBlockSet()) return "already_allow";
+        var (ok, _, output) = SetDefaultOutboundAction(block: false);
+        return ok ? "outbound_allow_set" : "outbound_allow_failed: " + output;
+    }
+
+    /// <summary>Forget what was applied so the next Apply writes everything again (forced).</summary>
+    internal static void ForgetApplied()
+    {
+        _lastFingerprint = "";
+        _rulesMaybePresent = true;
+    }
     private static DateTimeOffset _lastTcpKillUtc = DateTimeOffset.MinValue;
 
     public sealed record Result(
@@ -375,19 +416,27 @@ internal static class LockdownNetworkEnforcer
 
             var now = DateTimeOffset.UtcNow;
             if (!_rulesMaybePresent && !hostsCleared && now - _cleanVerifiedUtc < CleanVerifyEvery
-                && !VerifyDefaultOutboundBlocked())
+                && !OutboundBlockSet())
                 return new Result(false, false, 0, false, "lock_absent");
 
             try
             {
+                // Open outbound before the (slow, rule-by-rule) delete: if anything stops this
+                // half-way, the PC keeps its internet. Leftover allow rules are harmless.
+                SetDefaultOutboundAction(block: false);
                 var existing = ListLockRules();
                 foreach (var name in existing)
                     DomainBlockEnforcer.RunNetsh($"advfirewall firewall delete rule name=\"{name}\"");
 
                 var still = existing.Count == 0 ? existing : ListLockRules();
                 if (still.Count > 0)
+                {
+                    // Leftover ALLOW rules are harmless; a leftover default-outbound Block is not
+                    // (the PC would have no internet at all). Always open outbound on Clear.
+                    SetDefaultOutboundAction(block: false);
                     return new Result(false, false, 0, false,
                         "lock_clear_failed:" + string.Join(",", still.Take(8)));
+                }
 
                 SetDefaultOutboundAction(block: false);
                 _rulesMaybePresent = false;
@@ -397,6 +446,7 @@ internal static class LockdownNetworkEnforcer
             }
             catch (Exception ex)
             {
+                try { SetDefaultOutboundAction(block: false); } catch { /* best effort */ }
                 return new Result(false, false, 0, false, "lock_clear_failed:" + ex.Message);
             }
         }

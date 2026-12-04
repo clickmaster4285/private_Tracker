@@ -116,7 +116,7 @@ func (h *AuthHandler) Login(c echo.Context) error {
 		})
 	}
 
-	resp, err := h.authService.Login(c.Request().Context(), &req)
+	resp, err := h.authService.Login(c.Request().Context(), &req, c.RealIP(), c.Request().UserAgent())
 	if err != nil {
 		// 403 (not 401) for a suspended account: the credentials were valid, the
 		// account is simply not authorized, and the web shows the message as-is.
@@ -151,8 +151,15 @@ func (h *AuthHandler) Refresh(c echo.Context) error {
 		})
 	}
 
-	resp, err := h.authService.RefreshSession(c.Request().Context(), rawRefresh)
+	resp, err := h.authService.RefreshSession(c.Request().Context(), rawRefresh, c.RealIP())
 	if err != nil {
+		// The session check could not run (DB down): keep the cookies, ask the web to retry.
+		if errors.Is(err, services.ErrSessionUnavailable) {
+			return c.JSON(http.StatusServiceUnavailable, dto.APIError{
+				Code:    http.StatusServiceUnavailable,
+				Message: "Session check unavailable, try again",
+			})
+		}
 		if errors.Is(err, services.ErrAccountSuspended) {
 			ClearAuthCookie(c)
 			return c.JSON(http.StatusForbidden, dto.APIError{
@@ -176,9 +183,11 @@ func (h *AuthHandler) Refresh(c echo.Context) error {
 
 // Logout handles POST /api/v1/auth/logout
 func (h *AuthHandler) Logout(c echo.Context) error {
-	// Revoke the presented refresh token so it can never mint another access token
-	if err := h.authService.RevokeRefreshToken(c.Request().Context(), readCookie(c, refreshCookieName)); err != nil {
-		c.Logger().Errorf("failed to revoke refresh token: %v", err)
+	// End this browser's session (and its refresh tokens) so it can never mint another
+	// access token, and close any other tab of the same session.
+	sessionID, _ := c.Get("session_id").(string)
+	if err := h.authService.Logout(c.Request().Context(), sessionID, readCookie(c, refreshCookieName)); err != nil {
+		c.Logger().Errorf("failed to end session: %v", err)
 	}
 
 	ClearAuthCookie(c)

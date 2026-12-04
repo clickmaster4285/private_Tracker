@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { APP_NAME } from "@/config";
 import AppSidebar from "./AppSidebar";
 import TopBar from "./TopBar";
+import { AlertFeedProvider } from "@/components/alerts/AlertFeed";
 
 const pageTitles: Record<string, string> = {
   "/dashboard": "Dashboard",
@@ -54,6 +55,7 @@ const pageTitles: Record<string, string> = {
   "/settings/notifications": "Notification Config",
   "/settings/user-management": "User Management",
   "/settings/profile": "My Profile",
+  "/alerts": "All Alerts",
 };
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -64,6 +66,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const title = pageTitles[pathname] || APP_NAME;
 
   return (
+    <AlertFeedProvider>
     <div className="flex h-screen overflow-hidden bg-background">
       <AppSidebar
         collapsed={collapsed}
@@ -76,5 +79,6 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         <main className="flex-1 overflow-y-auto p-4 lg:p-6">{children}</main>
       </div>
     </div>
+    </AlertFeedProvider>
   );
 }

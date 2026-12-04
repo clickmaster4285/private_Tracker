@@ -19,6 +19,7 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/jobs"
 	"github.com/alpha-ai-tracker/server/internal/queue"
 	goredis "github.com/alpha-ai-tracker/server/internal/redis"
+	goredisv9 "github.com/redis/go-redis/v9"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/router"
 	"github.com/alpha-ai-tracker/server/internal/scale"
@@ -88,6 +89,21 @@ func main() {
 	timeAttendanceRepo := repository.NewTimeAttendanceRepo(pool)
 	authService := services.NewAuthService(userRepo, rbacRepo, refreshTokenRepo, cfg.JWT, cfg.Admin)
 	userService := services.NewUserService(userRepo, rbacRepo, employeeRepo)
+	// Web-dashboard sessions (migration 097): Settings → Active Sessions + instant logout.
+	var sessionRedis *goredisv9.Client
+	if redisClient != nil {
+		sessionRedis = redisClient.Underlying()
+	}
+	webSessionService := services.NewWebSessionService(repository.NewWebSessionRepo(pool), sessionRedis)
+	authService.SetSessions(webSessionService)
+	// Suspending or deleting a user logs every browser of that user out at once.
+	userService.SetSessionRevoker(func(ctx context.Context, userID, reason string) {
+		if n, err := webSessionService.RevokeAllForUser(ctx, userID, "", "", reason); err != nil {
+			log.Printf("[sessions] revoke user %s (%s): %v", userID, reason, err)
+		} else if n > 0 {
+			log.Printf("[sessions] user %s %s: %d session(s) logged out", userID, reason, n)
+		}
+	})
 	employeeService := services.NewEmployeeService(employeeRepo, shiftRepo, redisClient)
 	departmentService := services.NewDepartmentService(departmentRepo, employeeRepo)
 	geofenceRepo := repository.NewGeofenceRepo(pool)
@@ -173,6 +189,9 @@ func main() {
 	// face lock / end-of-shift sign-out use the new hours (not the 5-minute schedule timer).
 	shiftService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
 	employeeService.SetShiftChangeNotifier(presenceHub.BroadcastPolicyChanged)
+	employeeService.SetShiftPCCheck(func(ctx context.Context, employeeID string, shiftID int) (string, error) {
+		return repository.MainShiftPCConflict(ctx, pool, employeeID, shiftID, "")
+	})
 	timeAttendanceService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
 
 	// Phase 2: when Redis is up, share presence + watch tickets + publisher routing.
@@ -289,6 +308,7 @@ func main() {
 	defer cctvLive.Shutdown()
 	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
 	runtimeSettingsHandler := handlers.NewRuntimeSettingsHandler(runtimeSettingsService, accessChecker)
+	webSessionHandler := handlers.NewWebSessionHandler(webSessionService, accessChecker)
 	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
 	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
 
@@ -363,6 +383,8 @@ func main() {
 	// Background jobs (Asynq when Redis+enabled; else in-process tickers)
 	// ────────────────
 	sweepCtx, sweepCancel := context.WithCancel(context.Background())
+	// Face enrolment jobs created while face_worker was stopped: re-send them once it is back.
+	faceService.StartStuckJobSweep(sweepCtx, time.Minute)
 	defer sweepCancel()
 
 	useAsynq := cfg.Scale.AsynqEnabled && redisClient != nil
@@ -427,7 +449,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler, webSessionHandler)
 	// CIIS sync status for the web Employees page (signed-in web users only).
 	e.GET("/api/v1/integration/ciis/status", jobs.StatusHandler(pool, ciisSync != nil), appMiddleware.JWTAuth(authService))
 	if ciisSync != nil {
@@ -463,8 +485,17 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
+	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled) // admin removed it via Control Panel
 	machineSelf.POST("/alerts", machineHandler.SecurityAlert) // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
+	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).
+	alertFeed := handlers.NewAlertFeedHandler(pool, accessChecker)
+	alertFeed.Start(sweepCtx)
+	alertsAdmin := e.Group("/api/v1/alerts", appMiddleware.JWTAuth(authService))
+	alertsAdmin.GET("/feed-ticket", alertFeed.Ticket)
+	alertsAdmin.GET("/unread-count", alertFeed.UnreadCount)
+	alertsAdmin.POST("/seen", alertFeed.MarkSeen)
+	e.GET("/api/v1/alerts/feed", alertFeed.Feed) // WebSocket, one-time ticket from feed-ticket
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
@@ -477,6 +508,8 @@ func main() {
 	machinesAdmin.PUT("/:id/face-gate", machineHandler.SetFaceGate)
 	machinesAdmin.PUT("/:id/settings", machineHandler.SetSettings)
 	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
+	machineHandler.SetAccessChecker(accessChecker)
+	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall) // "Remove tracker" (company admin)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

@@ -31,6 +31,7 @@ import (
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	goredis "github.com/alpha-ai-tracker/server/internal/redis"
+	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -53,6 +54,9 @@ type MachineHandler struct {
 
 	// Real-time push to open web PCs pages (machine_events.go).
 	events *machineEvents
+
+	// Server-side RBAC for destructive actions ("Remove tracker" = company admin only).
+	access *services.AccessChecker
 
 	// Face Gate templates (machine_face_gate.go).
 	faces *services.FaceService
@@ -151,6 +155,8 @@ type machineView struct {
 	AdminProtect  bool                    `json:"adminProtect"`
 	AdminStatus   string                  `json:"adminStatus"`
 	LastPassword  *machinePasswordStatus  `json:"lastPassword"`
+	// Latest "Remove tracker" request: pending → sent → applied (uninstalling) / failed.
+	LastUninstall *machinePasswordStatus `json:"lastUninstall"`
 }
 
 type machinePasswordStatus struct {
@@ -554,6 +560,83 @@ func (h *MachineHandler) SetPassword(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
 }
 
+// SetAccessChecker enables the company-admin check on Uninstall.
+func (h *MachineHandler) SetAccessChecker(a *services.AccessChecker) { h.access = a }
+
+// Uninstall handles POST /api/v1/machines/:id/uninstall — "Remove tracker" on the PC page.
+// Company admin only. The PC's service picks the command up on its next sync (seconds while it
+// is online), clears every policy (AppLocker, lockdown, USB, …) and runs the uninstaller.
+func (h *MachineHandler) Uninstall(c echo.Context) error {
+	ctx := c.Request().Context()
+	userID, _ := c.Get("user_id").(string)
+	if h.access == nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check not configured")
+	}
+	_, isAdmin, _, err := h.access.Check(ctx, userID)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check failed")
+	}
+	if !isAdmin {
+		return apiErr(c, http.StatusForbidden, "Only the company admin can remove the tracker from a PC")
+	}
+	var exists bool
+	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id=$1)`, c.Param("id")).Scan(&exists); err != nil || !exists {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	var pending bool
+	_ = h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machine_commands
+		WHERE machine_uuid=$1 AND kind='uninstall' AND status IN ('pending','sent'))`, c.Param("id")).Scan(&pending)
+	if pending {
+		return c.JSON(http.StatusOK, map[string]string{"status": "already_queued"})
+	}
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_commands (machine_uuid, kind, target_user) VALUES ($1, 'uninstall', '')`,
+		c.Param("id")); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to queue removal: "+err.Error())
+	}
+	h.notify(c.Param("id"))
+	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
+}
+
+// LocalUninstalled handles POST /api/v1/machines/self/uninstalled {by, how} (machine token).
+// A Windows administrator removed the tracker on the PC itself (Control Panel). Recorded as a
+// finished "uninstall" command (target_user = who did it) so the PC page shows "Removed on the
+// PC by …", plus a live alert. The PC sends it just before its service is deleted.
+func (h *MachineHandler) LocalUninstalled(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Get("machineUuid").(string)
+	var req struct {
+		By  string `json:"by"`
+		How string `json:"how"`
+	}
+	_ = c.Bind(&req)
+	by := strings.TrimSpace(req.By)
+	if by == "" {
+		by = "an administrator"
+	}
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_commands (machine_uuid, kind, target_user, status)
+		VALUES ($1, 'uninstall', $2, 'applied')`, mid, clip("local:"+by, 120)); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to record the uninstall: "+err.Error())
+	}
+	// Any web "Remove tracker" still waiting is done too.
+	_, _ = h.pool.Exec(ctx, `UPDATE machine_commands SET status='applied', updated_at=NOW()
+		WHERE machine_uuid=$1 AND kind='uninstall' AND status IN ('pending','sent')`, mid)
+
+	_, deviceMachineID, regMachineID := h.currentDevice(ctx, mid)
+	machineID := deviceMachineID
+	if machineID == "" {
+		machineID = regMachineID
+	}
+	var host string
+	_ = h.pool.QueryRow(ctx, `SELECT hostname FROM machines WHERE id=$1`, mid).Scan(&host)
+	_, _ = h.pool.Exec(ctx, `
+		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
+		VALUES (gen_random_uuid(), '', $1, 'tracker_uninstalled', 'high', 'alerted', NOW(), 'open', $2)`,
+		machineID, clip(fmt.Sprintf("The tracker was uninstalled on %s by Windows administrator '%s' (Control Panel). Monitoring of this PC has stopped.", host, by), 1000))
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
+}
+
 // LoginCode handles POST /api/v1/machines/self/login-code {windowsSid}. Only the
 // DlpService calls it, after reading the SID from the pipe caller's own process token.
 func (h *MachineHandler) LoginCode(c echo.Context) error {
@@ -644,6 +727,24 @@ func (h *MachineHandler) List(c echo.Context) error {
 		prows.Close()
 	}
 
+	urows, err := h.pool.Query(ctx, `
+		SELECT DISTINCT ON (machine_uuid) machine_uuid::text, target_user, status, error, updated_at
+		FROM machine_commands WHERE kind = 'uninstall'
+		ORDER BY machine_uuid, created_at DESC`)
+	if err == nil {
+		for urows.Next() {
+			var umid string
+			var us machinePasswordStatus
+			if urows.Scan(&umid, &us.User, &us.Status, &us.Error, &us.UpdatedAt) == nil {
+				if m := byID[umid]; m != nil {
+					cp := us
+					m.LastUninstall = &cp
+				}
+			}
+		}
+		urows.Close()
+	}
+
 	arows, err := h.pool.Query(ctx, `
 		SELECT a.machine_uuid, a.employee_id, COALESCE(e.name,''), a.windows_user, a.windows_sid,
 		       CASE WHEN e.deleted_at IS NOT NULL AND a.status <> 'removed' THEN 'removing' ELSE a.status END,
@@ -688,6 +789,12 @@ func (h *MachineHandler) Assign(c echo.Context) error {
 	}
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to load employee")
+	}
+	// The same main shift is never held by two employees on the same PC.
+	if conflict, cerr := repository.MainShiftPCConflictForNewMember(ctx, h.pool, strings.TrimSpace(req.EmployeeID), mid); cerr != nil {
+		return apiErr(c, http.StatusInternalServerError, cerr.Error())
+	} else if conflict != "" {
+		return apiErr(c, http.StatusConflict, conflict)
 	}
 
 	// Already assigned (or being removed) on this PC → bring it back instead of duplicating.

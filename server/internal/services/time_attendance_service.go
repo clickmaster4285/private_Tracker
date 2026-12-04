@@ -24,7 +24,7 @@ func NewTimeAttendanceService(repo *repository.TimeAttendanceRepo) *TimeAttendan
 }
 
 func (s *TimeAttendanceService) GetSchedule(ctx context.Context, employeeID string) (*dto.ScheduleResponse, error) {
-	schedule, err := s.repo.GetScheduleForEmployee(ctx, employeeID)
+	schedule, err := s.loadSchedule(ctx, employeeID)
 	if err != nil || schedule == nil {
 		return nil, err
 	}
@@ -41,7 +41,13 @@ func (s *TimeAttendanceService) GetSchedule(ctx context.Context, employeeID stri
 	if err != nil {
 		return nil, err
 	}
+	dated, err := s.datedShifts(ctx, employeeID, schedule, location)
+	if err != nil {
+		return nil, err
+	}
 	return &dto.ScheduleResponse{
+		DatedShifts:   true,
+		Shifts:        dated,
 		Extensions:    extensions,
 		ID:            strconv.Itoa(schedule.ShiftID),
 		Timezone:      schedule.Timezone,
@@ -92,7 +98,7 @@ func (s *TimeAttendanceService) DeleteHoliday(ctx context.Context, id int) (bool
 }
 
 func (s *TimeAttendanceService) AttendanceToday(ctx context.Context, employeeID string) (dto.AttendanceResponse, error) {
-	schedule, err := s.repo.GetScheduleForEmployee(ctx, employeeID)
+	schedule, err := s.loadSchedule(ctx, employeeID)
 	if err != nil {
 		return dto.AttendanceResponse{}, err
 	}
@@ -123,7 +129,7 @@ func (s *TimeAttendanceService) AttendanceDayCounts(
 	}
 	now := time.Now()
 	for _, employeeID := range employeeIDs {
-		schedule, err := s.repo.GetScheduleForEmployee(ctx, employeeID)
+		schedule, err := s.loadSchedule(ctx, employeeID)
 		if err != nil {
 			return out, err
 		}
@@ -160,7 +166,7 @@ func (s *TimeAttendanceService) AttendanceRange(
 	employeeID, fromValue, toValue string,
 	page, perPage int,
 ) (*dto.AttendanceRangeResponse, error) {
-	schedule, err := s.repo.GetScheduleForEmployee(ctx, employeeID)
+	schedule, err := s.loadSchedule(ctx, employeeID)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +228,7 @@ func (s *TimeAttendanceService) AttendanceRange(
 func (s *TimeAttendanceService) DaySessionEvents(
 	ctx context.Context, employeeID, dateValue string,
 ) (*dto.DaySessionEventsResponse, error) {
-	schedule, err := s.repo.GetScheduleForEmployee(ctx, employeeID)
+	schedule, err := s.loadSchedule(ctx, employeeID)
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +383,24 @@ func (s *TimeAttendanceService) attendanceForDay(
 	status := "unknown"
 	lateMinutes := 0
 	offShift := 0.0
+
+	// Extra shifts / replacements on this date → the multi-shift rules.
+	if schedule != nil {
+		assigns, aerr := s.repo.ListShiftAssignmentsTouching(ctx, employeeID, dayStart, dayStart)
+		if aerr != nil {
+			return dto.AttendanceResponse{}, aerr
+		}
+		if len(assigns) > 0 || schedule.ShiftID == 0 {
+			days := buildDayShifts(employeeID, dayStart, location, schedule, assigns, len(holidays) > 0)
+			return attendanceMulti(dto.AttendanceResponse{
+				EmployeeID: employeeID, WorkDate: dayStart.Format("2006-01-02"),
+				Timezone: schedule.Timezone,
+				FirstActiveAt: first, LastActiveAt: last,
+				ActiveSeconds: int(math.Round(active)), IdleSeconds: int(math.Round(idle)),
+				ArrivalSource: arrivalSource, VerifiedArrivalAt: verified,
+			}, days, first, last, presence, location), nil
+		}
+	}
 
 	if schedule != nil {
 		shiftValue, scheduled := weeklyPattern(schedule)[weekdayKey(dayStart.Weekday())]

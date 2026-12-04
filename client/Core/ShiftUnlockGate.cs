@@ -18,7 +18,12 @@ public static class ShiftUnlockGate
     public const string NoShiftMessage = "No shift is assigned to you. Go to HR and update your shift.";
 
     /// <summary>True when the schedule has at least one working day (an empty pattern = no shift).</summary>
-    public static bool HasShift(Schedule? schedule) => schedule != null && schedule.WeeklyPattern.Count > 0;
+    public static bool HasShift(Schedule? schedule) =>
+        schedule != null && (schedule.WeeklyPattern.Count > 0 || schedule.Dated != null);
+
+    /// <summary>One shift on one work date from the server's <c>shifts</c> list (several per day
+    /// when the employee has extra / replacement shifts). End &lt;= Start = ends the next day.</summary>
+    public sealed record DatedWindow(string Date, string Start, string End);
 
     /// <summary>Extra time an admin gave for one work date ("Give extra time").</summary>
     public sealed record Extra(int BeforeMinutes, int AfterMinutes);
@@ -27,7 +32,10 @@ public static class ShiftUnlockGate
         string Timezone,
         IReadOnlyDictionary<string, string> WeeklyPattern,
         IReadOnlySet<string> HolidayDates,
-        IReadOnlyDictionary<string, Extra>? Extensions = null); // key "yyyy-MM-dd" (shift timezone)
+        IReadOnlyDictionary<string, Extra>? Extensions = null, // key "yyyy-MM-dd" (shift timezone)
+        // Server sent datedShifts=true: these windows replace WeeklyPattern (main shift minus
+        // replaced dates + extra / replacement shifts). Null = older server → WeeklyPattern.
+        IReadOnlyList<DatedWindow>? Dated = null);
 
     public sealed record Decision(
         bool Allowed,
@@ -41,10 +49,21 @@ public static class ShiftUnlockGate
     {
         var zone = ResolveZone(schedule?.Timezone);
         // No shift assigned / never synced → do not lock people out.
-        if (schedule == null || schedule.WeeklyPattern.Count == 0)
+        if (schedule == null || (schedule.WeeklyPattern.Count == 0 && schedule.Dated == null))
             return new Decision(true, "no_schedule", null, null, zone);
 
         var early = TimeSpan.FromMinutes(Math.Clamp(earlyMinutes, 0, 240));
+        if (schedule.Dated != null)
+        {
+            var windows = DatedWindows(schedule, zone);
+            foreach (var (ws, we) in windows)
+                if (nowUtc >= ws - early && nowUtc < we)
+                    return new Decision(true, "in_shift", ws, we, zone);
+            foreach (var (ws, we) in windows)
+                if (ws - early > nowUtc)
+                    return new Decision(false, "outside_shift", ws - early, we, zone);
+            return new Decision(false, "no_upcoming_shift", null, null, zone);
+        }
         var localNow = TimeZoneInfo.ConvertTime(nowUtc, zone);
         var today = localNow.Date;
 
@@ -98,6 +117,86 @@ public static class ShiftUnlockGate
         start = new DateTimeOffset(startLocal, zone.GetUtcOffset(startLocal));
         end = new DateTimeOffset(endLocal, zone.GetUtcOffset(endLocal));
         return true;
+    }
+
+    /// <summary>
+    /// Every dated shift as a UTC window, sorted; the date's extra time widens its first start
+    /// and last end; back-to-back or overlapping windows are joined (08-14 + 14-19 + 19-00 is one
+    /// window), so nobody is signed out between two of their own shifts.
+    /// </summary>
+    public static List<(DateTimeOffset Start, DateTimeOffset End)> DatedWindows(Schedule schedule, TimeZoneInfo zone)
+    {
+        var raw = new List<(string Date, DateTime S, DateTime E)>();
+        foreach (var w in schedule.Dated ?? [])
+        {
+            if (schedule.HolidayDates.Contains(w.Date)) continue;
+            if (!DateTime.TryParseExact(w.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                || !TimeSpan.TryParse(w.Start, CultureInfo.InvariantCulture, out var s)
+                || !TimeSpan.TryParse(w.End, CultureInfo.InvariantCulture, out var e))
+                continue;
+            var start = day + s;
+            var end = day + e;
+            if (end <= start) end = end.AddDays(1);
+            raw.Add((w.Date, start, end));
+        }
+        // Extra time: before the date's first shift, after its last.
+        if (schedule.Extensions != null)
+        {
+            foreach (var date in raw.Select(r => r.Date).Distinct().ToList())
+            {
+                if (!schedule.Extensions.TryGetValue(date, out var extra)) continue;
+                int first = -1, last = -1;
+                for (var i = 0; i < raw.Count; i++)
+                {
+                    if (raw[i].Date != date) continue;
+                    if (first < 0 || raw[i].S < raw[first].S) first = i;
+                    if (last < 0 || raw[i].E > raw[last].E) last = i;
+                }
+                raw[first] = (raw[first].Date, raw[first].S.AddMinutes(-Math.Max(0, extra.BeforeMinutes)), raw[first].E);
+                raw[last] = (raw[last].Date, raw[last].S, raw[last].E.AddMinutes(Math.Max(0, extra.AfterMinutes)));
+            }
+        }
+        var list = raw
+            .Select(r => (Start: new DateTimeOffset(r.S, zone.GetUtcOffset(r.S)), End: new DateTimeOffset(r.E, zone.GetUtcOffset(r.E))))
+            .OrderBy(w => w.Start)
+            .ToList();
+        var merged = new List<(DateTimeOffset Start, DateTimeOffset End)>();
+        foreach (var w in list)
+        {
+            if (merged.Count > 0 && w.Start <= merged[^1].End)
+            {
+                if (w.End > merged[^1].End) merged[^1] = (merged[^1].Start, w.End);
+            }
+            else merged.Add(w);
+        }
+        return merged;
+    }
+
+    /// <summary>Parse the server's <c>shifts</c> array (<c>[{date, start, end, …}]</c>).</summary>
+    public static IReadOnlyList<DatedWindow> ParseDated(JsonElement array)
+    {
+        var result = new List<DatedWindow>();
+        if (array.ValueKind != JsonValueKind.Array) return result;
+        foreach (var x in array.EnumerateArray())
+        {
+            string Str(string n) => x.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+            var date = Str("date");
+            if (date.Length > 10) date = date[..10];
+            var start = Str("start");
+            var end = Str("end");
+            if (date.Length == 10 && start.Length > 0 && end.Length > 0)
+                result.Add(new DatedWindow(date, start, end));
+        }
+        return result;
+    }
+
+    /// <summary>The server's <c>datedShifts</c> + <c>shifts</c> fields, or null when it is an
+    /// older server (then WeeklyPattern is used).</summary>
+    public static IReadOnlyList<DatedWindow>? ParseDatedFromSchedule(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (!root.TryGetProperty("datedShifts", out var flag) || flag.ValueKind != JsonValueKind.True) return null;
+        return root.TryGetProperty("shifts", out var arr) ? ParseDated(arr) : [];
     }
 
     public static TimeZoneInfo ResolveZone(string? id)

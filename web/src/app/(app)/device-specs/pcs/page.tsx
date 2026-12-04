@@ -103,6 +103,16 @@ export default function PcsPage() {
                       <td className="px-4 py-3 font-mono text-xs">{m.ipAddresses.join(', ') || '—'}</td>
                       <td className="px-4 py-3">
                         <OnlineBadge online={m.online} />
+                        {m.lastUninstall?.status === 'applied' && (
+                          <span
+                            className="ml-2 rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive"
+                            title={m.lastUninstall.user?.startsWith('local:')
+                              ? `Uninstalled on the PC by ${m.lastUninstall.user.slice(6)}`
+                              : 'Removed from the web'}
+                          >
+                            Tracker removed
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         {screen ? (

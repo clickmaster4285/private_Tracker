@@ -10,7 +10,41 @@ internal static class ProductAvExclusions
     public sealed record Set(
         IReadOnlyList<string> Paths,
         IReadOnlyList<string> Processes,
-        IReadOnlyList<string> CfaAllowedApps);
+        IReadOnlyList<string> CfaAllowedApps)
+    {
+        /// <summary>ASR-only exclusions for our own installer's unpack step (see <see cref="InstallerAsrPatterns"/>).</summary>
+        public IReadOnlyList<string> InstallerAsr { get; init; } = [];
+    }
+
+    /// <summary>
+    /// Our Windows installer (Inno Setup) first unpacks its second stage to
+    /// "&lt;temp&gt;\is-XXXX.tmp\AlphaAITracker-Setup-x.y.z.tmp" and runs it. For the silent update
+    /// that temp is SYSTEM's (C:\Windows\SystemTemp on Windows 11, C:\Windows\Temp before).
+    /// Defender's ASR rule "block executables unless they meet prevalence / age / trusted list"
+    /// (01443614-…, switched on by this guard) treats that unsigned, rarely seen file as untrusted
+    /// and kills it, so every update failed with Inno exit 1. These patterns exempt only that
+    /// file (and Inno's 64-bit helper) from ASR rules — Defender still scans them for malware,
+    /// and only SYSTEM / Administrators can write to these folders.
+    /// </summary>
+    internal static IReadOnlyList<string> InstallerAsrPatterns()
+    {
+        var list = new List<string>();
+        string win;
+        try { win = Environment.GetFolderPath(Environment.SpecialFolder.Windows); }
+        catch { return list; }
+        if (string.IsNullOrWhiteSpace(win)) return list;
+        var setupTmp = ServiceIdentity.DataFolderName + "-Setup-*.tmp";
+        foreach (var temp in new[] { "SystemTemp", "Temp" })
+        {
+            var dir = Path.Combine(win, temp, "is-*.tmp");
+            list.Add(Path.Combine(dir, setupTmp));
+            list.Add(Path.Combine(dir, "_isetup", "_setup64.tmp"));
+            // Uninstaller (remote "Remove tracker"): unins000.exe re-runs itself from a temp copy.
+            list.Add(Path.Combine(dir, "_unins*.tmp"));
+            list.Add(Path.Combine(win, temp, "_iu*.tmp"));
+        }
+        return list;
+    }
 
     /// <summary>
     /// Builds the product exclusion set for the current machine layout.
@@ -79,7 +113,10 @@ internal static class ProductAvExclusions
         return new Set(
             paths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList(),
             processes.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList(),
-            cfaApps.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList());
+            cfaApps.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList())
+        {
+            InstallerAsr = InstallerAsrPatterns(),
+        };
     }
 
     /// <summary>Flat allowlist strings (paths + processes) for the remover side.</summary>

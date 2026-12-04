@@ -3,6 +3,330 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-04: **Port Control on/off moved to Runtime Policies + client `.env` trimmed to what the web
+>   does not own (server + web + DlpService + client/.env).** Root cause of "mouse blocked on the web,
+>   still works on the PC": the org bundle never sent `portBlock`, so each PC followed its local
+>   `ALPHA_DLP_PORT_BLOCK` (lab PC `service.env`: false, like every other blocker key there).
+>   Migration **102**: `org_runtime_settings.port_block` (default TRUE) + nullable snapshot column
+>   (NULL = published before 102 → omitted, PC keeps its local switch until the next publish).
+>   `ClientFlagsWire.PortBlock *bool`; `RuntimeDependsOn` portBlock → dlpEnabled; web
+>   `/settings/tracking` "Block devices & ports". The DlpService already honoured `portBlock`
+>   (rule sets sent it). `PolicyPullWorker.TryFinishLoginRebootAsync` now drops a post-login restart
+>   armed from the local default when the freshly pulled clientFlags say off (audit
+>   `login_reboot_skipped`). **`client/.env` + `.env.example`:** removed the 11 keys the web always
+>   overrides (`ALPHA_DLP_USB_BLOCK / NETWORK_LOCKDOWN / APP_BLOCK / PORT_BLOCK / FILE_TRANSFER_BLOCK /
+>   LOGIN_REBOOT / LOGON_HOURS / POLICY_GATE`, `ALPHA_FACE_VERIFY_ENABLED`, `ALPHA_WEBCAM_ENABLED`,
+>   `ALPHA_SCREENSHOT_ENABLED`); installers bake their code default (true = web decides). Kept the
+>   five web-AND-PC emergency switches (`ALPHA_DLP_ENABLED`, `ALPHA_AV_ENFORCE`,
+>   `ALPHA_DLP_CAMERA_GATE`, `ALPHA_SCREENGUARD_ENABLED`, `ALPHA_STREAM_ENABLED` — missing = OFF for
+>   stream) and the local-only blockers (`WEB_BLOCK`, `DELETE_BLOCK`, `STARTUP_BLOCK`).
+>   `ALPHA_DLP_WFP_APP_AWARE` → false (placeholder; true only logged `wfp_driver_not_shipped` every
+>   enforce pass, pushing real rows out of the 200-row audit). ⚠️ The org bundle is always published
+>   with `lockdown=true`, so `ALPHA_DLP_DELETE_BLOCK=true` is active whenever a standard user is signed
+>   in (inherited Deny Delete on drive roots; `C:\Users` blocks inheritance, so profiles are not
+>   affected). The lab PC's `service.env` currently has every blocker key false; the next installer
+>   overwrites them with the baked values. Restart API (**102**); next publish carries `portBlock`.
+>
+> - 2026-12-04: **Several shifts per employee + replacements on the same PC (0.0.19, server + web +
+>   client + DlpService).** Example: Ali has Morning 08–14 (main shift), gets Afternoon 14–19 as an
+>   extra shift, and covers Bilal's Evening 19–00 on one day. Migration **101**
+>   `employee_shift_assignments` (employee, shift, PC `machine_uuid`, from date, optional to date,
+>   optional `replaces_employee_id`, reason, soft delete); the shift's working days apply. JWT
+>   `GET|POST /shift-assignments`, `DELETE /shift-assignments/:id` (409 + readable message when a rule
+>   is broken). **Rules:** the PC must be one the employee is assigned to; a replaced employee must
+>   be on the same PC and hold that shift on those days; one employee's shifts never overlap; the
+>   same shift is never held by two employees on one PC — also checked when an employee's main
+>   shift is changed (Edit employee) and when an employee is assigned to a PC (409). A replaced
+>   employee is off that shift on those dates. `/schedules/me` adds `datedShifts:true` + `shifts[]`
+>   (every window yesterday … +8 days); the face lock / shift-end sign-out (`ShiftUnlockGate`) and
+>   Windows logon hours (`LogonHoursPlan`) use them (back-to-back shifts are one window; extra time
+>   widens the day's first start and last end). Older PCs keep using `weeklyPattern` (main shift
+>   only). Attendance: a day with extra shifts / a replacement is judged on all of them; status
+>   `replaced` when the only shift was covered by someone else; `shifts[]` per day (web
+>   `/attendance` shows them under the status, e.g. "Evening 19:00–00:00 · replacing Bilal").
+>   Web: Employees ⋮ → **Shifts & Replacements…** (`AssignShiftsDialog`). Restart API (**101**);
+>   rebuild Windows Setup.
+>
+> - 2026-12-04: **Admin kept the browser download / upload block (DlpService).** The service did
+>   clear `DownloadRestrictions` / `AllowFileSelectionDialogs` for an administrator, but (1) only
+>   near the END of the enforce pass, after the slow firewall / AppLocker clear (a failure there
+>   skipped it entirely), and (2) Chrome / Edge read HKLM policy at start and then only on a Group
+>   Policy notification or every ~15 min — a browser opened in that gap kept the block. Now the
+>   file-transfer layer runs FIRST in the pass, `AdminConsoleWatcher` clears it at once on admin
+>   sign-in, and every change calls `RefreshPolicyEx(machine, 0)` so open browsers reload policy
+>   immediately (also makes the block come back at once for a standard user). Rebuild Windows Setup.
+>
+> - 2026-12-04: **Admin sign-in opens the internet at once; standard sign-in forces every policy
+>   back (0.0.18, DlpService).** Lab PC on 0.0.17 stayed without internet for the admin although
+>   apps / USB were open: `LockdownNetworkEnforcer.Clear` skipped the reset when the full ActiveStore
+>   proof said "not locked" — that proof also needs Alpha's QUIC rule, so after an earlier cut-off
+>   uninstall (Block left, 0 rules) it never switched outbound back to Allow. Clear now checks
+>   Windows' own setting (`OutboundBlockSet`: `SharedAccess\Parameters\FirewallPolicy\*Profile\
+>   DefaultOutboundAction` = 1). `AdminConsoleWatcher`: administrator signs in → at once
+>   `EnsureOutboundAllowed` (= `Set-NetFirewallProfile -DefaultOutboundAction Allow`), then the full
+>   clear; standard user / nobody at the screen → `EnforceWorker` forgets every "already applied"
+>   fingerprint (lockdown, AppLocker, delete-block, USB, web, ports, app sweep, policy version) and
+>   re-applies everything (audit `admin_console_off` / `admin_console_on`). Rebuild Windows Setup.
+>
+> - 2026-12-04: **Uninstall left "block all outgoing" on + admin audit + local uninstall shows on the
+>   web (0.0.17, DlpService + client + installer + server + web).** Lab PC (192.168.88.65): after a
+>   Control Panel uninstall by `amirj`, Windows Firewall stayed on `DefaultOutboundAction=Block`
+>   with no Alpha rules left = no internet. Cause: `DlpPipeClient` capped every reply at 30 s; the
+>   admin clear deletes hundreds of firewall rules one by one (> 30 s), so `--admin-uninstall` timed
+>   out, treated it as "service unreachable", fell back to the local admin check and returned 0 —
+>   Inno then killed the service half-way (log stops after `wdac`). Fixes: pipe reply cap 10 min;
+>   a timeout is never "unreachable" (exit 5); `LockdownNetworkEnforcer.Clear` sets outbound Allow
+>   FIRST (and on every failure path); `ClearPolicies` runs `network_lockdown` first; Inno
+>   `usUninstall` + the web helper script both run `Set-NetFirewallProfile -DefaultOutboundAction
+>   Allow` and remove leftover `AlphaAI*` / `Block QUIC` rules. Uninstall also removes
+>   `DisableAutomaticRestartSignOn` and empty Chrome/Edge/Brave/Chromium policy keys. The admin
+>   check now runs BEFORE Windows' "Are you sure?" (pipe `AdminUninstallCheck`,
+>   `--admin-uninstall --check-only`) and the clearing only after "Yes" (`usUninstall`) — before, a
+>   "No" left an unprotected tracker. Fixed `AdminUninstall.CheckCaller` "Access is denied"
+>   (`IsInRole` needs TOKEN_DUPLICATE). **Local uninstall on the web:** the service calls machine-token
+>   `POST /machines/self/uninstalled {by}` before clearing → `machine_commands` row (kind uninstall,
+>   status applied, target_user `local:<account>`) + `dlp_alerts` `tracker_uninstalled` (live feed);
+>   PC page says "uninstalled on the PC by Windows administrator …", PC list shows "Tracker removed".
+>   **Admin accounts:** new `LocalAdmins`; never signed out by the session guard / switch-user,
+>   startup apps in admin profiles untouched, app-kill skips admin sessions. Restart API (new route,
+>   no migration); redeploy web; rebuild Windows Setup.
+>
+> - 2026-12-04: **No restrictions while an administrator is at the screen (DlpService).** Most
+>   blocking is machine-wide in Windows (firewall lockdown, hosts web block, USBSTOR, device
+>   disable, AppLocker, delete-block ACL, browser HKLM policies, startup apps, Defender ASR), so an
+>   admin account like `amirj` was blocked exactly like an employee. New `AdminConsole` +
+>   `AdminConsoleWatcher` (every 2 s): the user signed in at the console is a Windows administrator
+>   (UAC-split token or Administrators group) → `EnforceWorker` treats every blocker as paused with
+>   reason `admin_console` (allowed by `ProductionFailClosed`, reported "off", not "failed"; camera
+>   gate does not force lockdown), USB / web domains / ports are not applied, `PortGuardWorker` and
+>   `AppLaunchWatcher` idle, and `AntivirusGuardWorker` restores the Defender baseline once
+>   (re-hardened when a standard user is back). A change wakes the enforce loop at once; for a
+>   standard user everything is back within seconds and the tracker's policy screen holds the
+>   desktop until verified. Unchanged: session guard (one user at a time), logon hours and
+>   shift-end sign-out (already skip admins), Face Gate at the Windows sign-in screen. Limits: a
+>   USB stick plugged in during the admin session stays usable until unplugged; Defender is
+>   re-written on every admin ↔ employee switch.
+>
+> - 2026-12-04: **Fix: an administrator could not uninstall from Control Panel under lockdown
+>   (DlpService).** AppLocker Exe default-deny allowed only `client.exe` / the service exe in the
+>   install folder, so `unins000.exe` itself, its elevated copy in `%TEMP%` (`_iu*.tmp` /
+>   `is-*.tmp\_unins*.tmp`) and the tools it calls (`taskkill`, `schtasks`, `sc` — SYSTEM-only) were
+>   blocked for everyone, admins included; `AppProcessGuard` would also kill the uninstaller (any
+>   session > 0 process not on the allow list). The new admin-uninstall check never got to run.
+>   Now: AppLocker allows `*` for **BUILTIN\Administrators** in Exe, Script and Msi (Microsoft's
+>   default admin rule — matches only an ELEVATED token; an admin's normal apps and standard users
+>   stay default-deny; the deny-canary is tested as Everyone, unaffected), `unins000.exe` /
+>   `unins001.exe` in the install folder for Everyone (a standard user's run is refused by
+>   `--admin-uninstall`), and `AppProcessGuard` skips elevated-administrator processes. Fingerprint
+>   changes, so the policy re-applies on the next enforce tick after the update.
+>
+> - 2026-12-04: **Web: "Remove Current Device" and "Issue Removal Code" removed (web).** The tracker
+>   is removed only from the web (Device Specs → PCs → Remove tracker) or by a Windows administrator
+>   on the PC. Employees ⋮ menu items + both dialogs, `employeesApi.removeDevice`,
+>   `dlpApi.issueRemovalCode` and `lib/client-commands.ts` deleted. Server routes
+>   (`POST /employees/:id/devices/remove`, `POST /devices/removal-code`) are unchanged but unused by the web.
+>
+> - 2026-12-04: **Uninstall: administrators only, standard accounts never (client + DlpService +
+>   installer).** Two ways to remove the tracker: the web (Device Specs → PCs → Remove tracker) and a
+>   Windows **administrator** account (Control Panel / Apps & features, no code needed). Inno
+>   `InitializeUninstall` runs `client.exe --admin-uninstall` (handled before VC++/native checks) →
+>   pipe `AdminUninstall` → `AdminUninstall.CheckCaller`: the caller's own process token must be an
+>   elevated administrator (or SYSTEM) AND the user signed in to that session must be an
+>   administrator (WTSQueryUserToken: UAC-split or Administrators group) — so a standard user who
+>   types an admin password at UAC is still refused (alert `uninstall_refused`). Allowed →
+>   `RemoteUninstall.RunForLocalAdmin`: same policy clear as the web path (shared `ClearPolicies`)
+>   + Defender exclusions, writes teardown.ok; Inno then stops/deletes the service. Service
+>   unreachable → the client allows only an elevated admin whose session user is an admin (or
+>   SYSTEM in session 0 = the web helper). Pipe `AuthorizeTeardown` / `ApplyTeardownGate` (removal
+>   code typed on the PC) now refuse non-administrators too. **Hole closed:** `BUILTIN\Users` can
+>   create files in `%ProgramData%\…\dlp`, so a planted `teardown.ok` used to stop the watchdog,
+>   idle the AV guard and (via ApplyTeardownGate) clear every policy and stop the service; now
+>   `TeardownGate.IsTrusted` accepts it only when owned by SYSTEM / Administrators (watchdog, AV
+>   guard, pipe, guard task script) and `MarkAuthorized` re-creates the file. Rebuild Windows Setup.
+>
+> - 2026-12-04: **Desktop window removed — the tracker is headless only (client).** Employees are
+>   signed in from the web (Windows account assigned to the employee on the PC), so the Avalonia
+>   main window is gone: Splash / Login / Permission Setup / Dashboard / System Specs / Installed
+>   Apps pages, `MainWindow`, `MainViewModel` + page view models and the tray icon. New hosted
+>   service `Services/MachineAutoLoginService.cs` (Windows, tracker process) does the sign-in that
+>   lived in `MainViewModel`: while no employee is stored it asks the DLP pipe `MachineAutoLogin`
+>   for a one-time secret → `POST /auth/employee-login` → save, start tracking, auto-start, sync
+>   with jitter + re-collect, then the policy screen and face lock. 404 (account not assigned) →
+>   re-check every 5 min; after a wipe it signs in again. Opening the app by hand (Start menu,
+>   installer "Launch") now just runs the background tracker; a second launch exits quietly;
+>   `--gui` exits. **Kept** (separate processes): face lock / Face Gate, ScreenGuard lock, policy
+>   screen, Update Tracker screen, clock warning (`--timedatewarning` still uses Avalonia).
+>   Limits: a Windows account not assigned on the web is not tracked; Linux/macOS have no sign-in
+>   path anymore (auto sign-in is Windows-only). `client/UI_ARCHITECTURE.md` describes the removed
+>   window. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-12-04: **Removing the tracker now turns Defender back to how it was (DlpService).** A PC
+>   uninstalled from the web kept the antivirus guard's hardening: all 16 ASR rules on Block,
+>   network protection, PUA blocking, cloud block level High — only the exclusions were removed,
+>   so the prevalence ASR rule then blocked our own installer (event 1121) on a PC without the
+>   tracker. New `DefenderBaseline` writes `dlp\defender_baseline.json` the first time the guard
+>   is about to harden Defender (if every one of our ASR rules is already at the guard's action, an
+>   older build did it → Windows defaults are recorded). `DefenderGuard.RestoreBaseline()` puts back
+>   our ASR rules (removed or old action), CFA, network protection, PUA, CloudBlockLevel,
+>   CloudExtendedTimeout and the CFA allow entries we added; real-time scanning etc. stay on. Runs
+>   in web "Remove tracker" (`RemoteUninstall` step `defender`) and protected uninstall (pipe
+>   teardown). `AntivirusGuardWorker` does nothing while `RemoteUninstall.Active` or `teardown.ok`
+>   exists, so it cannot re-apply during removal. PCs already uninstalled need the rules removed by
+>   hand (`Remove-MpPreference -AttackSurfaceReductionRules_Ids (Get-MpPreference).AttackSurfaceReductionRules_Ids`).
+>
+> - 2026-12-03: **A PC can no longer be left without the Alpha service after an update (0.0.9,
+>   DlpService + client + installer).** Lab PC (Face Gate on) sat on "Update Tracker" > 10 min, then
+>   after a restart the camera screen recognised the employee but "profile could not be opened" and
+>   Ctrl+Shift+F12 did nothing: both go through the service pipe and the service was not running
+>   (the installer deletes it before copying files; it never came back). Recovered by holding Shift
+>   while signing the gate out. Fixes: (1) **`ServiceGuardTask`** — the service registers a SYSTEM
+>   scheduled task `<service>-Guard` (every 3 min, script `Service\service-guard.ps1` under Program
+>   Files) that re-creates (`New-Service`) / starts the service when missing or stopped; skips while
+>   `update_in_progress` < 30 min, an `*-Setup*` / `unins*` process runs, or `teardown.ok` exists;
+>   log `updates\service-guard.log`. Removed by remote uninstall and Inno `InitializeUninstall`.
+>   (2) Update helper: installer limited to 15 min (killed + treated as failed); failed apply
+>   re-creates a deleted service before starting it and closes the update screen for every session;
+>   after success the screen is closed once the tracker has run 45 s or after 4 min.
+>   (3) `UpdateCover` max 20 → 10 min. (4) Face Gate screen: when the pipe cannot connect,
+>   Ctrl+Shift+F12 counts down 8 s ("hold Shift") and signs the gate session out so Windows shows
+>   the normal sign-in; a match says the service is not running instead of "trying again".
+>   Note: `client.Tests` does not compile (pre-existing: `DlpUnsyncedRetentionTests` sets read-only
+>   `DlpConfig.Enabled`). **Real root cause (found on the PC):** installer **0.0.8 was corrupted** —
+>   its `Service\AlphaAITracker.Service.runtimeconfig.json` was EMPTY (a build killed mid-copy
+>   zero-filled files in `DlpService/bin`, and MSBuild reused them), so the 0.0.8 service never
+>   started (SCM 7009/7000, .NET "Invalid runtimeconfig.json") and the update hung in Inno's
+>   verify step. 0.0.8 was pulled from `server/setup/`; **any PC already on 0.0.8 has no running
+>   service and cannot auto-update — reinstall 0.0.9 by hand.** `build-installer.sh` now refuses to
+>   package empty / zero-filled `*.dll|*.exe|*.json`. After the lab PC was fixed, a pending web
+>   "Remove tracker" command ran and uninstalled it. Also (next build): `AppBlockAlertWorker` ignores
+>   PowerShell's own module / policy-test files (they flooded `app_blocked`).
+>
+> - 2026-12-03: **An alert for every unwanted moment + live alerts on the web (0.0.8, client +
+>   DlpService + server + web).** One alert per EVENT, never merged (USB in, out, in, out = 4).
+>   **DlpService** `SecurityEventAlerts.cs`: `UsbPlugAlertWorker` (cfgmgr32 every 1 s, USB devnodes
+>   driven by USBSTOR / UASPStor — blocked sticks still appear with a "service disabled" problem, so
+>   alerts work while USB is blocked) → `usb_plugged_in` / `usb_unplugged`; `AppBlockAlertWorker`
+>   (AppLocker logs 8004 / 8022 / 8007, from where it left off, same file within 10 s once) →
+>   `app_blocked`; `AppLaunchWatcher` kills also raise `app_blocked`. `RemovableDriveMonitor` no
+>   longer raises its volume alert on Windows (duplicate). `MachineAccountWorker.RaiseSecurityAlert`
+>   + optional `action` (alerted | blocked) on `POST /machines/self/alerts`. **Tracker:**
+>   `AwayLockWatcher` → `screen_locked` (away) / `unknown_person` (stranger) besides `camera_off`;
+>   new `DownloadBlockAlertWatcher` reads copies of Chrome / Edge / Brave `History` (downloads with
+>   interrupt_reason FILE_BLOCKED = 11) → `download_blocked` (best effort, lags ~10–30 s). Upload
+>   attempts are NOT detectable (the file picker simply does not open; Chrome records nothing).
+>   **Server:** ScreenGuard CAPTURE_ALERT / PERSON_ALERT are copied into `dlp_alerts` with the SAME
+>   id (`phone_capture`, `multiple_persons`, `unknown_person`, `camera_covered`), so images resolve
+>   via `/screen-guard/events/:id/snapshot|screen`. Migration **100**: AFTER INSERT trigger on
+>   `dlp_alerts` → `pg_notify('dlp_alert_inserted')`; `users.alerts_seen_at`; index on created_at.
+>   `AlertFeedHandler` LISTENs and pushes `{"type":"alert"}` over WS `GET /alerts/feed?ticket=`
+>   (JWT `GET /alerts/feed-ticket`, RBAC `alerts` | `dlp-alerts`); `GET /alerts/unread-count`,
+>   `POST /alerts/seen`. Alert list adds `pcName`, `hasSnapshot`, `hasScreen`; search also matches
+>   notes + hostname. RBAC submodule **`alerts`** (All Alerts, `/alerts`). **Web:**
+>   `components/alerts/AlertFeed.tsx` (provider in `AppLayout`): toast + browser Notification
+>   (Windows pop-up) for every alert, bell with unread count + latest 30, high/critical → red
+>   flashing page frame + banner + beep + blinking tab title until dismissed; sound toggle. New
+>   page `/alerts` (infinite scroll, URL filters q / type / severity / preset / open, detail dialog
+>   with camera + screen images). Restart API (**100**); grant "All Alerts" per role on `/roles`.
+>
+> - 2026-12-03: **ScreenGuard on Intel/AMD graphics + alert photo = the analysed frame + plain
+>   Runtime Policies page (0.0.7, client + web).** `SgGpu.Candidates()` lists NVIDIA → AMD → Intel
+>   (Arc / Core Ultra built-in) adapters; `SgEngine.CreateCaptureDetector` times a test phone check on
+>   each (grey frame, 2nd run) and keeps the first one ≤ `ALPHA_SCREENGUARD_GPU_MAX_MS` (1500), else
+>   CPU — an old built-in chip that is slower is not used (`ALPHA_SCREENGUARD_GPU=false` = CPU).
+>   Before, only NVIDIA was used, so Core Ultra PCs ran the phone models on the CPU. Alert photo: the
+>   async phone check analyses a frame taken seconds earlier on a slow CPU; a fresh result with a
+>   phone is now drawn on THAT frame (`_analysedFrame`), so the saved photo shows the phone instead of
+>   the newest frame where it may be gone. Web `/settings/tracking`: every switch has a plain
+>   "what it does / when on / when off" text with the current state highlighted; "Hybrid" →
+>   "PC can override".
+>
+> - 2026-12-03: **Face presence lock defaults to 10 s + dropdown menus scroll (server + web).**
+>   Migration **099**: `machines.away_lock_sec` default 10 and every PC still on 0 (off) set to 10
+>   (PCs that got Face Gate after 095 kept 0, so an empty camera never locked). Shared
+>   `DropdownMenuContent` keeps 72 px clear of the sticky top bar (`collisionPadding`) and scrolls
+>   (`max-h` = Radix available height) instead of running under the header. Restart API (**099**).
+>
+> - 2026-12-03: **"Remove tracker" from the web + "Update tracker" screen before every update
+>   (0.0.6, server + web + DlpService).** **Remove tracker:** `/device-specs/pcs/[id]` → red button
+>   (type the hostname to confirm) → JWT `POST /machines/:id/uninstall` (company admin only,
+>   `AccessChecker`) → migration **098** allows `machine_commands.kind='uninstall'`; list returns
+>   `lastUninstall`. The PC's `MachineAccountWorker` reports "applied", then `RemoteUninstall.Run`:
+>   writes `teardown.ok`, clears AppLocker, WDAC, network lockdown, WFP, web block, USB, ports,
+>   delete-block, file-transfer, startup apps, Switch user, logon hours, Face Gate, protected admin,
+>   opens the service ACL, and spawns a detached SYSTEM helper (`%ProgramData%\AlphaAITracker-uninstall\`
+>   `uninstall.ps1` + `uninstall.log`) that stops the service, runs `unins000.exe /VERYSILENT`,
+>   removes the guard's Defender exclusions and `%ProgramData%\AlphaAITracker`. `EnforceWorker`
+>   idles while `RemoteUninstall.Active`. Defender hardening (ASR rules etc.) stays on. Uninstaller
+>   temp copies (`_iu*.tmp`, `is-*.tmp\_unins*.tmp`) added to the installer ASR exclusions.
+>   **Update screen:** `UpdateCover.ShowAndWait` shows "Update Tracker" in the signed-in session
+>   (every PC, not only Face Gate) as **SYSTEM on the user's desktop** (`UserSessionProcessLauncher.`
+>   `TryLaunchAsSystemInSession` — under lockdown AppLocker denies user powershell, so the old
+>   user-token cover often never appeared). The screen writes `dlp\update_cover.ready` (token) on
+>   `Shown`; the installer starts only after that (4 tries × 30 s; else retry in 2 min). Nobody
+>   signed in → no screen needed. Closes when the face lock is up, the new tracker has run 30 s, or
+>   (admin sessions, marker `|other`) the helper finishes. Restart API (**098**).
+>
+> - 2026-12-03: **Sign-in screen shows the users list again + face lock DirectML check (0.0.3,
+>   client).** `MachineInventory.DisableAutoSignIn` set `DontDisplayLastUserName=1`, which hides
+>   every account tile (only an empty user-name box) — it now removes that value. Auto sign-in stays
+>   off via `DisableAutomaticRestartSignOn` + `AutoAdminLogon=0`. `OrtNativeBootstrap` no longer
+>   requires `onnxruntime_providers_shared.dll` for the DirectML ORT build (needs `DirectML.dll`
+>   instead) — the 0.0.1 face lock stopped with "providers_shared missing". ⚠️ Known: silent update
+>   fails (Inno exit 1) on PCs where the Defender ASR rule `01443614-…` (block low-prevalence
+>   executables) is on: it blocks Inno's `C:\Windows\SystemTemp\is-*.tmp\Setup.tmp`. Fixed in
+>   0.0.5 (below).
+>
+> - 2026-12-03: **Silent update no longer killed by our own Defender ASR rule + no every-minute
+>   retry loop (0.0.5, DlpService + client).** `DefenderGuard` turns on ASR `01443614-…`
+>   (prevalence), which killed Inno's unpacked `%windir%\SystemTemp\is-*.tmp\AlphaAITracker-Setup-*.tmp`
+>   (unsigned, rare) → exit 1 on every update. `ProductAvExclusions.InstallerAsrPatterns()` adds
+>   ASR-only exclusions for exactly that file + `_isetup\_setup64.tmp` under `SystemTemp` / `Temp`
+>   (still AV-scanned; admin/SYSTEM-writable only); `DefenderPlan` allows + ensures them. Loop: the
+>   tracker's once-a-minute auto check sent pipe `RequestUpdateCheck`, which the service treated as
+>   a forced (user) request that skips the 1-hour `apply_failed` guard → installer re-run every
+>   minute (tracker stopped/restarted each time). Pipe now carries `userInitiated` (only the Update
+>   button sets it). PCs on ≤ 0.0.4 need 0.0.5 installed by hand once (their guard lacks the exclusion).
+>
+> - 2026-12-03: **Face enrolment while face_worker is stopped — validate / re-embed from the employee
+>   page (server + web).** The API only pushes a job to the worker at enrol time (`NotifyWorker`) and
+>   the worker never looks for old jobs, so images taken while it was stopped stayed `pending`
+>   forever. New: JWT `POST /employees/:id/face-enrollment/:jobId/reprocess` (any job status except
+>   one the worker holds a live lease on; 202 = sent, 503 = queued but the worker is down),
+>   `GET /face-worker/status` (worker `/healthz`, 3 s), and a 1-minute sweep
+>   (`FaceService.StartStuckJobSweep`) that re-sends pending / expired-lease jobs once the worker
+>   answers again (each job at most once per 10-min lease). Web `/employees/[id]` → Face tab:
+>   **Enrolment images** panel — per-image state (waiting / checking / face OK / face print made /
+>   rejected + reason), worker running/stopped dot, clear banner, **Validate & embed now** (or
+>   **Re-embed face** for a finished job; current prints stay in use until the new ones arrive).
+>   Restart API.
+>
+> - 2026-12-03: **Active Sessions + instant web logout (server + web).** Migration **097**
+>   `web_sessions` (one row per browser login; `refresh_tokens.session_id`). The access JWT carries
+>   `sid`; `JWTAuth` / `OptionalAuth` check on EVERY request that the session is live and the user
+>   is active (Redis `websess:<id>` cache, 30 s; revoke writes a `revoked` marker so no stale
+>   allow; Postgres on miss). **Fail closed:** a check that can't run now returns 503 (it used to
+>   let the request through). Logout / admin revoke / user suspended or deleted → session + refresh
+>   tokens revoked and `{"type":"logged_out"}` pushed on the per-tab WS
+>   (`GET /auth/session-ticket` → `GET /auth/session-events?ticket=`, mounted in `ProtectedRoute`),
+>   so the tab goes to `/login?ended=<reason>` within a second. JWT + RBAC `settings/sessions`:
+>   `GET /auth/sessions` (search, `status=online|all`), `DELETE /auth/sessions/:id`,
+>   `DELETE /auth/sessions/users/:userId`; can't revoke your own current session; only the company
+>   admin can revoke an admin. Web `/settings/sessions` (Settings → Active Sessions). Every existing
+>   web login must sign in again after deploy. Restart API (**097**).
+>
+> - 2026-12-03: **More than one person → face lock, self-unlock (client).** ScreenGuard
+>   `multiple_persons` now opens the face lock (trigger `multiple_persons`) instead of the
+>   admin-unlock red screen; it unlocks only when ONE face is in view and it is the signed-in
+>   employee (existing `multiple_faces` rule + 3-check streak). Face lock off in Runtime Policies →
+>   falls back to the red screen. The face lock shows a reason banner for every way it opens
+>   (more than one person, unknown person, away, camera off, update, sign-in). The red screen now
+>   says what happened and why it opened ("YOUR CAMERA IS COVERED" — hand, tape, paper, shutter);
+>   camera-covered and phone-capture locks still need an admin unlock. Away-lock stranger uses
+>   trigger `stranger`. Installer-Parity: rebuild Windows Setup.
+>
+> - 2026-12-03: **Runtime Policies auto-publish (web).** `/settings/tracking` saves + publishes on
+>   every switch change (no Save button); a failed save reverts the switch.
+>
 > - 2026-11-28: **Runtime Policies from the web (server + web + DlpService + client).** Admins
 >   turn fleet features on/off at **Settings → Runtime Policies** (`/settings/tracking`, RBAC
 >   `settings/tracking`) without rebuilding installers. Migration **087** `org_runtime_settings`

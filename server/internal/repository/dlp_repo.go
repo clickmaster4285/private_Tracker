@@ -1866,11 +1866,13 @@ func buildAlertWhere(f DlpAlertListFilter, opts alertWhereOpts) (string, []any) 
 	if f.Search != "" {
 		where = append(where, fmt.Sprintf(`(
 			a.id::text ILIKE $%d OR a.employee_id ILIKE $%d OR COALESCE(e.name,'') ILIKE $%d
-			OR a.type ILIKE $%d OR EXISTS (
+			OR a.type ILIKE $%d OR COALESCE(a.notes,'') ILIKE $%d
+			OR EXISTS (SELECT 1 FROM machines m WHERE m.machine_id = a.machine_id AND m.hostname ILIKE $%d)
+			OR EXISTS (
 				SELECT 1 FROM dlp_alert_evidence ae
 				WHERE ae.alert_id=a.id AND (ae.key ILIKE $%d OR ae.value ILIKE $%d)
 			)
-		)`, n, n, n, n, n, n))
+		)`, n, n, n, n, n, n, n, n))
 		args = append(args, "%"+f.Search+"%")
 		n++
 	}
@@ -1934,7 +1936,14 @@ func (r *DlpRepo) ListAlerts(ctx context.Context, f DlpAlertListFilter) ([]model
 		SELECT a.id::text, a.rule_id::text, a.policy_version, a.employee_id, a.machine_id,
 		       a.type, a.severity, a.action_taken, a.occurred_at,
 		       a.status, a.assigned_to, a.notes, a.synced_at, a.created_at, a.updated_at,
-		       COALESCE(e.name, '')
+		       COALESCE(e.name, ''),
+		       COALESCE(
+		         NULLIF((SELECT m.hostname FROM machines m WHERE m.machine_id = a.machine_id LIMIT 1), ''),
+		         (SELECT d.device_name FROM employee_devices d WHERE d.machine_id = a.machine_id
+		            ORDER BY d.last_seen_at DESC NULLS LAST LIMIT 1),
+		         ''),
+		       EXISTS (SELECT 1 FROM screen_guard_events sg WHERE sg.id = a.id AND sg.snapshot_rel_path <> ''),
+		       EXISTS (SELECT 1 FROM screen_guard_events sg WHERE sg.id = a.id AND sg.screen_rel_path <> '')
 		FROM dlp_alerts a
 		LEFT JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL
 		WHERE %s
@@ -1955,7 +1964,7 @@ func (r *DlpRepo) ListAlerts(ctx context.Context, f DlpAlertListFilter) ([]model
 			&a.ID, &ruleID, &a.PolicyVersion, &a.EmployeeID, &a.MachineID,
 			&a.Type, &a.Severity, &a.ActionTaken, &a.OccurredAt,
 			&a.Status, &a.AssignedTo, &a.Notes, &a.SyncedAt, &a.CreatedAt, &a.UpdatedAt,
-			&a.EmployeeName,
+			&a.EmployeeName, &a.PcName, &a.HasSnapshot, &a.HasScreen,
 		); err != nil {
 			return nil, 0, err
 		}

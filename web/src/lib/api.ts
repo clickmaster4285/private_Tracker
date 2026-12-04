@@ -458,6 +458,9 @@ export interface Machine {
   adminProtect: boolean;
   adminStatus: string;
   lastPassword: { user: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+  /** Latest "Remove tracker" request for this PC. */
+  /** user = 'local:<Windows account>' when an administrator removed it on the PC (Control Panel). */
+  lastUninstall?: { user?: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
 }
 
 export interface MachinePcStatus {
@@ -567,6 +570,9 @@ export const machinesApi = {
       method: 'POST',
       body: { user, password },
     }),
+  /** "Remove tracker": the PC clears every policy and uninstalls itself (company admin only). */
+  uninstall: (machineId: string) =>
+    request<{ status: 'queued' | 'already_queued' }>('/machines/' + machineId + '/uninstall', { method: 'POST' }),
 };
 
 export const employeesApi = {
@@ -583,11 +589,6 @@ export const employeesApi = {
     request<EmployeeDetail>('/employees/' + id + '/detail', {
       params: deviceId ? { deviceId } : undefined,
     }),
-
-  // "Remove current device": revoke every active device, close open sessions/items and
-  // flip the employee to untracked. History is kept; the next login starts tracking again.
-  removeDevice: (id: string) =>
-    request<RemoveEmployeeDeviceResponse>('/employees/' + id + '/devices/remove', { method: 'POST' }),
 
   // Temporarily pause DLP lockdown on one machine (default server-side duration when omitted).
   pauseLockdown: (employeeUuid: string, machineId: string, minutes?: number) =>
@@ -631,6 +632,17 @@ export const employeesApi = {
 
   getFaceProfileSamples: (id: string) =>
     request<FaceProfileSamplesResponse>('/employees/' + id + '/face-profile/samples'),
+
+  /** "Validate & embed now": the face worker checks every image of the job again and rebuilds
+   *  the face prints. Throws with status 503 when it is queued but the worker is not running. */
+  reprocessFaceEnrollment: (id: string, jobId: string) =>
+    request<{ queued: boolean; worker: FaceWorkerStatus }>(
+      '/employees/' + id + '/face-enrollment/' + jobId + '/reprocess',
+      { method: 'POST' },
+    ),
+
+  /** Is face_worker reachable from the API (and is the embedding model loaded)? */
+  faceWorkerStatus: () => request<FaceWorkerStatus>('/face-worker/status'),
 
   getFaceProfile: (id: string) =>
     request<FaceProfile>('/employees/' + id + '/face-profile'),
@@ -747,6 +759,15 @@ export interface FaceEmbeddingsSummary {
   meanSimilarity: number;
   minSimilarity: number;
   maxSimilarity: number;
+}
+
+export interface FaceWorkerStatus {
+  configured: boolean;
+  online: boolean;
+  /** buffalo_l loaded — without it images are only checked, not turned into face prints. */
+  embedder: boolean;
+  modelVersion?: string;
+  error?: string;
 }
 
 export interface FaceProfileSamplesResponse {
@@ -1465,6 +1486,7 @@ export type AttendanceStatus =
   | 'absent'
   | 'half_day'
   | 'off_shift'
+  | 'replaced'
   | 'unknown';
 
 export interface AttendanceRecord {
@@ -1481,6 +1503,22 @@ export interface AttendanceRecord {
   /** "face_verified" when firstActiveAt is the first successful face verification. */
   arrivalSource?: 'face_verified' | 'activity';
   verifiedArrivalAt?: string | null;
+  /** Only when the day has extra shifts or a replacement. */
+  shifts?: AttendanceShift[];
+}
+
+export interface AttendanceShift {
+  name: string;
+  start: string;
+  end: string;
+  kind: 'own' | 'extra' | 'replacement';
+  /** false = someone else covered this shift (replacedBy…). */
+  active: boolean;
+  machine?: string;
+  replacesEmployeeId?: string;
+  replacesEmployeeName?: string;
+  replacedByEmployeeId?: string;
+  replacedByName?: string;
 }
 
 export interface AttendanceRangeResponse {
@@ -1579,6 +1617,53 @@ export interface ShiftExtensionInput {
   afterMinutes: number;
   reason?: string;
 }
+
+/** Extra shift for one employee on one PC (optionally replacing another employee there). */
+export interface ShiftAssignment {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  shiftId: number;
+  shiftName: string;
+  startTime: string;
+  endTime: string;
+  workingDays: string;
+  machineId: string;
+  machineName: string;
+  startDate: string;
+  endDate: string | null;
+  replacesEmployeeId?: string;
+  replacesEmployeeName?: string;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+  /** True when the asked employee is the one being replaced (someone covers their shift). */
+  covering: boolean;
+}
+
+export interface ShiftAssignmentInput {
+  employeeId: string;
+  shiftId: number;
+  machineId: string;
+  startDate: string;
+  endDate?: string;
+  replacesEmployeeId?: string;
+  reason?: string;
+}
+
+export interface ShiftAssignmentList {
+  mainShift: { shiftId: number; shiftName: string; startTime: string; endTime: string; workingDays: string } | null;
+  data: ShiftAssignment[];
+}
+
+export const shiftAssignmentsApi = {
+  /** Main shift + current/upcoming extra shifts + shifts others cover for this employee. */
+  list: (employeeId: string) => request<ShiftAssignmentList>('/shift-assignments', { params: { employeeId } }),
+  /** 409 with a readable message when a PC / overlap rule is broken. */
+  create: (data: ShiftAssignmentInput) =>
+    request<ShiftAssignment>('/shift-assignments', { method: 'POST', body: data }),
+  delete: (id: string) => request<{ message: string }>(`/shift-assignments/${id}`, { method: 'DELETE' }),
+};
 
 export const shiftExtensionsApi = {
   /** Current + upcoming grants for one employee (EMP-… business id). */
@@ -2282,7 +2367,34 @@ export interface DlpAlert {
   syncedAt: string;
   createdAt: string;
   updatedAt: string;
+  /** PC name (hostname) the alert came from. */
+  pcName?: string;
+  /** ScreenGuard alerts: camera photo / desktop screenshot (same id as the ScreenGuard event). */
+  hasSnapshot?: boolean;
+  hasScreen?: boolean;
 }
+
+/** One new alert pushed live by GET /alerts/feed (WebSocket). */
+export interface FeedAlert {
+  id: string;
+  type: string;
+  severity: DlpSeverity;
+  actionTaken: string;
+  occurredAt: string;
+  notes: string;
+  employeeId: string;
+  employeeName: string;
+  pcName: string;
+  hasSnapshot: boolean;
+  hasScreen: boolean;
+}
+
+/** Live alert feed + bell (unread count). */
+export const alertFeedApi = {
+  ticket: () => request<{ ticket: string }>('/alerts/feed-ticket'),
+  unreadCount: () => request<{ count: number; allowed: boolean; seenAt?: string }>('/alerts/unread-count'),
+  markSeen: () => request<{ count: number }>('/alerts/seen', { method: 'POST' }),
+};
 
 /** One triage field change (status / assigned_to / notes). */
 export interface DlpAlertHistoryEvent {
@@ -2491,17 +2603,6 @@ export const dlpApi = {
         request<void>(`/dlp/lockdown/apps/${id}`, { method: 'DELETE' }),
     },
   },
-
-  issueRemovalCode: (data: {
-    machineId: string;
-    employeeId: string;
-    purpose?: 'stop' | 'uninstall' | 'both';
-    ttlMinutes?: number;
-  }) =>
-    request<IssueRemovalCodeResponse>('/devices/removal-code', {
-      method: 'POST',
-      body: data,
-    }),
 
   rules: {
     list: () => request<{ rules: DlpRule[]; total: number }>('/dlp/rules'),
@@ -3179,6 +3280,8 @@ export interface RuntimeSettings {
   dlpEnabled: boolean;
   downloadBlock: boolean;
   uploadBlock: boolean;
+  /** Port Control (Device Specs → Ports) on the PCs. */
+  portBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];
@@ -3192,4 +3295,46 @@ export const runtimeSettingsApi = {
   get: () => request<RuntimeSettings>('/settings/runtime'),
   update: (data: RuntimeSettingsPatch) =>
     request<RuntimeSettings>('/settings/runtime', { method: 'PUT', body: data }),
+};
+
+// ──────────────────────────
+// Web sessions (Settings → Active Sessions)
+// ──────────────────────────
+
+export interface WebSession {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  roleName: string;
+  isAdmin: boolean;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  /** At least one browser tab of this session is open right now. */
+  online: boolean;
+  /** The session making this request (cannot be logged out from the list). */
+  isCurrent: boolean;
+}
+
+export interface WebSessionListResponse {
+  data: WebSession[];
+  total: number;
+  page: number;
+  perPage: number;
+  totalPages: number;
+  onlineCount: number;
+}
+
+export const sessionsApi = {
+  list: (params: { page?: number; perPage?: number; search?: string; status?: 'online' | 'all'; userId?: string }) =>
+    request<WebSessionListResponse>('/auth/sessions', { params }),
+  revoke: (id: string) =>
+    request<{ revoked: number }>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  revokeUser: (userId: string) =>
+    request<{ revoked: number }>(`/auth/sessions/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  /** One-time ticket for the /auth/session-events WebSocket. */
+  ticket: () => request<{ ticket: string }>('/auth/session-ticket'),
 };

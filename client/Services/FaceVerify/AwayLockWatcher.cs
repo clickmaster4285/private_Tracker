@@ -273,7 +273,9 @@ public sealed class AwayLockWatcher : BackgroundService
                     {
                         WriteStatus("LOCKED — different person at the PC", force: true);
                         _logger.LogWarning("Away lock: a different person is at the PC — locking until the employee is back");
-                        await LockAsync(ct);
+                        await LockAsync(ct, trigger: "stranger");
+                        _ = ReportAlertAsync("unknown_person", "high", employeeId,
+                            "A different person was at the PC (not the signed-in employee). Screen locked with the face lock.");
                         lastFace = DateTime.UtcNow;
                         strangerStreak = 0;
                     }
@@ -282,6 +284,8 @@ public sealed class AwayLockWatcher : BackgroundService
                         _logger.LogInformation("Away lock: employee not at the PC for {Sec}s — locking until they are back", limit);
                         WriteStatus($"LOCKED — employee away for {limit} s", force: true);
                         await LockAsync(ct);
+                        _ = ReportAlertAsync("screen_locked", "low", employeeId,
+                            $"Nobody at the PC for {limit} s. Screen locked with the face lock.");
                         lastFace = DateTime.UtcNow;
                     }
                 }
@@ -410,19 +414,23 @@ public sealed class AwayLockWatcher : BackgroundService
     /// "Camera turned off" alert → the DLP service, which posts it with the PC's own token
     /// (works whoever is signed in). It shows in the web under Security &amp; DLP → DLP Alerts.
     /// </summary>
-    private async Task ReportCameraOffAsync(string employeeId, string detail)
+    private Task ReportCameraOffAsync(string employeeId, string detail) =>
+        ReportAlertAsync("camera_off", "high", employeeId, detail, _logger);
+
+    /// <summary>Any security alert → the DLP service, which posts it with the PC's own token.</summary>
+    internal static async Task ReportAlertAsync(string type, string severity, string employeeId, string detail, ILogger? logger = null)
     {
         try
         {
             var (ok, body) = await DlpPipeClient.SendAsync(
-                new { op = "SecurityAlert", type = "camera_off", severity = "high", employeeId, detail },
+                new { op = "SecurityAlert", type, severity, employeeId, detail },
                 connectTimeoutMs: 3_000, responseTimeoutMs: 10_000);
             if (!ok || !body.Contains("\"ok\":true", StringComparison.Ordinal))
-                _logger.LogWarning("Camera-off alert not accepted by the DLP service: {Body}", body);
+                logger?.LogWarning("{Type} alert not accepted by the DLP service: {Body}", type, body);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Camera-off alert could not be sent");
+            logger?.LogWarning(ex, "{Type} alert could not be sent", type);
         }
     }
 

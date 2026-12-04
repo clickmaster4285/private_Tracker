@@ -350,7 +350,7 @@ func Load() (*Config, error) {
 		},
 
 		ScreenGuard: ScreenGuardConfig{
-			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "phone_worker/screenguard/models")),
+			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "phone_worker/models")),
 			MediaDir:         strings.TrimSpace(getEnv("SCREEN_GUARD_MEDIA_DIR", "media/screen_guard")),
 			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
 		},

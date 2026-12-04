@@ -162,6 +162,18 @@ public sealed class PolicyPullWorker : BackgroundService
 
     private async Task TryFinishLoginRebootAsync(CancellationToken ct)
     {
+        // Runtime Policies owns this switch. On a brand-new install the reboot can be armed from
+        // the local default before the first web policy arrives; once the pull above applied
+        // clientFlags with "restart after sign-in" off, do not restart.
+        if (!_cfg.LoginReboot)
+        {
+            _pendingLoginReboot = false;
+            EnforceStatus.Shared.SetRebootArmed(false);
+            await _store.AuditAsync("login_reboot_skipped", "runtime_policy_off", ct);
+            _logger.LogInformation("Post-login reboot skipped — Runtime Policies has it off");
+            return;
+        }
+
         if (UpdatePaths.IsUpdateInProgress() || UpdatePaths.IsUpdatePriorityActive())
         {
             _logger.LogWarning("Post-login reboot deferred — silent update in progress");

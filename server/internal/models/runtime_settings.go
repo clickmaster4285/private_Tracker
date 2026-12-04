@@ -24,6 +24,9 @@ type OrgRuntimeSettings struct {
 	// kept = downloadBlock || uploadBlock for PCs on older trackers.
 	DownloadBlock bool `json:"downloadBlock"`
 	UploadBlock   bool `json:"uploadBlock"`
+	// Port Control (Device Specs → Ports) on the PCs (migration 102). Replaces the PC-local
+	// ALPHA_DLP_PORT_BLOCK switch.
+	PortBlock          bool       `json:"portBlock"`
 	UpdatedAt          time.Time  `json:"updatedAt"`
 	UpdatedBy          *string    `json:"updatedBy,omitempty"`
 }
@@ -47,9 +50,12 @@ type ClientFlagsWire struct {
 	DlpEnabled        bool `json:"dlpEnabled"`
 	DownloadBlock     bool `json:"downloadBlock"`
 	UploadBlock       bool `json:"uploadBlock"`
+	// nil = a version published before migration 102: omitted, the PC keeps its local switch.
+	PortBlock *bool `json:"portBlock,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
+	port := s.PortBlock
 	return ClientFlagsWire{
 		UsbBlock:          s.UsbBlock,
 		FileTransferBlock: s.DownloadBlock || s.UploadBlock,
@@ -68,5 +74,6 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		DlpEnabled:        s.DlpEnabled,
 		DownloadBlock:     s.DownloadBlock,
 		UploadBlock:       s.UploadBlock,
+		PortBlock:         &port,
 	}
 }

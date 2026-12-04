@@ -841,3 +841,30 @@ func scanJobWithCount(row jobScanner) (*models.FaceEnrollmentJob, error) {
 	j.ProfileID = profileID
 	return &j, nil
 }
+
+// ListStuckJobIDs returns enrolment jobs that are waiting for the face worker: pending ones,
+// and processing ones whose lease is older than leaseOlderThan (the worker died mid-job).
+// Oldest first.
+func (r *FaceRepo) ListStuckJobIDs(ctx context.Context, leaseOlderThan time.Duration, limit int) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id::text FROM face_enrollment_jobs
+		WHERE status = 'pending'
+		   OR (status = 'processing' AND (locked_at IS NULL
+		       OR locked_at < now() - ($1::text || ' seconds')::interval))
+		ORDER BY created_at ASC
+		LIMIT $2
+	`, strconv.Itoa(int(leaseOlderThan.Seconds())), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

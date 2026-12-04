@@ -113,6 +113,13 @@ internal static class ProductionFailClosed
             return true;
         }
 
+        // An administrator is at the screen: no restrictions for administrators (AdminConsole).
+        if (reason == "admin_console")
+        {
+            detail = "admin_console";
+            return true;
+        }
+
         if (TryConsumeRecoveryAuthorization(out var recovery))
         {
             detail = "recovery:" + recovery + ";reason=" + reason;

@@ -245,20 +245,28 @@ public static class ScreenGuardLockHost
 
                 var lockedAt = state?.LockedAt.ToLocalTime().DateTime ?? DateTime.Now;
                 panel.Controls.Add(new Label { Dock = DockStyle.Fill }, 0, 0);
+                // Title = what happened; why = why this screen opened and what the employee must do.
                 var (title, why) = (state?.Reason ?? "capture") switch
                 {
                     "multiple_persons" => ("⚠  MORE THAN ONE PERSON DETECTED",
-                        "More than one person is in front of this screen. Only you may sit at this PC."),
-                    "camera_blocked" => ("⚠  CAMERA BLOCKED",
-                        "The camera was covered. The camera must see you at all times while you work at this PC."),
+                        "This screen opened because more than one person was in front of the camera. "
+                        + "Only you may sit at this PC."),
+                    "camera_blocked" => ("⚠  YOUR CAMERA IS COVERED",
+                        "This screen opened because the camera cannot see anything — it is covered by a hand, tape, "
+                        + "paper, a sticker or the privacy shutter. Uncover the camera: it must see you at all times "
+                        + "while you work at this PC."),
                     "unknown_person" => ("⚠  UNAUTHORISED PERSON DETECTED",
-                        "The person in front of this screen is not the employee signed in to this PC."),
+                        "This screen opened because the person in front of the camera is not the employee "
+                        + "signed in to this PC."),
                     _ => ("⚠  SCREEN CAPTURE DETECTED",
-                        "A phone was pointed at this screen to photograph or record it. This is not allowed."),
+                        "This screen opened because a phone was pointed at the screen to photograph or record it. "
+                        + "This is not allowed."),
                 };
                 _title = L(title, 34, FontStyle.Bold, Color.White);
                 panel.Controls.Add(_title, 0, 1);
-                panel.Controls.Add(L(why, 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 2);
+                var whyLabel = L(why, 16, FontStyle.Regular, Color.FromArgb(255, 225, 225));
+                whyLabel.Height = 90; // up to three lines of the reason
+                panel.Controls.Add(whyLabel, 0, 2);
                 panel.Controls.Add(L("This PC is locked by the security policy and the incident has been reported to your administrator.", 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 3);
                 _adminLine = L("Only an administrator can unlock this PC.", 22, FontStyle.Bold, Amber);
                 panel.Controls.Add(_adminLine, 0, 4);

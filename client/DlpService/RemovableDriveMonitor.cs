@@ -77,7 +77,9 @@ public sealed class RemovableDriveMonitor : BackgroundService
             {
                 _logger.LogInformation("Removable volume detected: {Root} (usbBlocked={Blocked})", root, block);
                 await _store.AuditAsync("usb_volume_seen", root, ct);
-                if (block)
+                // Windows: UsbPlugAlertWorker raises one alert per plug in / out at the device level
+                // (also for blocked sticks that never get a drive letter) — no second alert here.
+                if (block && !OperatingSystem.IsWindows())
                 {
                     var rule = PolicyBundleParser.FirstUsbBlockRule(bundle);
                     var evidence = JsonSerializer.Serialize(new

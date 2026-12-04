@@ -39,6 +39,15 @@ function LoginForm() {
   const [isLoading, setIsLoading] = useState(false);
 
   const redirectTo = searchParams.get('redirect');
+  // Set when this browser was logged out from elsewhere (see useSessionEvents).
+  const ended = searchParams.get('ended');
+  const endedMessage =
+    ended === 'admin' ? 'An administrator logged you out. Sign in again to continue.'
+    : ended === 'suspended' ? 'Your account was suspended. Contact your administrator.'
+    : ended === 'deleted' ? 'Your account was removed. Contact your administrator.'
+    : ended === 'logout' ? 'You logged out in another tab.'
+    : ended ? 'Your session ended. Sign in again to continue.'
+    : '';
 
   // Signed in (now or already): go to the first page this user's role may open —
   // never a fixed /dashboard, which sent roles without Dashboard to /unauthorized.
@@ -189,6 +198,11 @@ function LoginForm() {
             <h2 className="text-3xl font-display font-extrabold text-foreground mb-2">Welcome back</h2>
             <p className="text-muted-foreground text-sm">Sign in with your company admin credentials</p>
           </div>
+          {endedMessage && !error && (
+            <div className="mb-5 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-sm">
+              {endedMessage}
+            </div>
+          )}
           {error && (
             <motion.div initial={{ opacity: 0, y: -10, scale: 0.95 }} animate={{ opacity: 1, y: 0, scale: 1 }} className="mb-5 p-4 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-sm flex items-center gap-2">
               <span className="text-lg">⚠️</span> {error}

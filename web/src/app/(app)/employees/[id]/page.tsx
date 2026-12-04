@@ -8,6 +8,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   Activity,
+  Camera,
   BadgeCheck,
   Building2,
   CalendarClock,
@@ -25,6 +26,7 @@ import {
   Mail,
   Monitor,
   Pencil,
+  RefreshCw,
   Route,
   ScanFace,
   ShieldCheck,
@@ -45,9 +47,12 @@ import {
   type Employee,
   type FaceEmbeddingView,
   type FaceEmbeddingsSummary,
+  type FaceEnrollmentJob,
+  type FaceEnrollmentSample,
   type FaceVerifyEvent,
 } from '@/lib/api';
 import { formatDateTime, formatRelative } from '@/lib/format';
+import { EnrollFaceDialog } from '@/components/employees/EnrollFaceDialog';
 
 // ─── vocabulary ───────────────────────────────────────────────────────────────
 
@@ -549,6 +554,236 @@ function OverviewTab({ emp }: { emp: Employee }) {
   );
 }
 
+// ─── Enrolment images (worker check + face prints) ───────────────────────────
+
+/** Per-image state from the face worker → badge. */
+function sampleState(x: FaceEnrollmentSample): { tone: Tone; label: string } {
+  switch (x.processStatus) {
+    case 'embedded':
+      return { tone: 'success', label: 'Face print made' };
+    case 'validated':
+      return { tone: 'info', label: 'Face OK — print pending' };
+    case 'processing':
+      return { tone: 'primary', label: 'Checking…' };
+    case 'rejected':
+      return {
+        tone: 'danger',
+        label:
+          x.rejectReason === 'no_face' ? 'Rejected: no face'
+          : x.rejectReason === 'multiple_faces' ? 'Rejected: more than one face'
+          : x.rejectReason === 'pose_too_extreme' ? 'Rejected: angle too extreme'
+          : `Rejected${x.rejectReason ? `: ${x.rejectReason.replace(/_/g, ' ')}` : ''}`,
+      };
+    default:
+      return { tone: 'warning', label: 'Waiting for check' };
+  }
+}
+
+/**
+ * The latest enrolment job: each image's check result, whether the face worker is running,
+ * and "Validate & embed now" (re-check every image and rebuild the face prints). Images taken
+ * while the worker was stopped stay "Waiting for check" until it runs again.
+ */
+type ResumeJob = { job: FaceEnrollmentJob; samples: FaceEnrollmentSample[] };
+
+function EnrollmentImagesPanel({ emp, onRetake }: { emp: Employee; onRetake: (resume: ResumeJob | null) => void }) {
+  const qc = useQueryClient();
+  const samplesQ = useQuery({
+    queryKey: ['face-samples', emp.id],
+    queryFn: () => employeesApi.getFaceProfileSamples(emp.id).catch(() => null),
+    // Live while the worker is (supposed to be) busy with this job.
+    refetchInterval: (q) => {
+      const st = q.state.data?.job?.status;
+      return st === 'pending' || st === 'processing' ? 3000 : false;
+    },
+  });
+  const workerQ = useQuery({
+    queryKey: ['face-worker-status'],
+    queryFn: () => employeesApi.faceWorkerStatus(),
+    refetchInterval: 15_000,
+  });
+  const job = samplesQ.data?.job;
+  const samples = samplesQ.data?.samples ?? [];
+  const worker = workerQ.data;
+
+  const refreshAll = () => {
+    qc.invalidateQueries({ queryKey: ['face-samples', emp.id] });
+    qc.invalidateQueries({ queryKey: ['face-profile', emp.id] });
+    qc.invalidateQueries({ queryKey: ['face-embeddings', emp.id] });
+    qc.invalidateQueries({ queryKey: ['face-worker-status'] });
+  };
+
+  const reprocess = useMutation({
+    mutationFn: () => employeesApi.reprocessFaceEnrollment(emp.id, job!.id),
+    onSuccess: () => {
+      toast.success('Sent to the face worker', {
+        description: 'Every image is checked again and the face prints are rebuilt. This page updates by itself.',
+      });
+      refreshAll();
+    },
+    onError: (err: Error & { status?: number }) => {
+      if (err.status === 503) {
+        toast.warning('Queued — face worker is not running', { description: err.message, duration: 10_000 });
+      } else {
+        toast.error('Could not start the check', { description: err.message });
+      }
+      refreshAll();
+    },
+  });
+
+  if (samplesQ.isLoading) return null;
+  if (!job || samples.length === 0) return null; // CIIS faces have no enrolment job
+
+  // Prints already in use are shown below; the panel stays for a clean finished job only when
+  // something is worth acting on.
+  const counts = {
+    waiting: samples.filter((x) => !x.processStatus || x.processStatus === 'uploaded' || x.processStatus === 'processing').length,
+    ok: samples.filter((x) => x.processStatus === 'embedded').length,
+    checked: samples.filter((x) => x.processStatus === 'validated').length,
+    rejected: samples.filter((x) => x.processStatus === 'rejected').length,
+  };
+  const waiting = job.status === 'pending' || job.status === 'processing';
+  // CIIS employees get their face from CIIS — retakes happen there.
+  const canEnrol = emp.source !== 'ciis';
+  const workerDown = !!worker && !worker.online;
+
+  let banner: { tone: Tone; title: string; text: string } | null = null;
+  if (waiting && workerDown) {
+    banner = {
+      tone: 'danger',
+      title: 'Images not checked yet — the face worker is not running',
+      text:
+        `${samples.length} image${samples.length === 1 ? ' is' : 's are'} waiting. Start the face worker on the server ` +
+        '(python worker.py in server/face_worker). They are checked and turned into face prints automatically within a ' +
+        'minute after it starts — or press "Validate & embed now" then.' +
+        (worker?.error ? ` (${worker.error})` : ''),
+    };
+  } else if (job.status === 'processing') {
+    banner = { tone: 'primary', title: 'Checking the images…', text: 'The face worker is validating each image and making face prints.' };
+  } else if (job.status === 'pending') {
+    banner = {
+      tone: 'warning',
+      title: 'Waiting for the face worker',
+      text: 'The images are queued. If nothing happens within a minute, press "Validate & embed now".',
+    };
+  } else if (job.status === 'failed' || job.status === 'needs_more_samples') {
+    banner = {
+      tone: 'danger',
+      title: job.status === 'failed' ? 'Face check failed' : 'More usable images needed',
+      text:
+        (job.errorMessage || 'Some images were rejected.') +
+        ' Press "Retake rejected" to photograph only those angles again, or "Validate & embed now" to check the same images again.' +
+        (counts.checked > 0 ? ' Images marked "Face OK — print pending" passed, but no face prints are saved until every image passes.' : ''),
+    };
+  } else if (worker?.online && !worker.embedder && counts.checked > 0) {
+    banner = {
+      tone: 'warning',
+      title: 'Images checked, but no face prints made',
+      text: 'The face worker runs without the recognition model (buffalo_l). Install it, then press "Validate & embed now".',
+    };
+  }
+
+  const actionLabel = job.status === 'succeeded' ? 'Re-embed face' : 'Validate & embed now';
+  const actionTitle =
+    job.status === 'succeeded'
+      ? 'Check every image again and rebuild the face prints (e.g. after a model update)'
+      : 'Send these images to the face worker now';
+
+  return (
+    <Panel
+      title={`Enrolment images (${samples.length})`}
+      subtitle={`Taken ${formatDateTime(job.createdAt)} · job ${job.status.replace(/_/g, ' ')}`}
+      icon={<ScanFace className="h-4 w-4" />}
+      action={
+        <div className="flex items-center gap-3">
+          {worker && (
+            <span
+              className={`inline-flex items-center gap-1.5 text-xs font-medium ${worker.online ? 'text-success' : 'text-destructive'}`}
+              title={worker.error || (worker.modelVersion ? `Model ${worker.modelVersion}` : '')}
+            >
+              <span className={`h-2 w-2 rounded-full ${worker.online ? 'bg-success' : 'bg-destructive'}`} />
+              Face worker {worker.online ? 'running' : 'stopped'}
+            </span>
+          )}
+          <Button
+            size="sm"
+            variant={waiting || job.status !== 'succeeded' ? 'default' : 'outline'}
+            disabled={reprocess.isPending || job.status === 'processing'}
+            onClick={() => {
+              if (
+                job.status === 'succeeded' &&
+                !confirm('Check every image again and rebuild the face prints? The current prints stay in use until the new ones are ready.')
+              )
+                return;
+              reprocess.mutate();
+            }}
+            title={actionTitle}
+          >
+            {reprocess.isPending ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-1.5 h-4 w-4" />}
+            {actionLabel}
+          </Button>
+          {canEnrol && counts.rejected > 0 && !waiting && (
+            <Button size="sm" variant="default" onClick={() => onRetake({ job, samples })}
+              title="Take new photos only for the rejected angles; the images that passed stay">
+              <Camera className="mr-1.5 h-4 w-4" />
+              Retake rejected ({counts.rejected})
+            </Button>
+          )}
+          {canEnrol && (
+            <Button size="sm" variant="outline" disabled={job.status === 'processing'} onClick={() => onRetake(null)}
+              title="Take every angle again; the current face prints stay in use until the new ones are ready">
+              <Camera className="mr-1.5 h-4 w-4" />
+              Retake all images
+            </Button>
+          )}
+        </div>
+      }
+    >
+      {banner && (
+        <div className={`mb-4 rounded-lg px-3 py-2.5 ring-1 ring-inset ${TONES[banner.tone]}`}>
+          <p className="text-sm font-semibold">{banner.title}</p>
+          <p className="mt-0.5 text-xs opacity-90">{banner.text}</p>
+        </div>
+      )}
+      <div className="mb-3 flex flex-wrap gap-2 text-xs">
+        {counts.ok > 0 && <Pill tone="success">{counts.ok} face print{counts.ok === 1 ? '' : 's'} made</Pill>}
+        {counts.checked > 0 && <Pill tone="info">{counts.checked} checked, print pending</Pill>}
+        {counts.waiting > 0 && <Pill tone="warning">{counts.waiting} waiting for check</Pill>}
+        {counts.rejected > 0 && <Pill tone="danger">{counts.rejected} rejected</Pill>}
+      </div>
+      <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8">
+        {samples.map((x) => {
+          const st = sampleState(x);
+          return (
+            <div key={x.id} className="overflow-hidden rounded-lg border border-border bg-card">
+              <div className="relative aspect-square bg-muted">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={employeesApi.faceSampleImagePath(emp.id, x.id)}
+                  alt={poseName(x.poseId)}
+                  className={`h-full w-full object-cover ${x.processStatus === 'rejected' ? 'opacity-60' : ''}`}
+                  loading="lazy"
+                />
+                {x.processStatus === 'processing' && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/30">
+                    <Loader2 className="h-5 w-5 animate-spin text-white" />
+                  </div>
+                )}
+              </div>
+              <div className="space-y-1 p-2">
+                <p className="truncate text-xs font-medium text-foreground">{poseName(x.poseId)}</p>
+                <span className={`block truncate rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset ${TONES[st.tone]}`} title={st.label}>
+                  {st.label}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
+
 // ─── Face & embeddings ────────────────────────────────────────────────────────
 
 function FaceTab({ emp }: { emp: Employee }) {
@@ -558,27 +793,80 @@ function FaceTab({ emp }: { emp: Employee }) {
   });
   const embQ = useQuery({ queryKey: ['face-embeddings', emp.id], queryFn: () => employeesApi.getFaceEmbeddings(emp.id) });
   const [editing, setEditing] = useState<{ x: FaceEmbeddingView; n: number } | null>(null);
+  const [enrol, setEnrol] = useState<{ resume: ResumeJob | null } | null>(null);
+  const qc = useQueryClient();
   const p = profileQ.data;
   const e = embQ.data;
+
+  const refreshFace = () => {
+    for (const k of ['face-samples', 'face-profile', 'face-embeddings'])
+      qc.invalidateQueries({ queryKey: [k, emp.id] });
+  };
+  const enrolDialog = (
+    <EnrollFaceDialog
+      employee={enrol ? emp : null}
+      open={enrol !== null}
+      resume={enrol?.resume}
+      onOpenChange={(o) => {
+        if (!o) {
+          setEnrol(null);
+          refreshFace();
+        }
+      }}
+      onCompleted={refreshFace}
+    />
+  );
+  const imagesPanel = <EnrollmentImagesPanel emp={emp} onRetake={(resume) => setEnrol({ resume })} />;
 
   if (profileQ.isLoading || embQ.isLoading) return <Spinner />;
   if (!p) {
     return (
-      <Panel title="Face profile" icon={<ScanFace className="h-4 w-4" />}>
+      <div className="space-y-5">
+      {imagesPanel}
+      {enrolDialog}
+      <Panel
+        title="Face profile"
+        icon={<ScanFace className="h-4 w-4" />}
+        action={
+          emp.source !== 'ciis' && (
+            <Button size="sm" onClick={() => setEnrol({ resume: null })}>
+              <Camera className="mr-1.5 h-4 w-4" />
+              Enrol face
+            </Button>
+          )
+        }
+      >
         <Empty
           icon={ScanFace}
           title="No face enrolled"
-          text={`${emp.source === 'ciis' ? 'Enrol the face in CIIS — it arrives here within 5 minutes.' : 'Enrol the face from the Employees page.'} Without a face this employee cannot use Face Gate, the face lock or the presence lock.`}
+          text={`${emp.source === 'ciis' ? 'Enrol the face in CIIS — it arrives here within 5 minutes.' : 'Press "Enrol face" to take the photos with a webcam.'} Without a face this employee cannot use Face Gate, the face lock or the presence lock.`}
         />
       </Panel>
+      </div>
     );
   }
   const c = e && e.count > 0 ? consistency(e) : null;
 
   return (
     <div className="space-y-5">
+      {imagesPanel}
+      {enrolDialog}
       <div className="grid gap-5 lg:grid-cols-3">
-        <Panel title="Face profile" subtitle="Model and version used for recognition" icon={<ScanFace className="h-4 w-4" />} className="lg:col-span-2">
+        <Panel
+          title="Face profile"
+          subtitle="Model and version used for recognition"
+          icon={<ScanFace className="h-4 w-4" />}
+          className="lg:col-span-2"
+          action={
+            emp.source !== 'ciis' && (
+              <Button size="sm" variant="outline" onClick={() => setEnrol({ resume: null })}
+                title="Take every angle again; the current face prints stay in use until the new ones are ready">
+                <Camera className="mr-1.5 h-4 w-4" />
+                Retake face
+              </Button>
+            )
+          }
+        >
           <div className="grid gap-1 sm:grid-cols-2">
             <InfoItem icon={BadgeCheck} label="Status">
               <Pill tone={p.status === 'active' ? 'success' : 'muted'}>{p.status}</Pill>

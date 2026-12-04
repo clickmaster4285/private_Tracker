@@ -27,6 +27,21 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   file_download: 'File download',
   file_upload: 'File upload',
   file_transfer_tamper: 'File transfer tampering',
+  // Live security alerts (one per event)
+  usb_plugged_in: 'USB plugged in',
+  usb_unplugged: 'USB unplugged',
+  tracker_uninstalled: 'Tracker uninstalled on the PC',
+  uninstall_refused: 'Uninstall attempt refused',
+  app_blocked: 'App blocked',
+  download_blocked: 'Download blocked',
+  upload_blocked: 'Upload blocked',
+  phone_capture: 'Phone at the screen',
+  multiple_persons: 'More than one person',
+  unknown_person: 'Unknown person',
+  camera_covered: 'Camera covered',
+  camera_off: 'Camera stopped',
+  screen_locked: 'Screen locked (away)',
+  device_control: 'Device / port',
 };
 
 /** What the client actually did when it raised the alert. */

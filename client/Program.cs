@@ -215,6 +215,15 @@ if (isProtectedUninstall || isRemoveAccount)
     }
 }
 
+// Control Panel uninstall (run by the Inno uninstaller): the DLP service checks that an
+// administrator is uninstalling and clears every policy. Exit 0 = allowed.
+// Before the VC++ / native checks: nothing here may block or prompt during uninstall.
+if (args.Contains("--admin-uninstall"))
+{
+    Environment.ExitCode = await client.Services.AdminUninstallCli.RunAsync(checkOnly: args.Contains("--check-only"));
+    return;
+}
+
 var isCliConsoleMode = isProtectedUninstall || isRemoveAccount || isTeardownCleanupElevated
     || args.Contains("--print-config")
     || args.Contains("--encrypt-config");
@@ -433,19 +442,26 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
     return;
 }
 
+// The desktop window (login / dashboard / specs / installed apps pages + tray) was removed
+// 2026-12-04: employees are signed in automatically for the Windows account assigned on the
+// web (MachineAutoLoginService). `--gui` from an older shortcut / helper does nothing.
+if (args.Contains("--gui"))
+    return;
 var isBackground = args.Contains("--background");
 var isMinimized = args.Contains("--minimized");
-var isGuiAgent = args.Contains("--gui");
 // A "user launch" is one without --background / --minimized — i.e. the user
 // explicitly opened the app (clicked the desktop entry / ran the binary).
 // Only user launches should bring an already-running instance to the front;
 // background/minimized relaunches (e.g. auto-start firing twice, or systemd
 // Restart=always racing) must exit quietly so they never disturb the user.
-var isUserLaunch = !isBackground && !isMinimized && !isGuiAgent
+var isUserLaunch = !isBackground && !isMinimized
     && !args.Contains("--celebrate-update")
     && !args.Contains("--timedatewarning")
     && !args.Contains("--face-verify")
     && !args.Contains("--managed-launch");
+// Opening the app by hand (Start menu, double-click) or a legacy --minimized autostart now
+// simply runs the background tracker; a second launch exits quietly.
+isBackground = true;
 
 // L2: unsupervised `client --background` (autostart / menu / scripts) must hand
 // off to the user systemd unit BEFORE taking the mutex. Restart=always only
@@ -459,18 +475,10 @@ if (OperatingSystem.IsLinux()
     return;
 }
 
-if (isGuiAgent)
-{
-    // Separate shell process alongside the headless tracker (Chrome-like).
-    client.Services.CliConsole.DetachForGui();
-    App.GuiAgentMode = true;
-    ClientProcessMode.GuiAgent = true;
-}
+if (isUserLaunch)
+    client.Services.CliConsole.DetachForGui(); // no console window for a hand-opened tracker
 
-// Tracker uses Global\<mutex>; GUI uses a sibling mutex so both can run.
-var mutexName = isGuiAgent
-    ? SingleInstanceService.PerSessionName("-gui")
-    : SingleInstanceService.MutexName;
+var mutexName = SingleInstanceService.MutexName;
 var acquire = SingleInstanceService.TryAcquire(mutexName, out var appMutexOrNull);
 if (acquire == SingleInstanceService.Acquire.HeldByAnotherUser || appMutexOrNull == null)
 {
@@ -599,10 +607,8 @@ if (!mutexCreated)
             // making the GUI "open and instantly close"), ask that instance to show
             // its window, then exit. This lets the user open the GUI as many times
             // as they want without ever stopping the running background tracker.
-            // Tracker holds Global\<mutex>. Spawn separate --gui (never Avalonia in tracker).
+            // The tracker is already running in the background — nothing to show.
             Console.Error.WriteLine("Another instance is already running.");
-            if (isUserLaunch)
-                LaunchSeparateGuiProcess();
             return;
         }
     }
@@ -727,6 +733,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
+// Every blocked browser download attempt → one alert (reads the browsers' own History).
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.Security.DownloadBlockAlertWatcher>();
 // Sign-in face lock waits for this: tracker signed in, camera running, ScreenGuard models present.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.TrackerReadySignal>();
@@ -760,10 +769,8 @@ builder.Services.AddHostedService(sp =>
 builder.Services.AddSingleton<client.Services.ScheduleCacheService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.ScheduleCacheService>());
 
-// Shift PCs: sign the employee out of Windows the moment their shift ends (tracker only —
-// never the separate --gui window process). See ShiftEndEnforcer.
-if (!isGuiAgent)
-    builder.Services.AddHostedService<client.Services.ShiftEndEnforcer>();
+// Shift PCs: sign the employee out of Windows the moment their shift ends. See ShiftEndEnforcer.
+builder.Services.AddHostedService<client.Services.ShiftEndEnforcer>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.8): AttendanceAggregator rolls up today's
@@ -946,12 +953,9 @@ if (config.PortScanEnabled && !isProtectedUninstall && !isRemoveAccount)
     builder.Services.AddHostedService<client.Services.PortDeviceCollector>();
 }
 
-// Main ViewModel + the per-page ViewModels it composes (pages 4–6).
-// Transient alongside MainViewModel so each window gets its own page state.
-builder.Services.AddTransient<DashboardViewModel>();
-builder.Services.AddTransient<SystemSpecsViewModel>();
-builder.Services.AddTransient<InstalledAppsViewModel>();
-builder.Services.AddTransient<MainViewModel>();
+// Sign-in without a window: the Windows account assigned to an employee on the web.
+if (OperatingSystem.IsWindows() && !isProtectedUninstall && !isRemoveAccount)
+    builder.Services.AddHostedService<MachineAutoLoginService>();
 
 var host = builder.Build();
 
@@ -1000,22 +1004,6 @@ try
         });
     };
 
-    // After ANY wipe (CLI or server-initiated) let the shell react: a live GUI resets to
-    // the sign-in page, a headless tracker raises the lazy GUI. Reusing the existing
-    // REMOVE_ACCOUNT handler keeps one UI reaction path; it is idempotent because
-    // AccountRemovalService short-circuits once the wipe has happened.
-    accountRemoval.WipeCompleted += () =>
-    {
-        App.PendingRemoveAccount = true;
-        try
-        {
-            SingleInstanceService.OnRemoveAccountRequested?.Invoke();
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"[client] Post-wipe UI reaction failed: {ex.Message}");
-        }
-    };
 
     await host.StartAsync(CancellationToken.None);
 
@@ -1144,7 +1132,7 @@ try
         shutdownSentinel.PowerOffWritten.Wait(TimeSpan.FromSeconds(2));
         try { host.Dispose(); } catch { /* ignore */ }
 
-        // After a successful local wipe, relaunch the tracker signed-out (login page).
+        // After a successful local wipe, relaunch the tracker (it signs in again by itself).
         // Detached handoff waits for this PID so the Global\ mutex is free first.
         if (isRemoveAccount && Environment.ExitCode == 0)
             ScheduleRemoveAccountRelaunch();
@@ -1153,20 +1141,15 @@ try
         return;
     }
 
-    if (isBackground)
     {
-        // Headless tracker: NEVER initialize Avalonia here. The shell is a separate
-        // `client.exe --gui` process. Avalonia allows one StartWithClassicDesktopLifetime
-        // per process.
-        SingleInstanceService.OnShowRequested = LaunchSeparateGuiProcess;
+        // Headless tracker: there is no window (removed 2026-12-04). Lock / warning screens
+        // are their own processes.
 
         // ─── Account removal while running HEADLESS (client --remove-account) ───
         // This process owns the SQLite connection, so the routine runs HERE, in place:
         // stop collecting → bounded drain → POST /devices/self-remove → wipe + new
-        // machine id on next login (AccountRemovalService). App.PendingRemoveAccount
-        // additionally tells a GUI that is still booting to reconcile the state it may
-        // have read before the wipe (App.axaml.cs); once the GUI is live it replaces
-        // this handler with its own, which resets the shell.
+        // machine id on next login (AccountRemovalService). MachineAutoLoginService signs the
+        // assigned employee in again afterwards.
         SingleInstanceService.OnRemoveAccountRequested = () =>
         {
             _ = Task.Run(() =>
@@ -1182,9 +1165,6 @@ try
                     RemovalProgress.Write("failed", ex.Message);
                     Console.Error.WriteLine($"remove-account failed — {ex.Message}");
                 }
-
-                App.PendingRemoveAccount = true;
-                LaunchSeparateGuiProcess();
             });
         };
 
@@ -1211,43 +1191,13 @@ try
                     RemovalProgress.Write("failed", ex.Message);
                     Console.Error.WriteLine($"protected-uninstall failed — {ex.Message}");
                 }
-
-                App.PendingRemoveAccount = true;
-                LaunchSeparateGuiProcess();
             });
         };
-        // Headless tracker in a Windows account Alpha created for an employee (started by the
-        // DLP service): sign that employee in automatically — there is no window to do it.
-        if (OperatingSystem.IsWindows())
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var vm = host.Services.GetRequiredService<client.ViewModels.MainViewModel>();
-                    await vm.HeadlessAutoLoginAsync(CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine($"[client] headless automatic sign-in failed to start: {ex.Message}");
-                }
-            });
-        }
-
         // WaitForShutdownAsync is tied to IHostApplicationLifetime. The previous
         // uncancellable Task.Delay kept the process alive after SIGTERM even though
         // ConsoleLifetime had fired ApplicationStopping; systemd eventually had to
         // SIGKILL it and the code below never ran.
         await host.WaitForShutdownAsync();
-    }
-    else
-    {
-        // Interactive / --gui / --minimized: Avalonia in THIS process.
-        if (isGuiAgent || isUserLaunch || isMinimized)
-            client.Services.CliConsole.DetachForGui();
-        App.LaunchedHidden = isMinimized;
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-        await host.StopAsync(CancellationToken.None);
     }
 
     // ────────────────────────────────────────────────────────────────────────────
@@ -1291,31 +1241,6 @@ static AppBuilder BuildAvaloniaApp()
         .UsePlatformDetect()
         .WithInterFont()
         .LogToTrace();
-
-/// <summary>
-/// Start the Avalonia shell in a <b>new</b> process so the headless tracker never
-/// loads Avalonia. Suppresses the console flash (OutputType=Exe).
-/// </summary>
-static void LaunchSeparateGuiProcess()
-{
-    try
-    {
-        LinuxDesktopEnvironment.Refresh();
-        var exe = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exe)) return;
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = exe,
-            Arguments = "--gui",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        });
-    }
-    catch (Exception ex)
-    {
-        Console.Error.WriteLine($"[client] Failed to launch GUI process: {ex.Message}");
-    }
-}
 
 // ─── Log path resolution ───
 static string ResolveDbPath(string dbPath)
