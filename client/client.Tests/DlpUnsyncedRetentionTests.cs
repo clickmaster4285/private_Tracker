@@ -48,7 +48,7 @@ public class DlpUnsyncedRetentionTests
         Directory.CreateDirectory(dir);
         try
         {
-            var cfg = new DlpConfig { DataDir = dir, Enabled = true };
+            var cfg = new DlpConfig { DataDir = dir };
             var store = new PolicyStore(cfg, NullLogger<PolicyStore>.Instance);
             await store.InitializeAsync(CancellationToken.None);
 

@@ -4,7 +4,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
-import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, PauseCircle, ScanFace, Clock, Video } from 'lucide-react';
+import { Search, Plus, MoreVertical, Loader2, Key, Copy, Check, Eye, Monitor, Upload, Download, Pencil, Trash2, AlertTriangle, UserPlus, PauseCircle, ScanFace, Clock, Video, CalendarClock } from 'lucide-react';
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
@@ -12,6 +12,7 @@ import { employeesApi, departmentsApi, usersApi, shiftsApi, type Employee, type 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { EnrollFaceDialog } from '@/components/employees/EnrollFaceDialog';
 import { GiveExtraTimeDialog } from '@/components/employees/GiveExtraTimeDialog';
+import { AssignShiftsDialog } from '@/components/employees/AssignShiftsDialog';
 import { CiisSyncBanner, CiisBadge } from '@/components/employees/CiisSyncBanner';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import {
@@ -84,6 +85,7 @@ function UsersListInner() {
   const [showSecret, setShowSecret] = useState<Employee | null>(null);
   const [showEnrollFace, setShowEnrollFace] = useState<Employee | null>(null);
   const [showExtraTime, setShowExtraTime] = useState<Employee | null>(null);
+  const [showShifts, setShowShifts] = useState<Employee | null>(null);
   const [showDeleteFace, setShowDeleteFace] = useState<Employee | null>(null);
   const [secretValue, setSecretValue] = useState('');
   const [copied, setCopied] = useState(false);
@@ -669,6 +671,10 @@ function UsersListInner() {
                           <Clock className="w-4 h-4 text-muted-foreground" />
                           Give Extra Time…
                         </DropdownMenuItem>
+                        <DropdownMenuItem onSelect={() => setShowShifts(emp)} className="cursor-pointer gap-2.5 px-2.5 py-2">
+                          <CalendarClock className="w-4 h-4 text-muted-foreground" />
+                          Shifts & Replacements…
+                        </DropdownMenuItem>
                         {!emp.faceEnrolled ? (
                           <DropdownMenuItem
                             onSelect={() => setShowEnrollFace(emp)}
@@ -945,6 +951,12 @@ function UsersListInner() {
         employee={showEnrollFace}
         open={showEnrollFace !== null}
         onOpenChange={(open) => { if (!open) setShowEnrollFace(null); }}
+      />
+
+      <AssignShiftsDialog
+        employee={showShifts}
+        open={showShifts !== null}
+        onOpenChange={(open) => { if (!open) setShowShifts(null); }}
       />
 
       <GiveExtraTimeDialog

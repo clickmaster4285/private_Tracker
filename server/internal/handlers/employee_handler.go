@@ -1,15 +1,16 @@
 package handlers
 
 import (
+	"errors"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/labstack/echo/v4"
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/services"
+	"github.com/labstack/echo/v4"
 )
 
 // EmployeeHandler handles employee CRUD endpoints.
@@ -147,6 +148,10 @@ func (h *EmployeeHandler) UpdateEmployee(c echo.Context) error {
 	}
 
 	emp, err := h.employeeService.Update(c.Request().Context(), id, &req)
+	var shiftConflict *services.ShiftAssignmentConflict
+	if errors.As(err, &shiftConflict) {
+		return c.JSON(http.StatusConflict, dto.APIError{Code: http.StatusConflict, Message: shiftConflict.Msg})
+	}
 	if err != nil {
 		code := http.StatusInternalServerError
 		if isDuplicateError(err) {

@@ -76,6 +76,13 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
         on: 'Any other app shows "blocked by your organization" and does not open.',
         off: 'Any installed app can be used.',
       },
+      {
+        key: 'portBlock',
+        label: 'Block devices & ports',
+        what: 'Applies the blocks set on Device Specs → Ports Control (mouse, keyboard, camera, Bluetooth, network adapters and other devices).',
+        on: 'A blocked device is switched off on the PC at once and switched off again if anyone turns it back on.',
+        off: 'No device is switched off. Devices blocked earlier start working again.',
+      },
     ],
   },
   {
@@ -184,6 +191,7 @@ const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
   uploadBlock: ['dlpEnabled'],
   networkLockdown: ['dlpEnabled'],
   appBlock: ['dlpEnabled'],
+  portBlock: ['dlpEnabled'],
   logonHours: ['dlpEnabled'],
   loginReboot: ['dlpEnabled'],
   policyGate: ['dlpEnabled'],

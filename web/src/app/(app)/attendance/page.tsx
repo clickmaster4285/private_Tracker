@@ -24,6 +24,7 @@ const STATUS_LABEL: Record<AttendanceStatus, string> = {
   absent: 'Absent',
   half_day: 'Half Day',
   off_shift: 'Off Shift',
+  replaced: 'Replaced',
   unknown: 'Unknown',
 };
 
@@ -33,6 +34,7 @@ const statusColors: Record<AttendanceStatus, string> = {
   absent: 'bg-destructive/15 text-destructive',
   half_day: 'bg-warning/15 text-warning',
   off_shift: 'bg-info/15 text-info',
+  replaced: 'bg-warning/15 text-warning',
   unknown: 'bg-muted text-muted-foreground',
 };
 
@@ -132,6 +134,7 @@ function AttendancePageInner() {
         status: record?.status ?? 'unknown',
         lateMinutes: record?.lateMinutes ?? 0,
         arrivalSource: record?.arrivalSource,
+        shifts: record?.shifts,
       };
     });
   }, [employees, attendanceQueries, date]);
@@ -279,6 +282,18 @@ function AttendancePageInner() {
                     <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${statusColors[a.status]}`}>
                       {STATUS_LABEL[a.status]}
                     </span>
+                    {a.shifts && a.shifts.length > 0 && (
+                      <ul className="mt-1.5 space-y-0.5 text-[11px] leading-tight text-muted-foreground">
+                        {a.shifts.map((s, i) => (
+                          <li key={i} className={s.active ? '' : 'line-through opacity-70'}>
+                            {s.name} {s.start}–{s.end}
+                            {s.kind === 'extra' && ' · extra'}
+                            {s.kind === 'replacement' && ` · replacing ${s.replacesEmployeeName || s.replacesEmployeeId}`}
+                            {!s.active && ` · covered by ${s.replacedByName || s.replacedByEmployeeId}`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-sm text-foreground">
                     <span className="inline-flex items-center gap-1.5">

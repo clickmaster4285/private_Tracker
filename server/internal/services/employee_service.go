@@ -20,10 +20,17 @@ type EmployeeService struct {
 	redisClient *goredis.Client
 	// shiftNotifier pokes connected PCs when an employee's shift assignment changes.
 	shiftNotifier func() int
+	shiftPCCheck  func(ctx context.Context, employeeID string, shiftID int) (string, error)
 }
 
 // SetShiftChangeNotifier attaches the push sent when an update changes shift_id.
 func (s *EmployeeService) SetShiftChangeNotifier(fn func() int) { s.shiftNotifier = fn }
+
+// SetShiftPCCheck: rule "the same main shift is never held by two employees on the same PC".
+// fn returns a readable conflict, or "" when the shift is free on every PC of the employee.
+func (s *EmployeeService) SetShiftPCCheck(fn func(ctx context.Context, employeeID string, shiftID int) (string, error)) {
+	s.shiftPCCheck = fn
+}
 
 // NewEmployeeService creates a new EmployeeService. The shiftRepo is used
 // only to look up the default "Day Shift" id when a create request omits
@@ -139,6 +146,16 @@ func (s *EmployeeService) Update(ctx context.Context, id string, req *dto.Update
 	}
 	if req.DepartmentID != nil {
 		updates["department_id"] = *req.DepartmentID
+	}
+	if req.ShiftID != nil && *req.ShiftID > 0 && s.shiftPCCheck != nil &&
+		(existing.ShiftID == nil || *existing.ShiftID != *req.ShiftID) {
+		conflict, err := s.shiftPCCheck(ctx, existing.EmployeeID, *req.ShiftID)
+		if err != nil {
+			return nil, err
+		}
+		if conflict != "" {
+			return nil, conflictf("%s", conflict)
+		}
 	}
 	if req.ShiftID != nil {
 		// Accept 0 / negative as "clear" (NULL); positive as the FK.

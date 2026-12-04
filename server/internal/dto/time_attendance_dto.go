@@ -25,6 +25,11 @@ type ScheduleResponse struct {
 	ValidTo       *string           `json:"validTo"`
 	// Extra time granted to this employee per work date ("Give extra time").
 	Extensions []ShiftExtensionDay `json:"extensions"`
+	// Every shift window per work date (main shift minus replaced dates, plus extra and
+	// replacement shifts). DatedShifts=true tells new PCs to use Shifts instead of
+	// WeeklyPattern; older PCs ignore both fields and keep using the main shift.
+	DatedShifts bool         `json:"datedShifts"`
+	Shifts      []DatedShift `json:"shifts"`
 }
 
 type AttendanceResponse struct {
@@ -42,6 +47,9 @@ type AttendanceResponse struct {
 	// verification of the work window, "activity" when it is the first activity event.
 	ArrivalSource     string     `json:"arrivalSource,omitempty"`
 	VerifiedArrivalAt *time.Time `json:"verifiedArrivalAt,omitempty"`
+	// Shifts of the day when it has extra shifts or a replacement (status "replaced" = every
+	// shift of the day was covered by someone else).
+	Shifts []AttendanceShift `json:"shifts,omitempty"`
 }
 
 type AttendanceRangeResponse struct {

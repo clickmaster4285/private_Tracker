@@ -490,6 +490,12 @@ func Setup(
 	extensions.POST("", timeAttendanceHandler.CreateShiftExtension)
 	extensions.DELETE("/:id", timeAttendanceHandler.DeleteShiftExtension)
 
+	// Extra shifts per employee per PC, optionally replacing another employee on the same PC.
+	assignments := protected.Group("/shift-assignments")
+	assignments.GET("", timeAttendanceHandler.ListShiftAssignments)
+	assignments.POST("", timeAttendanceHandler.CreateShiftAssignment)
+	assignments.DELETE("/:id", timeAttendanceHandler.DeleteShiftAssignment)
+
 	holidays := protected.Group("/holidays")
 	holidays.GET("", timeAttendanceHandler.ListHolidays)
 	holidays.POST("", timeAttendanceHandler.CreateHoliday)

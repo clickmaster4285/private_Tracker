@@ -31,6 +31,7 @@ import (
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	goredis "github.com/alpha-ai-tracker/server/internal/redis"
+	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -788,6 +789,12 @@ func (h *MachineHandler) Assign(c echo.Context) error {
 	}
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to load employee")
+	}
+	// The same main shift is never held by two employees on the same PC.
+	if conflict, cerr := repository.MainShiftPCConflictForNewMember(ctx, h.pool, strings.TrimSpace(req.EmployeeID), mid); cerr != nil {
+		return apiErr(c, http.StatusInternalServerError, cerr.Error())
+	} else if conflict != "" {
+		return apiErr(c, http.StatusConflict, conflict)
 	}
 
 	// Already assigned (or being removed) on this PC → bring it back instead of duplicating.

@@ -1486,6 +1486,7 @@ export type AttendanceStatus =
   | 'absent'
   | 'half_day'
   | 'off_shift'
+  | 'replaced'
   | 'unknown';
 
 export interface AttendanceRecord {
@@ -1502,6 +1503,22 @@ export interface AttendanceRecord {
   /** "face_verified" when firstActiveAt is the first successful face verification. */
   arrivalSource?: 'face_verified' | 'activity';
   verifiedArrivalAt?: string | null;
+  /** Only when the day has extra shifts or a replacement. */
+  shifts?: AttendanceShift[];
+}
+
+export interface AttendanceShift {
+  name: string;
+  start: string;
+  end: string;
+  kind: 'own' | 'extra' | 'replacement';
+  /** false = someone else covered this shift (replacedBy…). */
+  active: boolean;
+  machine?: string;
+  replacesEmployeeId?: string;
+  replacesEmployeeName?: string;
+  replacedByEmployeeId?: string;
+  replacedByName?: string;
 }
 
 export interface AttendanceRangeResponse {
@@ -1600,6 +1617,53 @@ export interface ShiftExtensionInput {
   afterMinutes: number;
   reason?: string;
 }
+
+/** Extra shift for one employee on one PC (optionally replacing another employee there). */
+export interface ShiftAssignment {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  shiftId: number;
+  shiftName: string;
+  startTime: string;
+  endTime: string;
+  workingDays: string;
+  machineId: string;
+  machineName: string;
+  startDate: string;
+  endDate: string | null;
+  replacesEmployeeId?: string;
+  replacesEmployeeName?: string;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+  /** True when the asked employee is the one being replaced (someone covers their shift). */
+  covering: boolean;
+}
+
+export interface ShiftAssignmentInput {
+  employeeId: string;
+  shiftId: number;
+  machineId: string;
+  startDate: string;
+  endDate?: string;
+  replacesEmployeeId?: string;
+  reason?: string;
+}
+
+export interface ShiftAssignmentList {
+  mainShift: { shiftId: number; shiftName: string; startTime: string; endTime: string; workingDays: string } | null;
+  data: ShiftAssignment[];
+}
+
+export const shiftAssignmentsApi = {
+  /** Main shift + current/upcoming extra shifts + shifts others cover for this employee. */
+  list: (employeeId: string) => request<ShiftAssignmentList>('/shift-assignments', { params: { employeeId } }),
+  /** 409 with a readable message when a PC / overlap rule is broken. */
+  create: (data: ShiftAssignmentInput) =>
+    request<ShiftAssignment>('/shift-assignments', { method: 'POST', body: data }),
+  delete: (id: string) => request<{ message: string }>(`/shift-assignments/${id}`, { method: 'DELETE' }),
+};
 
 export const shiftExtensionsApi = {
   /** Current + upcoming grants for one employee (EMP-… business id). */
@@ -3216,6 +3280,8 @@ export interface RuntimeSettings {
   dlpEnabled: boolean;
   downloadBlock: boolean;
   uploadBlock: boolean;
+  /** Port Control (Device Specs → Ports) on the PCs. */
+  portBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

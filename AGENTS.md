@@ -3,6 +3,50 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-04: **Port Control on/off moved to Runtime Policies + client `.env` trimmed to what the web
+>   does not own (server + web + DlpService + client/.env).** Root cause of "mouse blocked on the web,
+>   still works on the PC": the org bundle never sent `portBlock`, so each PC followed its local
+>   `ALPHA_DLP_PORT_BLOCK` (lab PC `service.env`: false, like every other blocker key there).
+>   Migration **102**: `org_runtime_settings.port_block` (default TRUE) + nullable snapshot column
+>   (NULL = published before 102 → omitted, PC keeps its local switch until the next publish).
+>   `ClientFlagsWire.PortBlock *bool`; `RuntimeDependsOn` portBlock → dlpEnabled; web
+>   `/settings/tracking` "Block devices & ports". The DlpService already honoured `portBlock`
+>   (rule sets sent it). `PolicyPullWorker.TryFinishLoginRebootAsync` now drops a post-login restart
+>   armed from the local default when the freshly pulled clientFlags say off (audit
+>   `login_reboot_skipped`). **`client/.env` + `.env.example`:** removed the 11 keys the web always
+>   overrides (`ALPHA_DLP_USB_BLOCK / NETWORK_LOCKDOWN / APP_BLOCK / PORT_BLOCK / FILE_TRANSFER_BLOCK /
+>   LOGIN_REBOOT / LOGON_HOURS / POLICY_GATE`, `ALPHA_FACE_VERIFY_ENABLED`, `ALPHA_WEBCAM_ENABLED`,
+>   `ALPHA_SCREENSHOT_ENABLED`); installers bake their code default (true = web decides). Kept the
+>   five web-AND-PC emergency switches (`ALPHA_DLP_ENABLED`, `ALPHA_AV_ENFORCE`,
+>   `ALPHA_DLP_CAMERA_GATE`, `ALPHA_SCREENGUARD_ENABLED`, `ALPHA_STREAM_ENABLED` — missing = OFF for
+>   stream) and the local-only blockers (`WEB_BLOCK`, `DELETE_BLOCK`, `STARTUP_BLOCK`).
+>   `ALPHA_DLP_WFP_APP_AWARE` → false (placeholder; true only logged `wfp_driver_not_shipped` every
+>   enforce pass, pushing real rows out of the 200-row audit). ⚠️ The org bundle is always published
+>   with `lockdown=true`, so `ALPHA_DLP_DELETE_BLOCK=true` is active whenever a standard user is signed
+>   in (inherited Deny Delete on drive roots; `C:\Users` blocks inheritance, so profiles are not
+>   affected). The lab PC's `service.env` currently has every blocker key false; the next installer
+>   overwrites them with the baked values. Restart API (**102**); next publish carries `portBlock`.
+>
+> - 2026-12-04: **Several shifts per employee + replacements on the same PC (0.0.19, server + web +
+>   client + DlpService).** Example: Ali has Morning 08–14 (main shift), gets Afternoon 14–19 as an
+>   extra shift, and covers Bilal's Evening 19–00 on one day. Migration **101**
+>   `employee_shift_assignments` (employee, shift, PC `machine_uuid`, from date, optional to date,
+>   optional `replaces_employee_id`, reason, soft delete); the shift's working days apply. JWT
+>   `GET|POST /shift-assignments`, `DELETE /shift-assignments/:id` (409 + readable message when a rule
+>   is broken). **Rules:** the PC must be one the employee is assigned to; a replaced employee must
+>   be on the same PC and hold that shift on those days; one employee's shifts never overlap; the
+>   same shift is never held by two employees on one PC — also checked when an employee's main
+>   shift is changed (Edit employee) and when an employee is assigned to a PC (409). A replaced
+>   employee is off that shift on those dates. `/schedules/me` adds `datedShifts:true` + `shifts[]`
+>   (every window yesterday … +8 days); the face lock / shift-end sign-out (`ShiftUnlockGate`) and
+>   Windows logon hours (`LogonHoursPlan`) use them (back-to-back shifts are one window; extra time
+>   widens the day's first start and last end). Older PCs keep using `weeklyPattern` (main shift
+>   only). Attendance: a day with extra shifts / a replacement is judged on all of them; status
+>   `replaced` when the only shift was covered by someone else; `shifts[]` per day (web
+>   `/attendance` shows them under the status, e.g. "Evening 19:00–00:00 · replacing Bilal").
+>   Web: Employees ⋮ → **Shifts & Replacements…** (`AssignShiftsDialog`). Restart API (**101**);
+>   rebuild Windows Setup.
+>
 > - 2026-12-04: **Admin kept the browser download / upload block (DlpService).** The service did
 >   clear `DownloadRestrictions` / `AllowFileSelectionDialogs` for an administrator, but (1) only
 >   near the END of the enforce pass, after the slow firewall / AppLocker clear (a failure there

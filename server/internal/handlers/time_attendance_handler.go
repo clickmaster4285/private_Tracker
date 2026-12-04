@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -188,4 +189,45 @@ func (h *TimeAttendanceHandler) DeleteShiftExtension(c echo.Context) error {
 
 func apiError(c echo.Context, status int, message, detail string) error {
 	return c.JSON(status, dto.APIError{Code: status, Message: message, Detail: detail})
+}
+
+// ListShiftAssignments — GET /shift-assignments?employeeId= : main shift, extra shifts and
+// replacements (current + upcoming).
+func (h *TimeAttendanceHandler) ListShiftAssignments(c echo.Context) error {
+	out, err := h.service.ListShiftAssignments(c.Request().Context(), c.QueryParam("employeeId"))
+	if err != nil {
+		return apiError(c, http.StatusBadRequest, "Failed to load shifts", err.Error())
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+// CreateShiftAssignment — POST /shift-assignments (extra shift, optional replacement).
+// 409 with a readable message when a PC / overlap rule is broken.
+func (h *TimeAttendanceHandler) CreateShiftAssignment(c echo.Context) error {
+	var input dto.ShiftAssignmentInput
+	if err := c.Bind(&input); err != nil {
+		return apiError(c, http.StatusBadRequest, "Invalid request body", "")
+	}
+	createdBy, _ := c.Get("user_id").(string)
+	out, err := h.service.CreateShiftAssignment(c.Request().Context(), input, createdBy)
+	if err != nil {
+		var conflict *services.ShiftAssignmentConflict
+		if errors.As(err, &conflict) {
+			return apiError(c, http.StatusConflict, conflict.Msg, "")
+		}
+		return apiError(c, http.StatusBadRequest, err.Error(), "")
+	}
+	return c.JSON(http.StatusCreated, out)
+}
+
+// DeleteShiftAssignment — DELETE /shift-assignments/:id.
+func (h *TimeAttendanceHandler) DeleteShiftAssignment(c echo.Context) error {
+	ok, err := h.service.DeleteShiftAssignment(c.Request().Context(), c.Param("id"))
+	if err != nil {
+		return apiError(c, http.StatusInternalServerError, "Failed to remove the shift", err.Error())
+	}
+	if !ok {
+		return apiError(c, http.StatusNotFound, "Shift assignment not found", "")
+	}
+	return c.JSON(http.StatusOK, map[string]string{"message": "removed"})
 }

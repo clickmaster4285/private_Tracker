@@ -86,7 +86,9 @@ public static class ShiftSource
             var extensions = s.TryGetProperty("extensions", out var ex)
                 ? ShiftUnlockGate.ParseExtensions(ex)
                 : null;
-            result = new Result(new ShiftUnlockGate.Schedule(tz, pattern, holidays, extensions), fetchedAt, true);
+            // Several shifts per day / replacements (server datedShifts=true).
+            var dated = ShiftUnlockGate.ParseDatedFromSchedule(s);
+            result = new Result(new ShiftUnlockGate.Schedule(tz, pattern, holidays, extensions, dated), fetchedAt, true);
             return true;
         }
         catch

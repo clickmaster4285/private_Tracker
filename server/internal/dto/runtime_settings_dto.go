@@ -28,4 +28,5 @@ type UpdateRuntimeSettingsRequest struct {
 	DlpEnabled        *bool `json:"dlpEnabled"`
 	DownloadBlock     *bool `json:"downloadBlock"`
 	UploadBlock       *bool `json:"uploadBlock"`
+	PortBlock         *bool `json:"portBlock"`
 }

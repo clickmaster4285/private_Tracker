@@ -189,6 +189,9 @@ func main() {
 	// face lock / end-of-shift sign-out use the new hours (not the 5-minute schedule timer).
 	shiftService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
 	employeeService.SetShiftChangeNotifier(presenceHub.BroadcastPolicyChanged)
+	employeeService.SetShiftPCCheck(func(ctx context.Context, employeeID string, shiftID int) (string, error) {
+		return repository.MainShiftPCConflict(ctx, pool, employeeID, shiftID, "")
+	})
 	timeAttendanceService.SetChangeNotifier(presenceHub.BroadcastPolicyChanged)
 
 	// Phase 2: when Redis is up, share presence + watch tickets + publisher routing.

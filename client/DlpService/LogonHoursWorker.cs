@@ -97,7 +97,7 @@ internal sealed class LogonHoursWorker : BackgroundService
             }
 
             var shift = await GetShiftAsync(login.Value, ct);
-            if (shift == null || shift.WeeklyPattern.Count == 0)
+            if (!LogonHoursPlan.HasAny(shift))
             {
                 if (LogonHoursEnforcer.Restore(user)) notes.Add($"{user}:restored(no_shift)");
                 continue;
@@ -216,7 +216,22 @@ internal sealed class LogonHoursWorker : BackgroundService
                     if (date.Length == 10 && (before > 0 || after > 0))
                         extensions[date] = new LogonHoursPlan.Extra(before, after);
                 }
-            return new LogonHoursPlan.Shift(tz, pattern, holidays, extensions);
+            // Several shifts per day / replacements (server datedShifts=true).
+            List<(string, string, string)>? dated = null;
+            if (root.TryGetProperty("datedShifts", out var df) && df.ValueKind == JsonValueKind.True)
+            {
+                dated = [];
+                if (root.TryGetProperty("shifts", out var sh) && sh.ValueKind == JsonValueKind.Array)
+                    foreach (var x in sh.EnumerateArray())
+                    {
+                        string Str(string n) => x.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+                        var date = Str("date");
+                        if (date.Length > 10) date = date[..10];
+                        if (date.Length == 10 && Str("start").Length > 0 && Str("end").Length > 0)
+                            dated.Add((date, Str("start"), Str("end")));
+                    }
+            }
+            return new LogonHoursPlan.Shift(tz, pattern, holidays, extensions, dated);
         }
         catch
         {
