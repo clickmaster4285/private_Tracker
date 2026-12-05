@@ -1,4 +1,4 @@
-"""Annotated video rendering, full session recording, pre/post-buffered alert clips & snapshots."""
+"""4-Class Annotated Overlay Renderer, Session MP4 Recorder, Pre/Post Alert Clips & Per-Type Snapshots."""
 
 from collections import deque
 from datetime import datetime
@@ -9,7 +9,7 @@ import time
 import cv2
 import numpy as np
 
-from .face_session import SessionTracker
+from .face_session import SessionTracker, StreakGate
 from .geometry import SKELETON_LINKS, associate_person, fmt_hms, kp_px, xyxy_to_xywhn
 
 
@@ -76,15 +76,18 @@ def render_annotations(
     session: SessionTracker,
     active_pid: str,
     active_front_s: float,
-    alert_active: bool,
-    pos_streak: int,
-    streak_on: int,
+    phone_gate: StreakGate,
+    watch_gate: StreakGate,
+    earbuds_gate: StreakGate,
+    active_alerts: List[str],
     fps_ema: float,
-    alert_thresh: float,
-    backend_name: str,
+    phone_thresh: float,
+    watch_conf: float,
     show_pose_overlay: bool,
     record_session: bool,
-    use_fallback: bool,
+    watch_enabled: bool,
+    earbuds_enabled: bool,
+    wrist_zoom_enabled: bool,
 ) -> None:
     h, w = frame.shape[:2]
     if show_pose_overlay:
@@ -104,29 +107,52 @@ def render_annotations(
     for (box, _), (status, tag, p_val) in zip(det_out["mobiles"], det_out["mobile_outcomes"]):
         x1, y1, x2, y2 = map(int, box)
         if status == "ACTIVE":
-            col = (40, 40, 245) if alert_active else (0, 180, 255)
-            lbl = f"CAPTURE {p_val:.2f} ({min(pos_streak, streak_on)}/{streak_on})"
+            col = (40, 40, 245) if phone_gate.active else (0, 180, 255)
+            lbl = f"PHONE CAPTURE {p_val:.2f} ({min(phone_gate.pos, phone_gate.on_frames)}/{phone_gate.on_frames})"
         elif status == "PASSIVE":
-            col, lbl = (70, 210, 95), f"PASSIVE {p_val:.2f}"
+            col, lbl = (70, 210, 95), f"PHONE PASSIVE {p_val:.2f}"
         else:
             col, lbl = (180, 210, 90), tag
         cv2.rectangle(frame, (x1, y1), (x2, y2), col, 3)
         cv2.putText(frame, lbl, (x1, max(56, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.56, col, 2)
 
-    banner_col = (25, 25, 185) if alert_active else ((35, 95, 45) if session.state == "PRESENT" else (60, 65, 85))
-    state_txt = "ALERT: CAPTURE!" if alert_active else session.state
+    for box, cf in det_out["watches"]:
+        x1, y1, x2, y2 = map(int, box)
+        col = (255, 220, 0) if watch_gate.active else (180, 190, 80)
+        lbl = f"WATCH {cf:.2f} ({min(watch_gate.pos, watch_gate.on_frames)}/{watch_gate.on_frames})" if watch_enabled else f"WATCH {cf:.2f} [MUTED]"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), col, 3 if watch_gate.active else 2)
+        cv2.putText(frame, lbl, (x1, max(56, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.54, col, 2)
+
+    for box, cf in det_out["earbuds"]:
+        x1, y1, x2, y2 = map(int, box)
+        col = (230, 50, 240) if earbuds_gate.active else (190, 120, 200)
+        lbl = f"EARBUDS {cf:.2f} ({min(earbuds_gate.pos, earbuds_gate.on_frames)}/{earbuds_gate.on_frames})" if earbuds_enabled else f"EARBUDS {cf:.2f} [MUTED]"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), col, 3 if earbuds_gate.active else 2)
+        cv2.putText(frame, lbl, (x1, max(56, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.54, col, 2)
+
+    if phone_gate.active:
+        banner_col = (25, 25, 195)
+    elif watch_gate.active or earbuds_gate.active:
+        banner_col = (150, 40, 140)
+    elif session.state == "PRESENT":
+        banner_col = (35, 95, 45)
+    else:
+        banner_col = (60, 65, 85)
+
+    state_txt = f"ALERT: {'+'.join(active_alerts)}!" if active_alerts else session.state
     hud = (
         f"{state_txt} | {active_pid} Front:{fmt_hms(active_front_s)} | "
         f"Pres:{fmt_hms(session.present_total_s)} Abs:{fmt_hms(session.absent_total_s)} | "
-        f"{fps_ema:.1f}fps {w}x{h} imgsz={det_out['imgsz']} {backend_name.upper()} tau={alert_thresh:.2f} | "
-        f"[V]{'REC' if record_session else 'OFF'} [M]{'FB' if use_fallback else 'NO'}"
+        f"{fps_ema:.1f}fps {det_out['imgsz']} tau={phone_thresh:.2f} w={watch_conf:.2f} | "
+        f"[W]{'ON' if watch_enabled else 'OFF'} [Z]{'ZM' if wrist_zoom_enabled else 'NO'} "
+        f"[B]{'ON' if earbuds_enabled else 'OFF'} [V]{'REC' if record_session else 'OFF'} [Q]"
     )
     cv2.rectangle(frame, (0, 0), (w, 38), banner_col, -1)
     cv2.putText(frame, hud, (8, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (245, 248, 255), 1, cv2.LINE_AA)
 
 
 class SessionRecorder:
-    """Writes full session MP4, pre/post-buffered alert clips, and front-time stamped snapshots."""
+    """Writes full session MP4, pre/post-buffered alert clips, & per-alert-type snapshots."""
 
     def __init__(
         self,
@@ -150,17 +176,16 @@ class SessionRecorder:
         self.clip_writer: Optional[cv2.VideoWriter] = None
         self.active_clip_name: Optional[str] = None
         self.clip_post_rem = 0
-        self.last_snap_ts = 0.0
+        self.last_snap_ts: Dict[str, float] = {"PHONE_CAPTURE": 0.0, "WRISTWATCH": 0.0, "EARBUDS": 0.0}
 
     def step(
         self,
         annotated_frame: np.ndarray,
-        alert_active: bool,
-        frame_max_prob: float,
-        alert_thresh: float,
+        active_alerts: List[str],
+        alert_events: List[Tuple[str, float]],
         active_pid: str,
         active_front_s: float,
-    ) -> Tuple[Optional[str], Optional[str]]:
+    ) -> Tuple[List[str], Optional[str]]:
         h, w = annotated_frame.shape[:2]
         if self.record_session:
             if self.session_writer is None:
@@ -173,9 +198,10 @@ class SessionRecorder:
             self.session_writer = None
 
         self.frame_buffer.append(annotated_frame.copy())
-        if alert_active:
+        if active_alerts:
             if self.clip_writer is None:
-                clip_stem = f"alert_clip_{active_pid}_front{fmt_hms(active_front_s)}_{datetime.now().strftime('%H%M%S')}"
+                tag_str = "-".join(active_alerts).lower()
+                clip_stem = f"alert_clip_{tag_str}_{active_pid}_front{fmt_hms(active_front_s)}_{datetime.now().strftime('%H%M%S')}"
                 self.clip_writer, clip_out = open_video_writer(self.session.clips_dir / clip_stem, w, h, self.record_fps)
                 self.active_clip_name = clip_out.name
                 for bf in self.frame_buffer:
@@ -192,14 +218,18 @@ class SessionRecorder:
                 self.clip_writer = None
                 self.active_clip_name = None
 
-        snap_saved = None
-        if alert_active and self.save_alerts and (frame_max_prob >= alert_thresh) and (time.time() - self.last_snap_ts >= self.snapshot_cooldown_s):
-            self.last_snap_ts = time.time()
-            snap_saved = f"alert_{active_pid}_front{fmt_hms(active_front_s)}_{datetime.now().strftime('%H%M%S')}_p{frame_max_prob:.2f}.jpg"
-            cv2.imwrite(str(self.session.alerts_dir / snap_saved), annotated_frame)
-            self.session.log_alert(active_pid, active_front_s, frame_max_prob, snap_saved, self.active_clip_name)
+        snaps_saved: List[str] = []
+        if self.save_alerts and alert_events:
+            now_wall = time.time()
+            for atype, score in alert_events:
+                if now_wall - self.last_snap_ts.get(atype, 0.0) >= self.snapshot_cooldown_s:
+                    self.last_snap_ts[atype] = now_wall
+                    snap_name = f"alert_{atype.lower()}_{active_pid}_front{fmt_hms(active_front_s)}_{datetime.now().strftime('%H%M%S')}_s{score:.2f}.jpg"
+                    cv2.imwrite(str(self.session.alerts_dir / snap_name), annotated_frame)
+                    self.session.log_alert(atype, active_pid, active_front_s, score, snap_name, self.active_clip_name)
+                    snaps_saved.append(snap_name)
 
-        return snap_saved, self.active_clip_name
+        return snaps_saved, self.active_clip_name
 
     def close(self) -> None:
         if self.session_writer is not None:

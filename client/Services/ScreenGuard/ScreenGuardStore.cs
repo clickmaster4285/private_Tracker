@@ -141,17 +141,9 @@ public static class ScreenGuardPendingStore
 /// </summary>
 public sealed class ScreenGuardModelDownloader
 {
-    private static readonly string[] Required =
-    {
-        "face_detection_yunet_2023mar.onnx",
-        "face_recognition_sface_2021dec.onnx",
-        "stage1_yolo_best.onnx",
-        "yolo11n-pose.onnx",
-        "stage3_fusion.onnx",
-        "stage3_config.json",
-    };
-    private const string CocoFile = "yolo11x.onnx";
-    // Model files are 0.2–217 MB: the shared 120 s HttpClient would time out on slow links.
+    // ScreenGuard v3.1 (server/models, flat): 4-class detector, fusion, pose, mouse veto, face pair.
+    private static readonly string[] Required = SgModelSet.FileNames;
+    // Model files are up to ~230 MB: the shared 120 s HttpClient would time out on slow links.
     private static readonly HttpClient DownloadHttp = new() { Timeout = TimeSpan.FromMinutes(60) };
 
     private readonly AppConfig _config;
@@ -168,9 +160,22 @@ public sealed class ScreenGuardModelDownloader
     /// <summary>Model files replaced by this EnsureAsync call (the running session must reload them).</summary>
     public int Downloaded { get; private set; }
 
-    public static bool AllPresent(bool withCoco) =>
-        Required.Concat(withCoco ? new[] { CocoFile } : Array.Empty<string>())
-            .All(n => File.Exists(Path.Combine(ScreenGuardPaths.ModelsDir, n)));
+    public static bool AllPresent() =>
+        Required.All(n => File.Exists(Path.Combine(ScreenGuardPaths.ModelsDir, n)));
+
+    /// <summary>Delete v2 model files (old names) left by an earlier build — up to ~450 MB.</summary>
+    public static void DeleteStaleModels()
+    {
+        foreach (var name in SgModelSet.StaleFileNames)
+        {
+            try
+            {
+                var p = Path.Combine(ScreenGuardPaths.ModelsDir, name);
+                if (File.Exists(p)) File.Delete(p);
+            }
+            catch { /* in use by a running session: removed on a later check */ }
+        }
+    }
 
     /// <summary>True when every required model is on disk (downloading what is missing / changed).</summary>
     public async Task<bool> EnsureAsync(string deviceToken, CancellationToken ct)
@@ -178,13 +183,6 @@ public sealed class ScreenGuardModelDownloader
         ScreenGuardPaths.EnsureDirs();
         var baseUrl = (_config.ServerUrl ?? "").Trim().TrimEnd('/');
         var wanted = Required.ToList();
-        if (_config.ScreenGuardCocoFallback) wanted.Add(CocoFile);
-        else
-        {
-            // Fallback off: drop a 217 MB yolo11x left by an older build.
-            try { var stale = Path.Combine(ScreenGuardPaths.ModelsDir, CocoFile); if (File.Exists(stale)) File.Delete(stale); }
-            catch { /* in use by a running session: removed on a later check */ }
-        }
 
         Dictionary<string, long>? manifest = null;
         if (!string.IsNullOrEmpty(baseUrl))
@@ -223,7 +221,10 @@ public sealed class ScreenGuardModelDownloader
             }
             await DownloadAsync(baseUrl, deviceToken, name, dest, ct).ConfigureAwait(false);
         }
-        return AllPresent(_config.ScreenGuardCocoFallback);
+        if (!AllPresent()) return false;
+        // Old v2 files go only once the full v3.1 set is on disk (an old API / offline PC keeps them).
+        DeleteStaleModels();
+        return true;
     }
 
     private async Task DownloadAsync(string baseUrl, string token, string name, string dest, CancellationToken ct)

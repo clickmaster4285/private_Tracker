@@ -39,9 +39,14 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   multiple_persons: 'More than one person',
   unknown_person: 'Unknown person',
   camera_covered: 'Camera covered',
+  wristwatch: 'Wristwatch / smartwatch',
+  earbuds: 'Earbuds / handsfree',
   camera_off: 'Camera stopped',
   screen_locked: 'Screen locked (away)',
   device_control: 'Device / port',
+  // An admin removed / re-added the restrictions for one employee on one PC (audit entries)
+  tracking_stopped: 'Restrictions removed (admin)',
+  tracking_started: 'Restrictions re-added',
 };
 
 /** What the client actually did when it raised the alert. */

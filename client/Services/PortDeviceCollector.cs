@@ -57,7 +57,8 @@ public class PortDeviceCollector : BackgroundService
         {
             try
             {
-                if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield)
+                if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield
+                    || client.Core.TrackingStop.Stopped) // restrictions removed on the web: nothing recorded
                 {
                     await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
                     continue;

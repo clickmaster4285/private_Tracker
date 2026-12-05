@@ -1,5 +1,6 @@
 using System.IO.Pipes;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using client.Core;
@@ -50,12 +51,16 @@ public static class DlpPipeClient
         return (r.Connected && !r.TimedOut, r.Body);
     }
 
+    /// <param name="verifyServiceServer">Windows: answer only when the other end of the pipe is the
+    /// installed service process itself (its PID from the SCM). Users may create instances of this pipe,
+    /// so an answer that loosens anything must not come from one of theirs.</param>
     public static async Task<PipeCallResult> SendDetailedAsync(
         object request,
         string? pipeName = null,
         int connectTimeoutMs = DefaultConnectTimeoutMs,
         int responseTimeoutMs = DefaultResponseTimeoutMs,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool verifyServiceServer = false)
     {
         if (OperatingSystem.IsLinux())
             return await SendUnixDetailedAsync(request, connectTimeoutMs, responseTimeoutMs, ct)
@@ -95,6 +100,13 @@ public static class DlpPipeClient
                 return new PipeCallResult(false, false,
                     JsonSerializer.Serialize(new { ok = false, error = ex.Message }),
                     ex.Message);
+            }
+
+            if (verifyServiceServer && !IsServiceProcessServer(client))
+            {
+                AbandonPipe(ref client);
+                return new PipeCallResult(false, false,
+                    "{\"ok\":false,\"error\":\"untrusted_server\"}", "untrusted_server");
             }
 
             var responseMs = Math.Clamp(responseTimeoutMs, 1_000, 600_000); // admin uninstall needs > 30 s
@@ -476,6 +488,27 @@ public static class DlpPipeClient
         }
         return sb.ToString();
     }
+
+    /// <summary>The server end of this pipe connection belongs to the running service process.</summary>
+    private static bool IsServiceProcessServer(NamedPipeClientStream client)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        try
+        {
+            if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out var serverPid) || serverPid == 0)
+                return false;
+            var servicePid = WindowsScmNative.TryGetServiceProcessId(AppInfo.WindowsServiceName);
+            return servicePid != 0 && servicePid == serverPid;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint serverProcessId);
 
     private static bool IsOk(string body)
     {

@@ -113,8 +113,8 @@ public sealed class ScreenGuardService : BackgroundService
             }
         }
 
-        _logger.LogInformation("ScreenGuardService started (fps={Fps} cocoFallback={Coco} threshold={Tau})",
-            _config.ScreenGuardFps, _config.ScreenGuardCocoFallback, _config.ScreenGuardThreshold);
+        _logger.LogInformation("ScreenGuardService started (v3.1 fps={Fps} threshold={Tau} mouseVeto={Veto} wristZoom={Zoom})",
+            _config.ScreenGuardFps, _config.ScreenGuardThreshold, _config.ScreenGuardMouseVeto, _config.ScreenGuardWristZoom);
         var intervalMs = (int)Math.Max(100, 1000.0 / _config.ScreenGuardFps);
         // OpenCV's own pool defaults to every core (YuNet, resize, colour); one thread is plenty here and
         // leaves the cores to the live-stream encoder and the employee's apps.
@@ -198,7 +198,7 @@ public sealed class ScreenGuardService : BackgroundService
             if (ok != _modelsReady)
                 _logger.LogInformation("ScreenGuard models {State}", ok ? "ready" : "not available yet");
             if (!ok && _modelsReady)
-                ok = ScreenGuardModelDownloader.AllPresent(_config.ScreenGuardCocoFallback);
+                ok = ScreenGuardModelDownloader.AllPresent();
             _modelsReady = ok;
             _nextModelCheckUtc = DateTime.UtcNow + (ok ? TimeSpan.FromHours(1) : TimeSpan.FromMinutes(5));
             if (!ok)
@@ -248,8 +248,12 @@ public sealed class ScreenGuardService : BackgroundService
             return 2000;
         }
 
+        // Web Runtime Policies: wristwatch / earbuds alerts can be switched off without a restart.
+        _engine!.WatchAlertsEnabled = RuntimeFeatureFlags.ScreenGuardWatch(_config);
+        _engine.EarbudsAlertsEnabled = RuntimeFeatureFlags.ScreenGuardEarbuds(_config);
+
         var started = Environment.TickCount64;
-        var (annotated, status) = _engine!.ProcessFrame(bgr);
+        var (annotated, status) = _engine.ProcessFrame(bgr);
         annotated.Dispose();
         var spent = (int)(Environment.TickCount64 - started);
         if (!_warmedUp)
@@ -259,8 +263,9 @@ public sealed class ScreenGuardService : BackgroundService
         }
 
         if (status["alert_active"]?.GetValue<bool>() == true)
-            _logger.LogInformation("ScreenGuard ALERT: capture p={P} ({Pid} front {Front})",
-                status["capture_prob"], status["primary_id"], status["front_time_hms"]);
+            _logger.LogInformation("ScreenGuard ALERT: {Alerts} capture p={P} watch={W} earbuds={E} ({Pid} front {Front})",
+                status["active_alerts"]?.ToJsonString(), status["capture_prob"], status["watch_max_conf"],
+                status["earbuds_max_conf"], status["primary_id"], status["front_time_hms"]);
 
         // CPU budget: after a frame that took `spent` ms, rest long enough that ScreenGuard uses at most
         // ALPHA_SCREENGUARD_MAX_CPU_DUTY of its threads' time (default 50 %), whatever the PC's speed.
@@ -541,8 +546,13 @@ public sealed class ScreenGuardService : BackgroundService
         var state = ScreenGuardLock.Read();
         if (state is null) return;
 
-        // The warning must stay up: relaunch it if it was closed/killed or after a restart.
-        if (!ScreenGuardLock.IsWindowRunning()) ScreenGuardLock.LaunchWindow();
+        // The warning must stay up: relaunch it if it was closed/killed or after a restart. A killed
+        // warning left the taskbar hidden: show it (only if no other lock still holds it).
+        if (!ScreenGuardLock.IsWindowRunning())
+        {
+            client.Services.FaceVerify.TaskbarControl.RestoreIfOrphaned();
+            ScreenGuardLock.LaunchWindow();
+        }
 
         if (DateTime.UtcNow < _nextLockPollUtc || string.IsNullOrEmpty(state.EventId)) return;
         _nextLockPollUtc = DateTime.UtcNow.AddSeconds(5);
@@ -597,12 +607,23 @@ public sealed class ScreenGuardService : BackgroundService
                 LoginPersonId = employeeName,
                 RequireLoginFace = _config.ScreenGuardUseLoginFace,
                 AsyncCapture = true,
+                WatchEnabled = RuntimeFeatureFlags.ScreenGuardWatch(_config),
+                EarbudsEnabled = RuntimeFeatureFlags.ScreenGuardEarbuds(_config),
             },
             dir, sessionId,
             ev =>
             {
                 byte[]? screen = null;
-                if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
+                if (ev.Event is "WRISTWATCH_ALERT" or "EARBUDS_ALERT")
+                {
+                    // Office policy: no watch / earbuds at the PC. Alert only (no lock, no face lock):
+                    // the camera picture + the desktop go to the server like a capture alert.
+                    screen = CaptureDesktopJpeg();
+                    _logger.LogWarning("ScreenGuard: {What} seen on the employee at the PC (conf {Conf}) — alert sent",
+                        ev.Event == "WRISTWATCH_ALERT" ? "wristwatch / smartwatch" : "earbuds / handsfree",
+                        ev.Payload["conf"]?.ToJsonString());
+                }
+                else if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
                 {
                     // Grab the desktop BEFORE the lock window covers it: this is what was on screen
                     // when the phone was pointed at it / the other person was looking.

@@ -31,14 +31,17 @@ public sealed class UsbPlugAlertWorker : BackgroundService
                     var detail = $"USB storage device plugged in: {d.Name} ({Short(d.Id)}). " +
                                  (blocked || !d.Working ? "USB storage is blocked — the device was refused." : "USB storage is allowed — the device can be used.");
                     _log.LogWarning("USB plugged in: {Name} {Id} blocked={Blocked}", d.Name, d.Id, blocked);
-                    MachineAccountWorker.RaiseSecurityAlert("usb_plugged_in", blocked ? "high" : "medium", detail,
-                        action: blocked || !d.Working ? "blocked" : "alerted");
+                    // Restrictions removed on the web for the employee at the screen: no monitoring.
+                    if (!TrackingStop.Active)
+                        MachineAccountWorker.RaiseSecurityAlert("usb_plugged_in", blocked ? "high" : "medium", detail,
+                            action: blocked || !d.Working ? "blocked" : "alerted");
                 }
                 foreach (var d in known.Values.Where(d => !now.ContainsKey(d.Id)))
                 {
                     _log.LogWarning("USB unplugged: {Name} {Id}", d.Name, d.Id);
-                    MachineAccountWorker.RaiseSecurityAlert("usb_unplugged", blocked ? "medium" : "low",
-                        $"USB storage device unplugged: {d.Name} ({Short(d.Id)}).", action: "alerted");
+                    if (!TrackingStop.Active)
+                        MachineAccountWorker.RaiseSecurityAlert("usb_unplugged", blocked ? "medium" : "low",
+                            $"USB storage device unplugged: {d.Name} ({Short(d.Id)}).", action: "alerted");
                 }
                 known = now;
             }
@@ -136,6 +139,8 @@ public sealed class AppBlockAlertWorker : BackgroundService
                 if (_recent.Count > 500) _recent.Clear();
                 var app = string.IsNullOrEmpty(file) ? "an app" : Path.GetFileName(file.TrimEnd('\\'));
                 _log.LogWarning("App blocked by AppLocker: {File}", file);
+                // Restrictions removed on the web for the employee at the screen: no monitoring.
+                if (TrackingStop.Active) continue;
                 MachineAccountWorker.RaiseSecurityAlert("app_blocked", "medium",
                     $"Tried to open {app} — blocked (not on the App Allow List). Path: {file}");
             }

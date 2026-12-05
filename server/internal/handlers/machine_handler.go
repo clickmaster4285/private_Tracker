@@ -13,6 +13,9 @@ package handlers
 //  4. Tracker starts inside such an account → asks DlpService over its pipe; the service
 //     (which knows the caller's real SID) calls POST /api/v1/machines/self/login-code and
 //     gets a one-time secret for the normal /auth/employee-login — no password typed.
+//  5. Admin on the web                      → PUT /api/v1/machines/:id/assignments/:employeeId/tracking
+//     "Remove restrictions" for one employee on one PC (optionally for N minutes) or re-add them
+//     (machine_tracking.go, migration 103); the PC gets it in accounts[] of its next sync.
 
 import (
 	"context"
@@ -63,6 +66,9 @@ type MachineHandler struct {
 
 	// DLP policy pull / ack with the PC's own token (machine_dlp.go).
 	dlp *services.DlpService
+
+	// Org desktop wallpaper: "wallpaper" object in the sync answer (wallpaper_handler.go).
+	wallpaper *services.WallpaperService
 }
 
 // NewMachineHandler creates the handler. installKey empty = PC registration is turned off.
@@ -118,7 +124,14 @@ type machineAccount struct {
 	EmployeeID  string `json:"employeeId"`
 	Name        string `json:"name"`
 	WindowsUser string `json:"windowsUser"`
-	Present     bool   `json:"present"` // true = account must exist + be enabled; false = disable it
+	WindowsSid  string `json:"windowsSid"` // SID the PC reported ('' while pending)
+	Present     bool   `json:"present"`    // true = account must exist + be enabled; false = disable it
+	// "Remove restrictions" for this employee on this PC (migration 103, machine_tracking.go).
+	// Only true while present and in effect; PCs before 0.0.20 ignore these fields.
+	TrackingStopped      bool       `json:"trackingStopped"`
+	TrackingStoppedAt    *time.Time `json:"trackingStoppedAt"`
+	TrackingStoppedBy    string     `json:"trackingStoppedBy"`    // admin display name
+	TrackingStoppedUntil *time.Time `json:"trackingStoppedUntil"` // null = until an admin re-adds them
 }
 
 type machineAssignmentView struct {
@@ -129,6 +142,13 @@ type machineAssignmentView struct {
 	Status       string    `json:"status"`
 	LastError    string    `json:"lastError"`
 	UpdatedAt    time.Time `json:"updatedAt"`
+	// Restrictions removed for this employee on this PC right now (switch on, end time not reached).
+	TrackingStopped      bool       `json:"trackingStopped"`
+	TrackingStoppedAt    *time.Time `json:"trackingStoppedAt"`
+	TrackingStoppedBy    string     `json:"trackingStoppedBy"`    // admin display name
+	TrackingStoppedUntil *time.Time `json:"trackingStoppedUntil"` // null = until an admin re-adds them
+	// The PC reports it has applied the removal (pcStatus.trackingStopped lists this employee).
+	PcTrackingStopped bool `json:"pcTrackingStopped"`
 }
 
 type machineView struct {
@@ -157,6 +177,8 @@ type machineView struct {
 	LastPassword  *machinePasswordStatus  `json:"lastPassword"`
 	// Latest "Remove tracker" request: pending → sent → applied (uninstalling) / failed.
 	LastUninstall *machinePasswordStatus `json:"lastUninstall"`
+	// The PC's tracker honours "Remove restrictions" per employee (client_version >= 0.0.20).
+	SupportsTrackingStop bool `json:"supportsTrackingStop"`
 }
 
 type machinePasswordStatus struct {
@@ -364,10 +386,12 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	}
 
 	rows, err := h.pool.Query(ctx, `
-		SELECT a.employee_id, e.name, a.windows_user,
-		       (a.status IN ('pending','created','failed') AND e.deleted_at IS NULL) AS present
+		SELECT a.employee_id, e.name, a.windows_user, a.windows_sid,
+		       (a.status IN ('pending','created','failed') AND e.deleted_at IS NULL) AS present,
+		       `+trackingColsSQL+`
 		FROM machine_assignments a
 		JOIN employees e ON e.employee_id = a.employee_id
+		`+trackingUserJoinSQL+`
 		WHERE a.machine_uuid = $1 AND a.status <> 'removed'
 		ORDER BY a.created_at`, mid)
 	if err != nil {
@@ -377,7 +401,11 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	accounts := []machineAccount{}
 	for rows.Next() {
 		var a machineAccount
-		if err := rows.Scan(&a.EmployeeID, &a.Name, &a.WindowsUser, &a.Present); err == nil {
+		if err := rows.Scan(&a.EmployeeID, &a.Name, &a.WindowsUser, &a.WindowsSid, &a.Present,
+			&a.TrackingStopped, &a.TrackingStoppedAt, &a.TrackingStoppedBy, &a.TrackingStoppedUntil); err == nil {
+			if !a.Present { // an account being removed is never unrestricted
+				a.TrackingStopped, a.TrackingStoppedAt, a.TrackingStoppedBy, a.TrackingStoppedUntil = false, nil, "", nil
+			}
 			accounts = append(accounts, a)
 		}
 	}
@@ -412,7 +440,7 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	// (NotifyAll wakes its long-poll on publish), even when no tracker socket is connected.
 	var policyVersion int64
 	_ = h.pool.QueryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM dlp_policy_versions`).Scan(&policyVersion)
-	return c.JSON(http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"accounts": accounts,
 		"commands": commands,
 		"admin":    map[string]any{"account": adminAccount, "protect": adminProtect},
@@ -422,7 +450,15 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 			"webcamAlwaysOn": webcamAlways,
 		},
 		"policyVersion": policyVersion,
-	})
+	}
+	// Org desktop wallpaper: {active:true, sha256, bytes, contentType, style, version} or
+	// {active:false, version}. Left out when it cannot be read — the PC keeps what it has.
+	if h.wallpaper != nil {
+		if wp, err := h.wallpaper.ForMachine(ctx); err == nil && wp != nil {
+			resp["wallpaper"] = wp
+		}
+	}
+	return c.JSON(http.StatusOK, resp)
 }
 
 // Wait handles POST /api/v1/machines/self/wait: held open up to 25 s and answered the
@@ -704,6 +740,7 @@ func (h *MachineHandler) List(c echo.Context) error {
 		m.IPAddresses = splitIPs(ips)
 		m.Hardware, m.LocalAccounts, m.PcStatus = json.RawMessage(hw), json.RawMessage(accts), json.RawMessage(pcs)
 		m.Online = time.Since(m.LastSeenAt) < 90*time.Second
+		m.SupportsTrackingStop = versionAtLeast(m.ClientVersion, trackingStopMinVersion)
 		machines = append(machines, m)
 		byID[m.ID] = m
 	}
@@ -745,12 +782,18 @@ func (h *MachineHandler) List(c echo.Context) error {
 		urows.Close()
 	}
 
+	// Restrictions removal per assignment (migration 103) is projected here, in effect right now
+	// only; pcTrackingStopped = the PC's own report (pcStatus.trackingStopped) that it applied it.
 	arows, err := h.pool.Query(ctx, `
 		SELECT a.machine_uuid, a.employee_id, COALESCE(e.name,''), a.windows_user, a.windows_sid,
 		       CASE WHEN e.deleted_at IS NOT NULL AND a.status <> 'removed' THEN 'removing' ELSE a.status END,
-		       a.last_error, a.updated_at
+		       a.last_error, a.updated_at,
+		       `+trackingColsSQL+`,
+		       jsonb_exists(COALESCE(m.pc_status->'trackingStopped', '[]'::jsonb), a.employee_id)
 		FROM machine_assignments a
+		JOIN machines m ON m.id = a.machine_uuid
 		LEFT JOIN employees e ON e.employee_id = a.employee_id
+		`+trackingUserJoinSQL+`
 		WHERE a.status <> 'removed'
 		ORDER BY a.created_at`)
 	if err != nil {
@@ -761,7 +804,12 @@ func (h *MachineHandler) List(c echo.Context) error {
 		var mid string
 		var a machineAssignmentView
 		if err := arows.Scan(&mid, &a.EmployeeID, &a.EmployeeName, &a.WindowsUser, &a.WindowsSid,
-			&a.Status, &a.LastError, &a.UpdatedAt); err == nil {
+			&a.Status, &a.LastError, &a.UpdatedAt,
+			&a.TrackingStopped, &a.TrackingStoppedAt, &a.TrackingStoppedBy, &a.TrackingStoppedUntil,
+			&a.PcTrackingStopped); err == nil {
+			if a.Status == "removing" { // being removed from the PC: never shown as unrestricted
+				a.TrackingStopped, a.TrackingStoppedAt, a.TrackingStoppedBy, a.TrackingStoppedUntil = false, nil, "", nil
+			}
 			if m := byID[mid]; m != nil {
 				m.Assignments = append(m.Assignments, a)
 			}
@@ -824,11 +872,14 @@ func (h *MachineHandler) Assign(c echo.Context) error {
 }
 
 // Unassign handles DELETE /api/v1/machines/:id/assignments/:employeeId. The PC disables the
-// Windows account on its next sync (profile + files are kept).
+// Windows account on its next sync (profile + files are kept). A "Remove restrictions" is reset,
+// so a later re-assignment starts fully restricted.
 func (h *MachineHandler) Unassign(c echo.Context) error {
 	tag, err := h.pool.Exec(c.Request().Context(), `
 		UPDATE machine_assignments
-		SET status = CASE WHEN windows_sid = '' THEN 'removed' ELSE 'removing' END, updated_at = NOW()
+		SET status = CASE WHEN windows_sid = '' THEN 'removed' ELSE 'removing' END,
+		    tracking_stopped = FALSE, tracking_stopped_at = NULL, tracking_stopped_by = '',
+		    tracking_stopped_until = NULL, updated_at = NOW()
 		WHERE machine_uuid = $1 AND employee_id = $2 AND status <> 'removed'`,
 		c.Param("id"), c.Param("employeeId"))
 	if err != nil {

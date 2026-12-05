@@ -2,6 +2,13 @@ using OpenCvSharp;
 
 namespace client.Services.ScreenGuard;
 
+/// <summary>Wristwatch / earbuds gate state for the overlay (v3.1 recorder.py).</summary>
+public readonly record struct SgGadgetHud(bool WatchActive, int WatchPos, int WatchOn, bool WatchEnabled,
+    bool EarbudsActive, int EarbudsPos, int EarbudsOn, bool EarbudsEnabled, bool WristZoom, double WatchConf)
+{
+    public static SgGadgetHud None => new(false, 0, 2, true, false, 0, 3, true, true, 0.20);
+}
+
 /// <summary>
 /// Port of recorder.py: draws the HUD / face / phone / pose overlay, writes the optional full
 /// session video, 15-frame pre/post alert clips, and rate-limited alert snapshots.
@@ -159,7 +166,7 @@ public sealed class SgRecorder : IDisposable
 
     public static void RenderAnnotations(Mat frame, List<TrackedFace> faces, CaptureResult det, SgSessionTracker session,
         string activePid, double activeFrontS, bool alertActive, int posStreak, int streakOn, double fps,
-        double alertThresh, bool showPose, bool recordSession, bool useFallback)
+        double alertThresh, bool showPose, bool recordSession, SgGadgetHud gadgets)
     {
         int w = frame.Cols, h = frame.Rows;
         if (showPose) DrawPose(frame, det, w, h);
@@ -186,12 +193,12 @@ public sealed class SgRecorder : IDisposable
             if (o.Status == "ACTIVE")
             {
                 col = alertActive ? new Scalar(40, 40, 245) : new Scalar(0, 180, 255);
-                lbl = $"CAPTURE {o.P:0.00} ({Math.Min(posStreak, streakOn)}/{streakOn})";
+                lbl = $"PHONE CAPTURE {o.P:0.00} ({Math.Min(posStreak, streakOn)}/{streakOn})";
             }
             else if (o.Status == "PASSIVE")
             {
                 col = new Scalar(70, 210, 95);
-                lbl = $"PASSIVE {o.P:0.00}";
+                lbl = $"PHONE PASSIVE {o.P:0.00}";
             }
             else
             {
@@ -202,13 +209,39 @@ public sealed class SgRecorder : IDisposable
             Cv2.PutText(frame, lbl, P(b.X1, Math.Max(56, b.Y1 - 8)), HersheyFonts.HersheySimplex, 0.56, col, 2);
         }
 
+        // Wristwatch (cyan) and earbuds (magenta), like v3.1 recorder.py.
+        foreach (var b in det.Watches)
+        {
+            var col = gadgets.WatchActive ? new Scalar(255, 220, 0) : new Scalar(180, 190, 80);
+            var lbl = gadgets.WatchEnabled
+                ? $"WATCH {b.Conf:0.00} ({Math.Min(gadgets.WatchPos, gadgets.WatchOn)}/{gadgets.WatchOn})"
+                : $"WATCH {b.Conf:0.00} [MUTED]";
+            Cv2.Rectangle(frame, P(b.X1, b.Y1), P(b.X2, b.Y2), col, gadgets.WatchActive ? 3 : 2);
+            Cv2.PutText(frame, lbl, P(b.X1, Math.Max(56, b.Y1 - 8)), HersheyFonts.HersheySimplex, 0.54, col, 2);
+        }
+        foreach (var b in det.Earbuds)
+        {
+            var col = gadgets.EarbudsActive ? new Scalar(230, 50, 240) : new Scalar(190, 120, 200);
+            var lbl = gadgets.EarbudsEnabled
+                ? $"EARBUDS {b.Conf:0.00} ({Math.Min(gadgets.EarbudsPos, gadgets.EarbudsOn)}/{gadgets.EarbudsOn})"
+                : $"EARBUDS {b.Conf:0.00} [MUTED]";
+            Cv2.Rectangle(frame, P(b.X1, b.Y1), P(b.X2, b.Y2), col, gadgets.EarbudsActive ? 3 : 2);
+            Cv2.PutText(frame, lbl, P(b.X1, Math.Max(56, b.Y1 - 8)), HersheyFonts.HersheySimplex, 0.54, col, 2);
+        }
+
+        var active = new List<string>();
+        if (alertActive) active.Add("PHONE");
+        if (gadgets.WatchActive) active.Add("WATCH");
+        if (gadgets.EarbudsActive) active.Add("EARBUDS");
         var banner = alertActive ? new Scalar(25, 25, 185)
+            : gadgets.WatchActive || gadgets.EarbudsActive ? new Scalar(150, 40, 140)
             : session.State == "PRESENT" ? new Scalar(35, 95, 45) : new Scalar(60, 65, 85);
-        var stateTxt = alertActive ? "ALERT: CAPTURE!" : session.State;
+        var stateTxt = active.Count > 0 ? $"ALERT: {string.Join("+", active)}!" : session.State;
         var hud = $"{stateTxt} | {activePid} Front:{SgGeometry.FmtHms(activeFrontS)} | " +
                   $"Pres:{SgGeometry.FmtHms(session.PresentTotalS)} Abs:{SgGeometry.FmtHms(session.AbsentTotalS)} | " +
-                  $"{fps:0.0}fps {w}x{h} imgsz={det.ImgSz} ONNX tau={alertThresh:0.00} | " +
-                  $"[V]{(recordSession ? "REC" : "OFF")} [M]{(useFallback ? "FB" : "NO")}";
+                  $"{fps:0.0}fps {det.ImgSz} tau={alertThresh:0.00} w={gadgets.WatchConf:0.00} | " +
+                  $"[W]{(gadgets.WatchEnabled ? "ON" : "OFF")} [Z]{(gadgets.WristZoom ? "ZM" : "NO")} " +
+                  $"[B]{(gadgets.EarbudsEnabled ? "ON" : "OFF")} [V]{(recordSession ? "REC" : "OFF")}";
         Cv2.Rectangle(frame, new Point(0, 0), new Point(w, 38), banner, -1);
         Cv2.PutText(frame, hud, new Point(8, 25), HersheyFonts.HersheySimplex, w < 900 ? 0.32 : 0.43,
             new Scalar(245, 248, 255), 1, LineTypes.AntiAlias);

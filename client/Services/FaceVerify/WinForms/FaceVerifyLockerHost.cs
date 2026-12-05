@@ -52,7 +52,8 @@ internal sealed class FaceVerifyLockerForm : Form
         KeyPreview = true;
         // The ScreenGuard warning (phone / other person, admin unlock) outranks the face lock: while
         // it is up the face lock stays behind it instead of both fighting for the front (flicker).
-        _shield = new LockScreenShield(this, yieldTo: () => client.Services.ScreenGuard.ScreenGuardLock.IsLocked);
+        // Only while its window really runs: a crashed warning must not leave the PC uncovered.
+        _shield = new LockScreenShield(this, yieldTo: LockPriority.ScreenGuardWarningUp);
         // Cover every monitor, hide the taskbar, block Win / Alt+Tab, stay above every window.
         Shown += (_, _) => _shield.Engage();
         FormClosed += (_, _) => _shield.Dispose();

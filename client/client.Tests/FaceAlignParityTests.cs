@@ -13,7 +13,7 @@ namespace client.Tests;
 public class FaceAlignParityTests
 {
     private static readonly string RepoRoot = FindRepoRoot();
-    private static readonly string WorkerModels = Path.Combine(RepoRoot, "server", "face_worker", "models");
+    private static readonly string WorkerModels = Path.Combine(RepoRoot, "server", "models");
     private static readonly string FixtureJpeg = Path.Combine(
         RepoRoot,
         "server", "media", "faces", "EMP-10008",

@@ -65,8 +65,9 @@ public static class RuntimeFeatureFlags
     }
 
     // Frontend policies — server wins once published; else AppConfig/env.
+    // Restrictions removed on the web for this Windows account (client.Core.TrackingStop): no face lock.
     public static bool FaceVerify(AppConfig c) =>
-        FaceGateOn || (Current is { } f ? f.FaceVerify : c.FaceVerifyEnabled);
+        !client.Core.TrackingStop.Stopped && (FaceGateOn || (Current is { } f ? f.FaceVerify : c.FaceVerifyEnabled));
 
     /// <summary>
     /// Face Gate is on for this PC (marker written by the DLP service next to client_flags.json).
@@ -121,14 +122,16 @@ public static class RuntimeFeatureFlags
         public bool? WebcamAlwaysOn { get; set; }
     }
 
+    // Restrictions removed (TrackingStop): camera off — it waits and comes back once they are re-added.
     public static bool Webcam(AppConfig c) =>
-        Current is { } f ? f.Webcam : c.WebcamEnabled;
+        !client.Core.TrackingStop.Stopped && (Current is { } f ? f.Webcam : c.WebcamEnabled);
 
     public static bool Screenshots(AppConfig c) =>
         Current is { } f ? f.Screenshots : c.ScreenshotEnabled;
 
     public static bool PolicyGateEnabled()
     {
+        if (client.Core.TrackingStop.Stopped) return false; // restrictions removed on the web
         var env = Environment.GetEnvironmentVariable("ALPHA_DLP_POLICY_GATE");
         var local = string.IsNullOrWhiteSpace(env) ||
                     env is not ("0" or "false" or "False" or "FALSE");
@@ -138,6 +141,15 @@ public static class RuntimeFeatureFlags
     // Hybrid — local env/config AND server (either can kill).
     public static bool ScreenGuard(AppConfig c) =>
         c.ScreenGuardEnabled && (Current?.ScreenGuard ?? true);
+
+    /// <summary>
+    /// ScreenGuard wristwatch / smartwatch alerts (web Runtime Policies "Detect wristwatch / smartwatch").
+    /// Not published yet (older server / first start) = on. Needs <see cref="ScreenGuard"/> too.
+    /// </summary>
+    public static bool ScreenGuardWatch(AppConfig c) => Current?.ScreenGuardWatch ?? true;
+
+    /// <summary>ScreenGuard earbuds / handsfree alerts (web "Detect earbuds / handsfree"). Absent = on.</summary>
+    public static bool ScreenGuardEarbuds(AppConfig c) => Current?.ScreenGuardEarbuds ?? true;
 
     public static bool LiveStream(AppConfig c) =>
         c.StreamEnabled && (Current?.LiveStream ?? true);
@@ -150,5 +162,7 @@ public static class RuntimeFeatureFlags
         public bool Screenshots { get; set; } = true;
         public bool LiveStream { get; set; } = true;
         public bool PolicyGate { get; set; } = true;
+        public bool? ScreenGuardWatch { get; set; }
+        public bool? ScreenGuardEarbuds { get; set; }
     }
 }

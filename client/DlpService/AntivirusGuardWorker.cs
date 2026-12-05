@@ -109,7 +109,7 @@ public sealed class AntivirusGuardWorker : BackgroundService
         }
     }
 
-    private bool _defenderRestoredForAdmin;
+    private bool _defenderRestoredForPause;
 
     private async Task TickAsync(CancellationToken ct)
     {
@@ -134,16 +134,19 @@ public sealed class AntivirusGuardWorker : BackgroundService
         }
 
         // 2. Enforce — unless a registered third-party AV legitimately owns protection.
-        // Administrator at the screen: no restrictions — put Defender back to its baseline once
-        // (ASR rules, network protection, PUA, cloud level); hardened again for a standard user.
-        if (!AdminConsole.Active) _defenderRestoredForAdmin = false;
-        if (AdminConsole.Active)
+        // Administrator at the screen, or restrictions removed on the web for the employee there
+        // (ConsolePause): no restrictions — put Defender back to its baseline once (ASR rules,
+        // network protection, PUA, cloud level); hardened again for a standard user.
+        var pause = ConsolePause.Reason;
+        if (pause is null) _defenderRestoredForPause = false;
+        if (pause is not null)
         {
-            if (!_defenderRestoredForAdmin)
+            if (!_defenderRestoredForPause)
             {
                 var r = await Task.Run(DefenderGuard.RestoreBaseline, ct);
-                _logger.LogInformation("Administrator at the screen — Defender hardening restored to baseline: {R}", r);
-                _defenderRestoredForAdmin = true;
+                _logger.LogInformation("{Reason} ({Who}) — Defender hardening restored to baseline: {R}",
+                    pause, ConsolePause.Who, r);
+                _defenderRestoredForPause = true;
             }
         }
         else if (_status is { } st && !DefenderGuard.ThirdPartyOwnsProtection(st))

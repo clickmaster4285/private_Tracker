@@ -1,7 +1,7 @@
-"""Shared bounding-box geometry, Stage 2 spatial filters, 224x224 crops, and 14-D pose kinematics."""
+"""Shared bounding-box geometry, Stage 2 safe rules, 224x224 crops, 14-D pose kinematics, & smartwatch rescue."""
 
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
@@ -75,7 +75,7 @@ def extract_padded_square_crop(
     expand_ratio: float = 0.35,
     out_size: int = 224,
 ) -> np.ndarray:
-    """Create the exact Step 3 35%-expanded, zero-padded square RGB-ready crop resized to 224x224."""
+    """Create the exact 35%-expanded, zero-padded square crop resized to 224x224 for Stage 3."""
     h_img, w_img = img_bgr.shape[:2]
     bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
     cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
@@ -117,7 +117,7 @@ def stage2_safe_reason(
     img_w: float,
     img_h: float,
 ) -> Optional[str]:
-    """Zero-compute Stage 2 spatial filters for desk-resting and ear-call phones."""
+    """Zero-compute Stage 2 spatial rules for desk-resting and ear-call phones."""
     px, py, pw, ph = phone_xywhn
     px_ar = (ph * img_h) / max(pw * img_w, 1.0)
     if (py > 0.86 and px_ar < 0.85) or (px_ar < 0.40 and py > 0.58):
@@ -127,7 +127,9 @@ def stage2_safe_reason(
         fx, fy, fw, fh = face_box
         dx_norm = abs(px - fx) / max(fw, 1e-4)
         dy_norm = abs(py - fy) / max(fh, 1e-4)
-        if (0.26 <= dx_norm <= 0.95) and (dy_norm <= 0.38) and (px_ar >= 1.25):
+        if (0.26 <= dx_norm <= 0.95 and dy_norm <= 0.38 and px_ar >= 1.25) or (
+            0.45 <= dx_norm <= 1.20 and dy_norm <= 0.28 and px_ar >= 0.85
+        ):
             return "SAFE: EAR CALL"
     return None
 
@@ -137,11 +139,7 @@ def kp_px(kps: Dict[str, Tuple[float, float, float]], name: str, img_w: float, i
     return (val[0] * img_w, val[1] * img_h) if val is not None else None
 
 
-def _joint_angle_norm(
-    a: Optional[Tuple[float, float]],
-    b: Optional[Tuple[float, float]],
-    c: Optional[Tuple[float, float]],
-) -> float:
+def _joint_angle_norm(a: Optional[Tuple[float, float]], b: Optional[Tuple[float, float]], c: Optional[Tuple[float, float]]) -> float:
     if a is None or b is None or c is None:
         return 0.5
     ux, uy, vx, vy = a[0] - b[0], a[1] - b[1], c[0] - b[0], c[1] - b[1]
@@ -151,7 +149,7 @@ def _joint_angle_norm(
     return float(math.acos(max(-1.0, min(1.0, (ux * vx + uy * vy) / (nu * nv)))) / math.pi)
 
 
-def _synthesize_face_from_pose(person: Optional[Dict], img_w: float, img_h: float) -> Optional[Tuple[float, float, float, float]]:
+def _synthesize_face_from_pose(person: Optional[Dict[str, Any]], img_w: float, img_h: float) -> Optional[Tuple[float, float, float, float]]:
     if person is None:
         return None
     kps = person["kps"]
@@ -167,7 +165,12 @@ def _synthesize_face_from_pose(person: Optional[Dict], img_w: float, img_h: floa
     return (float(np.mean(xs)) / img_w, float(np.mean(ys)) / img_h, fw / img_w, fh / img_h)
 
 
-def associate_person(cand_xywhn: Tuple[float, float, float, float], persons: Sequence[Dict], img_w: float, img_h: float) -> Optional[Dict]:
+def associate_person(
+    cand_xywhn: Tuple[float, float, float, float],
+    persons: List[Dict[str, Any]],
+    img_w: float,
+    img_h: float,
+) -> Optional[Dict[str, Any]]:
     if not persons:
         return None
     cx_px, cy_px = cand_xywhn[0] * img_w, cand_xywhn[1] * img_h
@@ -183,20 +186,86 @@ def associate_person(cand_xywhn: Tuple[float, float, float, float], persons: Seq
     return best_p
 
 
+def find_primary_person(
+    persons: List[Dict[str, Any]],
+    primary_track: Optional[Dict[str, Any]],
+    img_w: float,
+    img_h: float,
+) -> Optional[Dict[str, Any]]:
+    """Match pose person closest to enrolled primary face P01 (or largest foreground person if unenrolled)."""
+    if not persons:
+        return None
+    if primary_track is not None:
+        pb = primary_track["box"]
+        fcx, fcy = 0.5 * float(pb[0] + pb[2]), 0.5 * float(pb[1] + pb[3])
+
+        def _dist(p: Dict[str, Any]) -> float:
+            nose = kp_px(p["kps"], "nose", img_w, img_h)
+            if nose is not None:
+                return math.hypot(nose[0] - fcx, nose[1] - fcy)
+            return math.hypot(p["bbox"][0] * img_w - fcx, p["bbox"][1] * img_h - fcy)
+
+        best = min(persons, key=_dist)
+        if _dist(best) < 0.25 * img_w:
+            return best
+    return max(persons, key=lambda p: p["bbox"][2] * p["bbox"][3])
+
+
+def rescue_wrist_smartwatches(
+    mobiles: List[Tuple[np.ndarray, float]],
+    watches: List[Tuple[np.ndarray, float]],
+    persons: List[Dict[str, Any]],
+    img_w: int,
+    img_h: int,
+) -> Tuple[List[Tuple[np.ndarray, float]], List[Tuple[np.ndarray, float]]]:
+    """Reclassify small near-square 'phone' boxes pinned along the wrist->forearm strap segment -> 'wristwatch'."""
+    if not mobiles or not persons:
+        return mobiles, watches
+    strap_pts: List[Tuple[float, float]] = []
+    for p in persons:
+        kps = p["kps"]
+        for w_nm, e_nm in (("left_wrist", "left_elbow"), ("right_wrist", "right_elbow")):
+            w_pt = kp_px(kps, w_nm, img_w, img_h)
+            if w_pt is None:
+                continue
+            strap_pts.append(w_pt)
+            e_pt = kp_px(kps, e_nm, img_w, img_h)
+            if e_pt is not None:
+                for frac in (0.15, 0.30):
+                    strap_pts.append((w_pt[0] + frac * (e_pt[0] - w_pt[0]), w_pt[1] + frac * (e_pt[1] - w_pt[1])))
+    if not strap_pts:
+        return mobiles, watches
+
+    kept_mobiles: List[Tuple[np.ndarray, float]] = []
+    out_watches = list(watches)
+    for box, cf in mobiles:
+        bw = max(1.0, float(box[2] - box[0]))
+        bh = max(1.0, float(box[3] - box[1]))
+        cx = 0.5 * float(box[0] + box[2])
+        cy = 0.5 * float(box[1] + box[3])
+        ar = bh / bw
+        is_small_square = (max(bw, bh) <= 0.10 * img_w) and (0.50 <= ar <= 1.75)
+        on_strap = any(abs(cx - wx) <= 0.80 * bw and abs(cy - wy) <= 0.80 * bh for wx, wy in strap_pts)
+        if is_small_square and on_strap:
+            if all(box_iou_xyxy(box, wb) < 0.30 for wb, _ in out_watches):
+                out_watches.append((box, cf))
+        else:
+            kept_mobiles.append((box, cf))
+    return kept_mobiles, out_watches
+
+
 def compute_14d_kinematic_vector(
     cand_xywhn: Tuple[float, float, float, float],
     face_xywhns: Sequence[Tuple[float, float, float, float]],
-    persons: Sequence[Dict],
+    persons: List[Dict[str, Any]],
     img_w: float,
     img_h: float,
 ) -> np.ndarray:
-    """Compute exact 14-D isotropic pixel-space kinematic vector matching training."""
     img_w, img_h = max(1.0, float(img_w)), max(1.0, float(img_h))
     px, py, pw, ph = cand_xywhn
     px_px, py_px, pw_px, ph_px = px * img_w, py * img_h, pw * img_w, ph * img_h
     person = associate_person(cand_xywhn, persons, img_w, img_h)
     face_box = find_nearest_face(cand_xywhn, face_xywhns, img_w, img_h) or _synthesize_face_from_pose(person, img_w, img_h)
-
     if face_box is not None:
         fx, fy, fw, fh = face_box
         fx_px, fy_px = fx * img_w, fy * img_h
@@ -207,7 +276,6 @@ def compute_14d_kinematic_vector(
         f6 = float(np.clip((pw_px * ph_px) / (fw_px * fh_px), 0.0, 5.0))
     else:
         f1, f2, f3, f6 = 0.0, 0.5, 0.5, 0.25
-
     f4 = float(np.clip(ph_px / max(pw_px, 1.0), 0.1, 6.0))
     f5 = float(np.clip(pw * ph, 0.0, 1.0))
     f7 = float(np.clip(py, 0.0, 1.0))
@@ -227,14 +295,12 @@ def compute_14d_kinematic_vector(
         else:
             s_mid_px = (person["bbox"][0] * img_w, (person["bbox"][1] - 0.12 * person["bbox"][3]) * img_h)
             ds_px = max(20.0, person["bbox"][2] * img_w * 0.55)
-
         wrist_pairs = []
         if lw is not None:
             wrist_pairs.append((math.hypot(lw[0] - px_px, lw[1] - py_px), lw, le))
         if rw is not None:
             wrist_pairs.append((math.hypot(rw[0] - px_px, rw[1] - py_px), rw, re))
         wrist_pairs.sort(key=lambda t: t[0])
-
         if wrist_pairs:
             d_near, w_act, e_act = wrist_pairs[0]
             f8 = float(np.clip(d_near / ds_px, 0.0, 5.0))

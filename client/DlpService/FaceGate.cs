@@ -204,6 +204,43 @@ internal static class FaceGate
         if (string.IsNullOrEmpty(user))
             return new { ok = false, error = "employee_not_assigned_to_this_pc" };
 
+        // Restrictions removed on the web for this employee on this PC ("Remove restrictions"):
+        // no shift check and no reservation for them — their sign-in hours are lifted too.
+        var now = DateTimeOffset.UtcNow;
+        var unrestricted = TrackingStop.InForceEmployeeIds(TrackingStop.Accounts, now)
+            .Contains(employeeId, StringComparer.OrdinalIgnoreCase);
+
+        // a) Another employee is signed in and still inside their (extended) shift: the PC is
+        //    theirs until they sign out or their time ends.
+        var reserved = unrestricted ? null : ShiftReservation.ReservedBy(employeeId);
+        if (reserved != null)
+        {
+            var message = $"This PC is in use by {reserved.WindowsUser} until {ShiftReservation.Clock(reserved.Until, reserved.Zone)}. Please wait.";
+            if (ShouldLogRefusal(employeeId + "|pc_in_use", now))
+                log.LogWarning("Face Gate: recognised {Employee} but the PC is reserved by {Other} ({User}) until {Until:o}",
+                    employeeId, reserved.EmployeeId, reserved.WindowsUser, reserved.Until);
+            return new { ok = false, error = "pc_in_use", message };
+        }
+
+        // b) The employee's own shift (service shift store). No (recent) stored copy → allow as
+        //    before; the tracker's end-of-shift check still applies once signed in.
+        var state = unrestricted
+            ? new ShiftReservation.State(ShiftReservation.Kind.Unknown, null, null, TimeZoneInfo.Local)
+            : ShiftReservation.ShiftState(employeeId, now);
+        if (state.Kind is ShiftReservation.Kind.NoShift or ShiftReservation.Kind.Closed)
+        {
+            var error = state.Kind == ShiftReservation.Kind.NoShift ? "no_shift" : "outside_shift";
+            var message = ShiftReservation.ClosedMessage(state, now);
+            if (ShouldLogRefusal(employeeId + "|" + error, now))
+            {
+                log.LogWarning("Face Gate: recognised {Employee} outside their shift ({Error}) — profile not opened", employeeId, error);
+                // Refresh the stored shifts so extra time granted a moment ago lets them in on a
+                // later try (at most once a minute per employee: every pass re-downloads all shifts).
+                DlpSignals.RequestLogonHours();
+            }
+            return new { ok = false, error, message };
+        }
+
         lock (Gate)
         {
             _authorizedUser = user;
@@ -260,6 +297,39 @@ internal static class FaceGate
     }
 
     // ─── Windows plumbing ───────────────────────────────────────────────────
+
+    private static readonly Dictionary<string, DateTimeOffset> RefusalAt = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>True at most once a minute per key (gate refusals repeat every few seconds).</summary>
+    private static bool ShouldLogRefusal(string key, DateTimeOffset now)
+    {
+        lock (RefusalAt)
+        {
+            if (RefusalAt.TryGetValue(key, out var last) && now - last < TimeSpan.FromMinutes(1)) return false;
+            RefusalAt[key] = now;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Employee assigned to this PC whose Windows account is <paramref name="windowsUser"/>, or
+    /// null. The map comes from every machine sync (filled even while the gate is off).
+    /// </summary>
+    internal static string? EmployeeForUser(string windowsUser)
+    {
+        if (string.IsNullOrWhiteSpace(windowsUser)) return null;
+        lock (Gate)
+        {
+            foreach (var (emp, user) in _employeeUsers)
+            {
+                var plain = user.Contains('\\') ? user[(user.LastIndexOf('\\') + 1)..] : user;
+                if (string.Equals(user, windowsUser, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(plain, windowsUser, StringComparison.OrdinalIgnoreCase))
+                    return emp;
+            }
+        }
+        return null;
+    }
 
     private static HashSet<string> EmployeeUsers()
     {

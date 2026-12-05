@@ -3,6 +3,144 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **All models in one flat `server/models/` + ScreenGuard v3.1: phone, wristwatch, earbuds
+>   (+ mouse veto) (server + web + DlpService + client).** Office policy: no phone, watch / smartwatch or
+>   earbuds / handsfree at the PC. **Models:** every model now lives flat in `server/models/` — face
+>   (`det_10g.onnx`, `w600k_r50.onnx`, git-moved from `face_worker/models`) and the 7 ScreenGuard v3.1
+>   files from `C:\projects\models\screenguard_v3_handover` (ONNX only, no `.pt`): `detector_model.onnx`
+>   (4-class YOLO26x 640: face / phone / wristwatch / earbuds), `fusion_model.onnx` + `fusion_config.json`,
+>   `pose_model.onnx` (480), `mouse_model.onnx` (COCO 480, mouse = 64), `yunet.onnx`, `sface_model.onnx`.
+>   `server/phone_worker/models/**` (yolo11x, stage1 v1/v2, stage3_*, old yunet/sface names) and the empty
+>   `face_worker/models` were deleted; `phone_worker/` is now the v3.1 Python reference (`config.yaml` →
+>   `../models/<file>`; `smoke_test.py` passes). Env: `SCREEN_GUARD_MODELS_DIR=models`,
+>   `FACE_MODELS_DIR=models`, `FACE_BUFFALO_DET_ONNX=models/det_10g.onnx`,
+>   `FACE_BUFFALO_REC_ONNX=models/w600k_r50.onnx` (Go defaults likewise; face_worker / camera_worker use
+>   `server/models`). **PC (C# port of v3.1, 166/166 images identical to the Python reference):** 4-class
+>   Stage 1 (floor 0.10, per class face 0.28 / phone 0.28 / watch 0.20 / earbuds 0.25), pose at 480,
+>   forearm-segment smartwatch rescue (always runs, so a watch read as a "phone" never locks the PC via
+>   `LOCK_ON_ANY_PHONE`; phones below `ALPHA_SCREENGUARD_PHONE_CONF` are dropped only after it), P01
+>   wrist zoom (after the 50–70 cm distance filter, which now also drops out-of-area watches / earbuds),
+>   mouse veto (only when a phone is seen → `SAFE: MOUSE`, never alerts), v3.1 second ear-call rule.
+>   Watch gate on 2 / off 5, earbuds on 3 / off 3 → **`WRISTWATCH_ALERT` / `EARBUDS_ALERT`, alert only, no
+>   lock** (camera + screen images, normal pending/upload path); phone capture unchanged (lock + admin
+>   unlock). Watch cyan / earbuds magenta on the live "ScreenGuard Detection" view. Downloader needs the 7
+>   new names and deletes the old v2 files only once the new set is complete. New client keys
+>   `ALPHA_SCREENGUARD_WATCH_STREAK_ON/OFF`, `…_EARBUDS_STREAK_ON/OFF`, `…_MOUSE_VETO`, `…_WRIST_ZOOM`,
+>   per-class conf; `REID_THRESHOLD` 0.38; COCO fallback (`…_COCO_FALLBACK`) removed.
+>   **Server:** migration **107** — `screen_guard_events` type check adds the two alert types (copied to
+>   `dlp_alerts` with the same id as `wristwatch` / `earbuds`, severity high, action alerted, never a
+>   lock row), `org_runtime_settings.screenguard_watch` / `screenguard_earbuds` (default TRUE) + nullable
+>   snapshot columns (NULL = omitted = on). clientFlags `screenguardWatch` / `screenguardEarbuds`; both
+>   depend on `screenGuard` (on pulls ScreenGuard on; ScreenGuard off does NOT store them off, so an
+>   off/on keeps them); rule-set PCs carry the org values. `/screen-guard/summary` counts all alert
+>   types. **Web:** Runtime Policies "Detect wristwatch / smartwatch" and "Detect earbuds / handsfree";
+>   labels on /alerts, toasts, /dlp-alerts; /screen-guard "Alerts" view with `?kind=` filter.
+>   **Deploy:** restart API (**107**; it must serve the new names before PCs update), restart
+>   face_worker + camera_worker, re-bake `config.enc` and rebuild Windows Setup. PCs on older builds ask
+>   for the old model names and lose phone detection until updated (accepted).
+>
+> - 2026-12-05: **Shift-end sign-out loop fixed + extra time adds up per shift + PC reserved while
+>   in shift + shift notice cards (0.0.23, server + web + DlpService + client).** **Root cause (PC
+>   TEST, Face Gate on, EMP-10002 signed out and straight back in, over and over):**
+>   `ShiftEndEnforcer` signed out (Lock + `ExitWindowsEx`) on ONE 5 s check that said "outside
+>   shift" — an admin deleting then re-adding extra time, or editing shift assignments, briefly
+>   closed the shift; and `FaceGate.OpenProfile` opened the recognised employee's profile with no
+>   shift check, so the gate signed them right back in. **Fixes:** (1) **ShiftEndEnforcer** asks
+>   for a fresh shift (pipe `RequestPolicyPull` + tracker pull, again half-way) and waits up to
+>   45 s: a copy saying OPEN cancels at once, "closed" is believed only at the deadline (offline →
+>   cached copy trusted); card "Checking for extra time…", then a 5 s countdown card, one last
+>   look (open → "Extra time received — your shift now ends at HH:mm"), then sign-out. Signed in
+>   outside the shift: card at the start of the 60 s grace, countdown in the last 5 s.
+>   (2) **Face Gate** refuses before opening a profile: `pc_in_use` ("This PC is in use by X until
+>   HH:mm"), `no_shift`, `outside_shift` ("Your shift starts today/tomorrow/<weekday> at HH:mm") —
+>   shown on the gate screen for 6 s. Uses the service `ShiftStore` only when fetched < 30 min ago
+>   (else allow, as before — the store is not refreshed while logon hours are off / paused);
+>   skipped for an employee whose restrictions were removed (TrackingStop); refusal logs +
+>   shift re-download at most once a minute per employee. **Cumulative extra time (migration
+>   106):** `shift_extensions.before_shift_id / after_shift_id` (FK shifts, ON DELETE SET NULL).
+>   A grant is attached when given: today → the block of touching shifts containing now, else the
+>   latest ended block, else the next one (after = its last-ending shift, before = its
+>   first-starting); inside an overnight shift that began yesterday → that shift (grant moved to
+>   yesterday's work date); other dates → the day's first/last shift. `GET /schedules/me` BAKES the
+>   minutes into the dated `shifts[]` (SUM per shift and side, cap 720, window < 24 h; fields
+>   `extraBeforeMinutes` / `extraAfterMinutes`; `date` = local date of the extended START) and
+>   `extensions` is now always `[]`. Owner example: A 09–10 +10 +10 → 10:20; add B 10–11 → one
+>   window to 11:00 (A's +20 absorbed); +30 now → attached to B → 11:30. Clients no longer drop a
+>   dated window by holiday (the server already does; `date` may be the day before). Extension list
+>   adds `beforeShiftName` / `afterShiftName`; Employees badge = SUM (was MAX). ⚠️ Existing
+>   overlapping grants now ADD UP (was max per day). ⚠️ PCs older than 0.0.19 (weeklyPattern +
+>   extensions only) get NO extra time from this server — update them to 0.0.23. **PC reserved:**
+>   `ShiftReservation` (DlpService): an employee SIGNED IN and inside their (extended) shift keeps
+>   the PC; another employee is refused at the Face Gate, and with the gate off
+>   `SessionSwitchWorker` signs the LATER sign-in out (first-seen order; sessions already being
+>   signed out are ignored; admins / gate account / unrestricted employees never). Signed out early
+>   → the next employee may sign in at once. `LogonHoursPlan.OpenNow` = merged-window state.
+>   **Shift notice cards (tracker, `ShiftNoticeService` + `Services/ShiftNotice/*`):** small
+>   topmost cards that never take focus (bottom-right, max 3): ends in 15 / 5 / 1 min, "+N minutes
+>   extra time given — now ends at HH:mm", "Shift X (HH:mm–HH:mm) assigned to you today/tomorrow",
+>   "your shift was changed", sign-out countdown. **Web:** "Shifts — <name>" dialog has no PC field;
+>   `POST /shift-assignments` without `machineId` stores the shift on EVERY PC the employee is
+>   assigned to (409 when none; a replacement only on PCs shared with the replaced employee);
+>   rows that differ only by PC show once. Give Extra Time explains that grants add up and shows
+>   today's total per shift. Verified: `go build`/`go vet`/`go test ./internal/...`, `npx tsc
+>   --noEmit`, `dotnet build` DlpService + client 0 errors, `dotnet test client.Tests` 454/454.
+>   Not yet seen on a real PC (cards, countdown, gate refusal) — Installer-Parity. **Deploy:**
+>   restart API (**106**); rebuild Windows Setup (**0.0.23**).
+>
+> - 2026-12-05: **Fix: an employee whose Windows account was created again could never sign in
+>   (server).** Lab PC TEST after **Forget PC** + assigning again: the PC re-created account `Amir`
+>   with a NEW SID (…-1009, profile `C:\Users\Amir.Test`), but EMP-10002's tracker sign-in from
+>   12-04 was still bound to the old account (…-1004). `POST /auth/employee-login` returned 409
+>   "already signed in from Windows account 'Test\Amir'" every 30 s, so the tracker ran but never
+>   signed in: no webcam, no screenshots, no face models ("camera or face models not available"),
+>   and the web has had no "Remove current device" since 12-04. Now the PC's assignment on the web is
+>   the authority: when `machine_assignments` maps the employee to the requesting SID on a PC with
+>   that hostname, `DeviceRepo.ReleaseStaleWindowsBinding` revokes the other-SID bindings in the same
+>   statement and the login goes on (server log line `employee-login: … released N old sign-in(s)`).
+>   No matching assignment → the old 409 stays. Verified: rolled-back SQL (assigned SID → release 1;
+>   unassigned SID → 0, refused), `go test` handlers + repository; live on TEST 09:54:30 — signed in,
+>   webcam opened 09:54:33, first screenshot on the server 09:54:54. Restart API.
+>
+> - 2026-12-05: **Face Gate is on by default (server + web).** Migration **105**
+>   `machines.face_gate` DEFAULT TRUE (was FALSE since 094): every PC that registers — new install,
+>   or again after **Forget PC** (which also deletes that PC's assignments, shift assignments and
+>   command history) — opens straight to the camera screen. `Register` never sets `face_gate` and its
+>   `ON CONFLICT` keeps the stored value, so PCs already in the table keep the admin's choice; no
+>   existing row was flipped. The web PC page's Face Gate card says so. Note: until the no-camera
+>   unlock password (Task 6) ships, a Face Gate PC without a working camera opens only via the admin
+>   path (Ctrl+Shift+F12) — turn Face Gate off for such a PC. Applied 12-05 09:35 (API restarted);
+>   dry run (rolled back) confirmed a new PC registers with `face_gate=true`.
+>
+> - 2026-12-04: **"Remove restrictions" for ONE employee on ONE PC, for a time or until re-added (0.0.20,
+>   server + web + DlpService + client).** Web `/device-specs/pcs/[id]` → every employee row → **Remove
+>   restrictions** (Until I re-add them / 30 min / 1 / 2 / 4 / 8 / 24 h) or **Re-add restrictions**; a chip per
+>   employee on the `/device-specs/pcs` list opens the same dialog (`components/pcs/Restrictions.tsx`).
+>   Migration **103** `machine_assignments.tracking_stopped / _at / _by / _until`. JWT, company admin only:
+>   `PUT /api/v1/machines/:id/assignments/:employeeId/tracking {stopped, minutes?}` (15..1440; 400/403/404 with
+>   plain messages); a real change writes a `dlp_alerts` audit row (`tracking_stopped` "Restrictions removed
+>   (admin)" / `tracking_started` "Restrictions re-added", status resolved) and wakes the PC (`/self/wait`). A
+>   60 s sweep (`StartTrackingStopSweep`, one SQL statement) re-adds timed removals ("came back on
+>   automatically"); the PC also ends them locally at `stoppedUntil` (works offline). `GET /machines`
+>   assignments add `trackingStopped*` + `pcTrackingStopped`, machines `supportsTrackingStop` (client ≥ 0.0.20).
+>   Unassign resets it. **PC:** sync `accounts[]` carries `windowsSid` + `trackingStopped*`; DlpService
+>   `TrackingStop` keeps the list in `dlp\tracking_stop.json` (written only by the service: SYSTEM owner,
+>   protected ACL, atomic replace; a file not owned by SYSTEM/Administrators is deleted and ignored) and
+>   matches the console user by SID (name only for local accounts without a SID). `ConsolePause` = the one
+>   pause reason every check uses (`admin_console` wins over `tracking_stopped`): every blocker paused like
+>   an administrator at the screen, Defender baseline restored, that account's sign-in hours lifted,
+>   post-login reboot held, port guard / app-launch watcher idle, no USB / AppLocker alerts; re-add → forced
+>   quiet re-apply of every policy. pcStatus adds `restrictionsPaused` + `trackingStopped[]` (web shows
+>   "waiting for the PC" until the PC applied it). The tracker learns it ONLY over the pipe (`GetTrackingStop`,
+>   answered for the caller's own SID) and accepts the answer only when `GetNamedPipeServerProcessId` equals
+>   the service's SCM process id (users may create instances of the pipe) → no collection, screenshots,
+>   webcam, ScreenGuard, live view, face lock, policy screen, away lock, shift-end sign-out or alerts; re-add →
+>   shift pull, re-collect, policy screen + face check. Fail closed everywhere (no trusted answer for > 10 s →
+>   restricted). Needs `LC` for Authenticated Users on the service: installer + `ServiceAclHardener` already
+>   had it; `install-service.ps1` and `OpenSddl` now too. Tests: Go `machine_tracking_test.go`, client
+>   `TrackingStopTests` (51; 261/261 pass). ⚠️ Pre-existing, not fixed here: the DLP pipe lets users create
+>   pipe instances, so other pipe answers can be spoofed by a user process (follow-up). Restart API (**103**);
+>   rebuild Windows Setup (0.0.20).
+>
 > - 2026-12-04: **Port Control on/off moved to Runtime Policies + client `.env` trimmed to what the web
 >   does not own (server + web + DlpService + client/.env).** Root cause of "mouse blocked on the web,
 >   still works on the PC": the org bundle never sent `portBlock`, so each PC followed its local
@@ -706,7 +844,7 @@
 > (2 ORT threads) — same as Python on CPU. **Sync:** each event is queued in `pending\` and sent via
 > DeviceAuth multipart `POST /screen-guard/events/upload` (event JSON + alert JPEG), deleted only on
 > `accepted`. **Models:** DeviceAuth `GET /screen-guard/models` (manifest) + `/screen-guard/models/:name`
-> from `SCREEN_GUARD_MODELS_DIR` (default `phone_worker/screenguard/models`, git-ignored); the PC
+> from `SCREEN_GUARD_MODELS_DIR` (then `phone_worker/screenguard/models`; since 2026-12-05 the flat `server/models`); the PC
 > re-downloads a file when its size changes. **Server:** migration **080** `screen_guard_events`
 > (client UUID id, idempotent), snapshots in `SCREEN_GUARD_MEDIA_DIR`; JWT `GET /screen-guard/events`
 > (cursor), `/screen-guard/summary`, `/screen-guard/events/:id/snapshot`; RBAC `screen-guard` under

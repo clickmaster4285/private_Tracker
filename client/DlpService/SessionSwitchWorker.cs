@@ -45,7 +45,11 @@ internal sealed class SessionSwitchWorker : BackgroundService
                 var active = oneUser ? MachineInventory.ActiveConsoleSessionId() : -1;
                 if (active >= 0 && MachineInventory.SessionUserName(active).Length > 0)
                 {
-                    var before = SessionGuardEnforcer.LogoffAllExcept(active);
+                    // PC reserved by another employee still inside their (extended) shift: the
+                    // newcomer is signed out, the reserving employee keeps the PC.
+                    var before = SignOutIfReserved(active)
+                        ? []
+                        : SessionGuardEnforcer.LogoffAllExcept(active);
                     if (before.Count > 0)
                     {
                         _log.LogWarning("One user at a time: signed out {Users} — {Current} is at the screen",
@@ -77,6 +81,62 @@ internal sealed class SessionSwitchWorker : BackgroundService
             try { await Task.Delay(Poll, ct); }
             catch (OperationCanceledException) { break; }
         }
+    }
+
+    private readonly Dictionary<string, DateTimeOffset> _reservedLogAt = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Sessions this worker asked Windows to sign out (sign-out takes 10–30 s).</summary>
+    private readonly Dictionary<int, DateTimeOffset> _signingOut = new();
+    /// <summary>When this worker first saw each signed-in session (who signed in first).</summary>
+    private readonly Dictionary<int, DateTimeOffset> _firstSeen = new();
+    private static readonly TimeSpan SignOutForget = TimeSpan.FromMinutes(3);
+
+    /// <summary>
+    /// The employee at the screen (X) signed in while another employee (Y) — signed in EARLIER —
+    /// is still inside Y's (extended) shift → sign X out and keep Y. Administrators and the Face
+    /// Gate account are never signed out here. True when X is being signed out (then nobody else
+    /// is signed out on this tick).
+    /// </summary>
+    private bool SignOutIfReserved(int active)
+    {
+        var sessions = SessionGuardEnforcer.SignedInSessions();
+        var now = DateTimeOffset.UtcNow;
+        var ids = sessions.Select(s => s.Id).ToHashSet();
+        foreach (var gone in _firstSeen.Keys.Where(id => !ids.Contains(id)).ToList()) _firstSeen.Remove(gone);
+        foreach (var id in ids) _firstSeen.TryAdd(id, now);
+        foreach (var old in _signingOut.Where(kv => !ids.Contains(kv.Key) || now - kv.Value > SignOutForget)
+                     .Select(kv => kv.Key).ToList())
+            _signingOut.Remove(old);
+
+        // X is already on the way out: do not touch anyone else meanwhile (Y keeps the PC).
+        if (_signingOut.ContainsKey(active)) return true;
+
+        var at = sessions.FirstOrDefault(s => s.Id == active);
+        if (at == null || FaceGate.IsGate(at.User) || LocalAdmins.IsAdminUser(at.Domain, at.User)) return false;
+        var employee = FaceGate.EmployeeForUser(at.User);
+        if (employee == null) return false;
+        if (TrackingStop.InForceEmployeeIds(TrackingStop.Accounts, now).Contains(employee, StringComparer.OrdinalIgnoreCase))
+            return false; // restrictions removed for X on this PC
+        var reserved = ShiftReservation.ReservedBy(employee, _signingOut.Keys.ToHashSet());
+        if (reserved == null || reserved.SessionId == active
+            || string.Equals(reserved.WindowsUser, at.User, StringComparison.OrdinalIgnoreCase))
+            return false;
+        // The reservation only applies to the LATER sign-in: Y must have been signed in before X
+        // (a tie — e.g. right after a service restart — never signs anyone out).
+        if (!_firstSeen.TryGetValue(reserved.SessionId, out var ySeen)
+            || !_firstSeen.TryGetValue(active, out var xSeen) || ySeen >= xSeen)
+            return false;
+
+        if (!SessionGuardEnforcer.LogoffSession(active)) return false;
+        _signingOut[active] = now;
+        var key = employee + "|" + reserved.EmployeeId;
+        if (!_reservedLogAt.TryGetValue(key, out var last) || now - last > TimeSpan.FromMinutes(1))
+        {
+            _reservedLogAt[key] = now;
+            _log.LogWarning("PC reserved by {Other} ({OtherUser}) until {Until} — signed out {Employee} ({User})",
+                reserved.EmployeeId, reserved.WindowsUser, ShiftReservation.Clock(reserved.Until, reserved.Zone),
+                employee, at.User);
+        }
+        return true;
     }
 
     /// <summary>

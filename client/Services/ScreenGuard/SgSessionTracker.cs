@@ -171,6 +171,7 @@ public sealed class SgSessionTracker
         var row = new Dictionary<string, object>
         {
             ["timestamp"] = NowIso(),
+            ["alert_type"] = "PHONE_CAPTURE",
             ["person_id"] = string.IsNullOrEmpty(pid) ? "UNKNOWN" : pid,
             ["person_front_s"] = Math.Round(frontS, 2),
             ["person_front_hms"] = SgGeometry.FmtHms(frontS),
@@ -184,6 +185,51 @@ public sealed class SgSessionTracker
         foreach (var kv in row)
             payload[kv.Key] = kv.Value is double d ? JsonValue.Create(d) : JsonValue.Create(kv.Value.ToString());
         Emit("CAPTURE_ALERT", payload, (string)row["person_id"], Math.Round(frontS, 2), Math.Round(prob, 4), snapshotJpeg);
+    }
+
+    /// <summary>
+    /// v3.1 WRISTWATCH_ALERT / EARBUDS_ALERT (alert only, no lock). Payload: conf (max), count, boxes
+    /// [[x1,y1,x2,y2,conf],…] + person fields; the annotated picture rides as the snapshot.
+    /// </summary>
+    public void LogGadgetAlert(string eventType, string kind, IReadOnlyList<ScoredBox> items, string pid, double frontS,
+        byte[]? snapshotJpeg, bool saveSnapshot = true)
+    {
+        var person = string.IsNullOrEmpty(pid) ? "UNKNOWN" : pid;
+        var conf = items.Count == 0 ? 0.0 : items.Max(b => (double)b.Conf);
+        string? snapName = null;
+        if (saveSnapshot && snapshotJpeg is { Length: > 0 })
+        {
+            snapName = $"alert_{kind}_{person}_front{SgGeometry.FmtHms(frontS)}_{DateTime.Now:HHmmss}_s{conf:0.00}.jpg";
+            try { File.WriteAllBytes(Path.Combine(AlertsDir, string.Concat(snapName.Split(Path.GetInvalidFileNameChars()))), snapshotJpeg); }
+            catch { /* disk full / locked — the event still goes out */ }
+        }
+        _alerts.Add(new Dictionary<string, object>
+        {
+            ["timestamp"] = NowIso(),
+            ["alert_type"] = eventType == "WRISTWATCH_ALERT" ? "WRISTWATCH" : "EARBUDS",
+            ["person_id"] = person,
+            ["person_front_s"] = Math.Round(frontS, 2),
+            ["person_front_hms"] = SgGeometry.FmtHms(frontS),
+            ["absent_total_s"] = Math.Round(AbsentTotalS, 2),
+            ["capture_prob"] = Math.Round(conf, 4),
+            ["snapshot_file"] = snapName ?? "",
+            ["clip_file"] = "",
+        });
+        var boxes = new JsonArray();
+        foreach (var b in items)
+            boxes.Add(new JsonArray(Math.Round(b.X1, 1), Math.Round(b.Y1, 1), Math.Round(b.X2, 1), Math.Round(b.Y2, 1), Math.Round(b.Conf, 4)));
+        var payload = new JsonObject
+        {
+            ["kind"] = kind,
+            ["conf"] = Math.Round(conf, 4),
+            ["count"] = items.Count,
+            ["boxes"] = boxes,
+            ["person_id"] = person,
+            ["person_front_s"] = Math.Round(frontS, 2),
+            ["absent_total_s"] = Math.Round(AbsentTotalS, 2),
+            ["snapshot_file"] = snapName ?? "",
+        };
+        Emit(eventType, payload, person, Math.Round(frontS, 2), null, snapshotJpeg);
     }
 
     /// <summary>2+ faces near the webcam, or someone who is not the employee: locks the PC like a capture.</summary>

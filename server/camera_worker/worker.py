@@ -427,7 +427,7 @@ class Worker:
         det, rec = resolve_det_path(), resolve_rec_path()
         if det is None or rec is None:
             raise SystemExit(
-                "buffalo_l models missing: put det_10g.onnx + w600k_r50.onnx in server/face_worker/models "
+                "buffalo_l models missing: put det_10g.onnx + w600k_r50.onnx in server/models (FACE_MODELS_DIR) "
                 "(run face_worker once to download them)")
         self.det_size = env_int("CAMERA_DET_SIZE", 1280)
         self.detector = ScrfdDetector(det, det_thresh=env_float("CAMERA_DET_SCORE", 0.6))

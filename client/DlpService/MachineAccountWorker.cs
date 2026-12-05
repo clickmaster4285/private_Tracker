@@ -394,6 +394,10 @@ public sealed class MachineAccountWorker : BackgroundService
             .Select(a => (a.EmployeeId, a.WindowsUser.Trim())).ToList();
         FaceGate.Apply(resp.FaceGate, gateEmployees, _logger);
         SavePcSettings(resp.PcSettings);
+        // "Remove restrictions" per employee on this PC (web): the server's full list replaces ours.
+        // No accounts key at all = no information → keep what we have.
+        if (resp.Accounts != null && ApplyTrackingStop(resp.Accounts))
+            changed = true; // the second post below sends the new pcStatus at once (the web's ack)
         // New DLP / runtime policy published on the web: the server wakes this PC's long-poll, so
         // pull it now — also when nobody is signed in (no tracker socket to push "policy_changed"),
         // instead of waiting for the slow policy poll.
@@ -406,6 +410,10 @@ public sealed class MachineAccountWorker : BackgroundService
             }
             _lastPolicyVersion = resp.PolicyVersion;
         }
+
+        // Desktop wallpaper set on the web: download + verify a new picture, or remove it
+        // (a missing "wallpaper" key = no information, nothing changes).
+        WallpaperSync.OnServerState(resp.Wallpaper, auth.ServerUrl, auth.Token, _httpFactory, _logger, _cfg.WallpaperEnforce);
         // Employee added / removed on this PC → fetch the faces now, not in up to 2 minutes.
         var gateKey = string.Join("|", gateEmployees.Select(e => e.EmployeeId).OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
         if (gateKey != _gateEmployeesKey)
@@ -462,19 +470,56 @@ public sealed class MachineAccountWorker : BackgroundService
         {
             // Report results now and refresh the account list (it just changed).
             var accounts2 = JsonSerializer.Serialize(MachineInventory.LocalAccounts(ManagedMarker));
+            // Status too: the web shows "restrictions removed" once this PC says it applies them.
+            AdminConsole.Refresh();
+            TrackingStop.Refresh();
+            var status2 = JsonSerializer.Serialize(MachineInventory.TrackerStatus(ServiceIdentity.ExecutableName, ManagedMarker));
             var again = await PostSyncAsync(auth, new
             {
                 reports = TakeReports(),
                 commandResults = TakeResults(),
                 localAccounts = accounts2 != _lastAccountsJson ? JsonDocument.Parse(accounts2).RootElement as object : null,
+                pcStatus = status2 != _lastStatusJson ? JsonDocument.Parse(status2).RootElement as object : null,
                 adminStatus = _adminStatusToSend,
             }, ct);
             if (again != null)
             {
                 _lastAccountsJson = accounts2;
+                _lastStatusJson = status2;
                 _adminStatusToSend = null;
             }
         }
+        return true;
+    }
+
+    /// <summary>
+    /// Web "Remove restrictions": accounts[].trackingStopped (already evaluated by the server: in effect right
+    /// now, only for present assignments) becomes the PC's list. True when the list changed. Fail closed: an
+    /// end time that cannot be read → that employee keeps the restrictions.
+    /// </summary>
+    private bool ApplyTrackingStop(List<ServerAccount> accounts)
+    {
+        var list = new List<TrackingStop.StoppedAccount>();
+        foreach (var a in accounts)
+        {
+            if (!a.Present || !a.TrackingStopped || string.IsNullOrWhiteSpace(a.WindowsUser)) continue;
+            if (!TrackingStop.TryParseTime(a.TrackingStoppedUntil, out var until))
+            {
+                _logger.LogWarning("Remove restrictions for {User}: end time '{Until}' unreadable — restrictions stay on",
+                    a.WindowsUser, a.TrackingStoppedUntil);
+                continue;
+            }
+            TrackingStop.TryParseTime(a.TrackingStoppedAt, out var at);
+            list.Add(new TrackingStop.StoppedAccount((a.EmployeeId ?? "").Trim(), a.WindowsUser.Trim(),
+                (a.WindowsSid ?? "").Trim(), at, (a.TrackingStoppedBy ?? "").Trim(), until));
+        }
+        if (!TrackingStop.Update(list)) return false;
+        _logger.LogWarning("Remove restrictions (web) list: {List}", list.Count == 0
+            ? "nobody"
+            : string.Join(", ", list.Select(s => $"{s.WindowsUser}={s.EmployeeId}"
+                + (s.StoppedUntil is { } u ? $" until {u.UtcDateTime:yyyy-MM-dd HH:mm}Z" : " until re-added"))));
+        DlpSignals.RequestConsoleCheck(); // watcher: fast path + enforce pass now
+        DlpSignals.RequestLogonHours();   // lift / re-apply that account's sign-in hours now
         return true;
     }
 
@@ -882,10 +927,12 @@ public sealed class MachineAccountWorker : BackgroundService
 
     private sealed record MachineInfo(string MachineId, string Hostname, string[] IpAddresses,
         string MacAddress, string OsName, string OsVersion, string ClientVersion);
-    private sealed record ServerAccount(string EmployeeId, string Name, string WindowsUser, bool Present);
+    private sealed record ServerAccount(string EmployeeId, string Name, string WindowsUser, bool Present,
+        string? WindowsSid = null, bool TrackingStopped = false, string? TrackingStoppedAt = null,
+        string? TrackingStoppedBy = null, string? TrackingStoppedUntil = null);
     private sealed record ServerCommand(string Id, string Kind, string User, string? Password);
     private sealed record AdminSetting(string Account, bool Protect);
-    private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin, bool FaceGate = false, PcSettings? PcSettings = null, long PolicyVersion = 0);
+    private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin, bool FaceGate = false, PcSettings? PcSettings = null, long PolicyVersion = 0, WallpaperServerState? Wallpaper = null);
     private sealed record PcSettings(int AwayLockSec, bool WebcamAlwaysOn);
 
     /// <summary>

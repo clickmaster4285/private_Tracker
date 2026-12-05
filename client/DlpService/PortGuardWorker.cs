@@ -47,7 +47,7 @@ public sealed class PortGuardWorker : BackgroundService
             try
             {
                 _cfg.RefreshLocalSwitches();
-                if (_cfg.PortBlock && !AdminConsole.Active && PortDeviceEnforcer.HasGuardTargets)
+                if (_cfg.PortBlock && !ConsolePause.Active && PortDeviceEnforcer.HasGuardTargets)
                 {
                     var hits = await Task.Run(PortDeviceEnforcer.GuardTick, stoppingToken);
                     if (hits.Count > 0)

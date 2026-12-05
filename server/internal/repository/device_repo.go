@@ -45,6 +45,39 @@ func (r *DeviceRepo) FindWindowsAccountConflict(ctx context.Context, employeeID,
 	return user, nil
 }
 
+// ReleaseStaleWindowsBinding handles the case FindWindowsAccountConflict refuses: the employee is
+// still bound to another Windows account (SID) on this PC. The PC's assignment on the web
+// (machine_assignments, set by an admin) is the authority for which account belongs to the
+// employee there. When it maps the employee to `sid` on a PC named `deviceName`, the old binding is
+// stale — typically the account was created again with a new SID after "Forget PC" + assigning
+// again — so it is revoked and the caller may sign in. Without such an assignment nothing changes
+// (assigned=false) and the caller keeps refusing the login.
+func (r *DeviceRepo) ReleaseStaleWindowsBinding(ctx context.Context, employeeID, deviceName, sid string) (assigned bool, revoked int64, err error) {
+	if employeeID == "" || deviceName == "" || sid == "" {
+		return false, 0, nil
+	}
+	err = r.pool.QueryRow(ctx, `
+		WITH assigned AS (
+			SELECT EXISTS (
+				SELECT 1 FROM machine_assignments a
+				JOIN machines m ON m.id = a.machine_uuid
+				WHERE a.employee_id = $1 AND a.windows_sid = $3 AND a.status = 'created'
+				  AND lower(m.hostname) = lower($2)) AS ok
+		), released AS (
+			UPDATE employee_devices d SET revoked_at = NOW()
+			WHERE (SELECT ok FROM assigned)
+			  AND d.employee_id = $1 AND lower(d.device_name) = lower($2)
+			  AND d.revoked_at IS NULL AND d.windows_sid <> '' AND d.windows_sid <> $3
+			RETURNING d.id
+		)
+		SELECT (SELECT ok FROM assigned), (SELECT count(*) FROM released)
+	`, employeeID, deviceName, sid).Scan(&assigned, &revoked)
+	if err != nil {
+		return false, 0, fmt.Errorf("release stale windows binding: %w", err)
+	}
+	return assigned, revoked, nil
+}
+
 // SetDeviceWindowsAccount records the Windows account a device token was issued to.
 func (r *DeviceRepo) SetDeviceWindowsAccount(ctx context.Context, deviceID, sid, user string) error {
 	if deviceID == "" || sid == "" {

@@ -70,7 +70,8 @@ public sealed class FaceVerifySupervisor
             }
         }
 
-        if (ct.IsCancellationRequested) return;
+        // Re-checked: the restrictions may have been removed on the web meanwhile (TrackingStop).
+        if (ct.IsCancellationRequested || !RuntimeFeatureFlags.FaceVerify(_config)) return;
 
         lock (_gate)
         {
@@ -114,6 +115,9 @@ public sealed class FaceVerifySupervisor
         {
             if (FaceVerifySuccessGate.HasRecentSuccess(employeeId, TimeSpan.FromMinutes(2)))
                 return;
+            // Face lock off (e.g. restrictions removed on the web): never relaunch it.
+            if (!RuntimeFeatureFlags.FaceVerify(_config))
+                return;
 
             // Soft-locker may request embeddings while open.
             if (FaceEmbeddingRequest.IsPending())
@@ -131,6 +135,8 @@ public sealed class FaceVerifySupervisor
 
             if (!FaceVerifySession.IsVerifyProcessRunning())
             {
+                // A lock that died left the taskbar hidden: show it (only if no other lock still holds it).
+                TaskbarControl.RestoreIfOrphaned();
                 _logger?.LogWarning("Face soft-locker missing before success — relaunching");
                 FaceVerifyLauncher.SpawnProcess(_config, info, trigger: "supervisor");
                 relaunches++;

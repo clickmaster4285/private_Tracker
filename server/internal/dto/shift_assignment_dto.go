@@ -7,7 +7,7 @@ import "time"
 type ShiftAssignmentInput struct {
 	EmployeeID         string `json:"employeeId"`
 	ShiftID            int    `json:"shiftId"`
-	MachineID          string `json:"machineId"`
+	MachineID          string `json:"machineId"`          // optional: empty = every PC the employee is assigned to
 	StartDate          string `json:"startDate"`          // YYYY-MM-DD
 	EndDate            string `json:"endDate"`            // YYYY-MM-DD, empty = ongoing
 	ReplacesEmployeeID string `json:"replacesEmployeeId"` // optional
@@ -61,6 +61,9 @@ type DatedShift struct {
 	Name               string `json:"name"`
 	Kind               string `json:"kind"` // own | extra | replacement
 	ReplacesEmployeeID string `json:"replacesEmployeeId,omitempty"`
+	// Extra time already applied to Start / End (cumulative grants attached to this shift).
+	ExtraBeforeMinutes int `json:"extraBeforeMinutes"`
+	ExtraAfterMinutes  int `json:"extraAfterMinutes"`
 }
 
 // AttendanceShift is one shift on an attendance day (only sent when the day has extra shifts

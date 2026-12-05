@@ -747,6 +747,7 @@ log banners).
 - `--protected-uninstall --code <raw>` — **product uninstall** (removal code required):
   - **Windows:** DLP pipe `AuthorizeTeardown` → unlock ACLs → stop service → drain/self-remove/wipe → `%ProgramData%\…\dlp\teardown.ok` (Inno gate)
   - **Linux:** HTTP `removal-verify` (token from SQLite under `~/.local/share/alpha-ai-tracker`) → drain/self-remove/wipe → LocalAppData + `/var/lib/<pkg>/dlp` `teardown.ok` (`.deb` prerm gate)
+- `--wallpaper-apply` — Windows only; started by the DLP service (`WallpaperWorker`) as the console user, never by hand. Repaints the desktop with `SPI_SETDESKWALLPAPER`: the web wallpaper named in `%ProgramData%\<APP_MUTEX>\wallpaper\state.json` (trusted only when owned by SYSTEM / Administrators; the picture path is rebuilt from the sha256), or — after Remove / uninstall — the account's own wallpaper while ours is still on screen. Writes `%LOCALAPPDATA%\<APP_MUTEX>\wallpaper_apply.json` for the service. Dispatched before the VC++ / native checks (`Services/WallpaperApplyCli.cs`).
 - **Single instance:** global mutex from `APP_IDENTIFIERS` `APP_MUTEX` (`Global\…`). A second launch that cannot acquire the mutex sends `SHOW` over the named pipe so the running instance raises its window — but only for *user* launches (not `--background`/`--minimized`).
 - **Two Windows processes when DLP is installed:**
   | Process | Privilege | Mutex / pipe |
@@ -771,6 +772,7 @@ AlphaAITracker.Service.exe (LocalSystem)
   ├── NamedPipeHost        health / AuthorizeTeardown / GetPolicyVersion / GetTrackingState
   ├── TrackingControlWorker hourly GET /devices/control → control\control.json (ALPHA_CONTROL_POLL_SEC)
   ├── ServiceAclWorker     SY full / BA query-only until removal unlock
+  ├── WallpaperWorker      web desktop wallpaper on every account (full pass 60 s, console hive 3 s)
   └── TrackerWatchdogWorker  relaunch user helper if End Task'd (ALPHA_DLP_WATCHDOG)
          │ named pipe + ProgramData files
          ▼
@@ -785,8 +787,11 @@ client.exe (user session) — collectors, GUI, device.auth bridge, --protected-u
 | `%ProgramData%\<APP_MUTEX>\dlp\policy\policy.vN.json` | Debug snapshots of applied bundles; only the latest 3 versions are kept |
 | `%ProgramData%\<APP_MUTEX>\updates\update.log` | Silent-apply log; replaced when the next apply starts |
 | `%ProgramData%\<APP_MUTEX>\dlp\teardown.ok` | Uninstaller gate after successful protected uninstall |
+| `%ProgramData%\<APP_MUTEX>\wallpaper\` | Web desktop wallpaper: `<sha256>.jpg` / `.png`, `state.json` (what this PC enforces) and `marker.json` (every value changed + its prior data). Protected DACL: SYSTEM / Administrators full, Authenticated Users read |
 
 `ALPHA_DLP_ENABLED=false` parks every worker (tracker behaves as pre-DLP). P2 domain block: hosts DNS sink + incremental firewall + TCP-kill + **`DnsBlockPinWorker`** (live CDN IP pin, no employee restart). Optional true WFP callout / path hard-block / AppLocker / minifilter still open — see `plan.md`.
+
+**Desktop wallpaper** (`WallpaperWorker`, `WallpaperEnforcer`, `WallpaperSync`; pure rules in `WallpaperPlan`). The machine sync answer's `wallpaper` {active, sha256, bytes, contentType, style} → `GET /api/v1/machines/self/wallpaper/{sha256}` (size, SHA-256 and JPEG / PNG signature checked; the previous picture stays until the new one is verified) → the per-user policy values (`Policies\System` `Wallpaper` / `WallpaperStyle`, `Policies\ActiveDesktop` `NoChangingWallPaper`) plus the matching Control Panel values in every profile hive (loaded hives; signed-out `NTUSER.DAT` mounted as `HKU\<APP_MUTEX>WP-<sid>` only when the picture or style changed; the Default profile) and HKLM `NoChangingWallPaper`. Every prior value is saved in `marker.json` before anything is written; restore puts a value back only while it still holds ours. Administrators are included. Not parked by `ALPHA_DLP_ENABLED` and never paused (admin console, "Remove restrictions", "Pause lockdown"): only Remove on the web, uninstall (web / Control Panel), pipe teardown and `ALPHA_DLP_WALLPAPER=false` take it away. Status: `pcStatus.wallpaper` and pipe `Health.wallpaper`. Limit: only the console session is repainted at once (`--wallpaper-apply`); RDP / other sessions show it from their next sign-in.
 
 ---
 

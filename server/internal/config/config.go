@@ -52,6 +52,9 @@ type Config struct {
 	// ScreenGuard: ONNX models served to PCs + alert snapshot storage.
 	ScreenGuard ScreenGuardConfig
 
+	// Wallpaper: one desktop picture for every PC (Settings → Runtime Policies).
+	Wallpaper WallpaperConfig
+
 	// CCTV: server-side RTSP checks for sites → NVRs → cameras.
 	CCTV CCTVConfig
 
@@ -78,7 +81,7 @@ type FaceConfig struct {
 	// EmbeddingKeySecret seals embedding_ciphertext (AES-GCM). Prefer FACE_EMBEDDING_KEY;
 	// falls back to JWT_SECRET when empty so lab boots without a second secret.
 	EmbeddingKeySecret string
-	// ModelsDir is face_worker/models — shared buffalo_l ONNX for worker + DeviceAuth download.
+	// ModelsDir is server/models (flat, every model) — shared buffalo_l ONNX for worker + DeviceAuth download.
 	ModelsDir string
 	// BuffaloDetPackagePath is SCRFD det_10g for GET /face-models/packages/buffalo-l-det.
 	BuffaloDetPackagePath string
@@ -114,6 +117,15 @@ type ScreenGuardConfig struct {
 	ModelsDir        string
 	MediaDir         string
 	MaxSnapshotBytes int64
+}
+
+// WallpaperConfig: the org desktop wallpaper is stored as MediaDir/<sha256>.jpg|.png and downloaded
+// by every PC (GET /api/v1/machines/self/wallpaper/:sha256, machine token).
+type WallpaperConfig struct {
+	MediaDir              string // WALLPAPER_MEDIA_DIR (media/wallpaper)
+	MaxUploadBytes        int64  // WALLPAPER_MAX_UPLOAD_BYTES (10 MiB)
+	DownloadMaxConcurrent int    // WALLPAPER_DOWNLOAD_MAX_CONCURRENT (25); more PCs at once → 429 + Retry-After
+	DownloadRetryAfterSec int    // WALLPAPER_DOWNLOAD_RETRY_AFTER_SEC (10)
 }
 
 // CCTVConfig tunes the server's own RTSP probes (connection test, channel scan, health sweep).
@@ -350,7 +362,7 @@ func Load() (*Config, error) {
 		},
 
 		ScreenGuard: ScreenGuardConfig{
-			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "phone_worker/models")),
+			ModelsDir:        strings.TrimSpace(getEnv("SCREEN_GUARD_MODELS_DIR", "models")),
 			MediaDir:         strings.TrimSpace(getEnv("SCREEN_GUARD_MEDIA_DIR", "media/screen_guard")),
 			MaxSnapshotBytes: getEnvInt64("SCREEN_GUARD_MAX_SNAPSHOT_BYTES", 2<<20),
 		},
@@ -387,6 +399,13 @@ func Load() (*Config, error) {
 			MaxUploadBytes: getEnvInt64("SCREENSHOTS_MAX_UPLOAD_BYTES", 2<<20),
 		},
 
+		Wallpaper: WallpaperConfig{
+			MediaDir:              strings.TrimSpace(getEnv("WALLPAPER_MEDIA_DIR", "media/wallpaper")),
+			MaxUploadBytes:        getEnvInt64("WALLPAPER_MAX_UPLOAD_BYTES", 10<<20),
+			DownloadMaxConcurrent: getEnvInt("WALLPAPER_DOWNLOAD_MAX_CONCURRENT", 25),
+			DownloadRetryAfterSec: getEnvInt("WALLPAPER_DOWNLOAD_RETRY_AFTER_SEC", 10),
+		},
+
 		Face: FaceConfig{
 			Dir:                   strings.TrimSpace(getEnv("FACE_MEDIA_DIR", "media/faces")),
 			MaxUploadBytes:        getEnvInt64("FACE_MAX_UPLOAD_BYTES", 3<<20),
@@ -394,9 +413,9 @@ func Load() (*Config, error) {
 			WorkerAPIKey:          strings.TrimSpace(getEnv("FACE_WORKER_API_KEY", "")),
 			WorkerURL:             strings.TrimRight(strings.TrimSpace(getEnv("FACE_WORKER_URL", "http://127.0.0.1:8010")), "/"),
 			EmbeddingKeySecret:    strings.TrimSpace(getEnv("FACE_EMBEDDING_KEY", "")),
-			ModelsDir:             strings.TrimSpace(getEnv("FACE_MODELS_DIR", "face_worker/models")),
-			BuffaloDetPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_DET_ONNX", "face_worker/models/det_10g.onnx")),
-			BuffaloRecPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_REC_ONNX", "face_worker/models/w600k_r50.onnx")),
+			ModelsDir:             strings.TrimSpace(getEnv("FACE_MODELS_DIR", "models")),
+			BuffaloDetPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_DET_ONNX", "models/det_10g.onnx")),
+			BuffaloRecPackagePath: strings.TrimSpace(getEnv("FACE_BUFFALO_REC_ONNX", "models/w600k_r50.onnx")),
 		},
 
 		Scale: ScaleConfig{

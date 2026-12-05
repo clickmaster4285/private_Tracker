@@ -430,6 +430,16 @@ export interface MachineAssignment {
   status: MachineAssignmentStatus;
   lastError: string;
   updatedAt: string;
+  /** Restrictions removed for this employee on this PC right now ("Remove restrictions", company admin). */
+  trackingStopped: boolean;
+  /** When they were removed (null while the restrictions are on). */
+  trackingStoppedAt: string | null;
+  /** Display name of the admin who removed them ('' while the restrictions are on). */
+  trackingStoppedBy: string;
+  /** When they come back on by themselves; null = until an admin re-adds them. */
+  trackingStoppedUntil: string | null;
+  /** The PC reports it has applied the removal (its pcStatus.trackingStopped lists this employee). */
+  pcTrackingStopped: boolean;
 }
 
 export interface Machine {
@@ -461,6 +471,8 @@ export interface Machine {
   /** Latest "Remove tracker" request for this PC. */
   /** user = 'local:<Windows account>' when an administrator removed it on the PC (Control Panel). */
   lastUninstall?: { user?: string; status: 'pending' | 'sent' | 'applied' | 'failed'; error: string; updatedAt: string } | null;
+  /** The PC's tracker is 0.0.20 or newer and honours "Remove restrictions" per employee. */
+  supportsTrackingStop: boolean;
 }
 
 export interface MachinePcStatus {
@@ -472,6 +484,18 @@ export interface MachinePcStatus {
   faceGate?: string;
   /** Away lock's own status line from the tracker (e.g. "watching — employee at the PC"). */
   awayLock?: string;
+  /** Why the PC is not blocking right now; '' = it is (PC 0.0.20+, missing on older PCs). */
+  restrictionsPaused?: '' | 'admin_console' | 'tracking_stopped';
+  /** Employees whose restrictions the PC has removed (applied) — PC 0.0.20+. */
+  trackingStopped?: string[];
+  /** Org desktop wallpaper on this PC (Settings → Runtime Policies) — PC 0.0.20+, missing on older PCs. */
+  wallpaper?: {
+    sha256?: string;
+    state?: 'off' | 'downloading' | 'applying' | 'applied' | 'removing' | 'failed' | 'disabled_local';
+    /** "applied/total" accounts, e.g. "4/5". */
+    accounts?: string;
+    error?: string;
+  };
 }
 
 export interface MachineHardware {
@@ -496,6 +520,17 @@ export interface MachineLocalAccount {
   alphaManaged: boolean;
   profilePath: string;
   lastUse: string;
+}
+
+/** PUT /machines/:id/assignments/:employeeId/tracking → the removal as it is in effect now. */
+export interface MachineTrackingState {
+  employeeId: string;
+  trackingStopped: boolean;
+  trackingStoppedAt: string | null;
+  trackingStoppedBy: string;
+  trackingStoppedUntil: string | null;
+  /** false = it already was like that (no alert written, the PC was not woken). */
+  changed: boolean;
 }
 
 // ─── DLP rule sets (per employee / per PC; nothing blocked by default) ─────────
@@ -573,6 +608,16 @@ export const machinesApi = {
   /** "Remove tracker": the PC clears every policy and uninstalls itself (company admin only). */
   uninstall: (machineId: string) =>
     request<{ status: 'queued' | 'already_queued' }>('/machines/' + machineId + '/uninstall', { method: 'POST' }),
+  /**
+   * "Remove restrictions" (stopped: true) / "Re-add restrictions" (stopped: false) for ONE employee
+   * on ONE PC (company admin only). minutes 15..1440 = they come back on by themselves after that;
+   * left out = until an admin re-adds them.
+   */
+  setTracking: (machineId: string, employeeId: string, body: { stopped: boolean; minutes?: number }) =>
+    request<MachineTrackingState>(
+      '/machines/' + machineId + '/assignments/' + encodeURIComponent(employeeId) + '/tracking',
+      { method: 'PUT', body },
+    ),
 };
 
 export const employeesApi = {
@@ -1604,6 +1649,10 @@ export interface ShiftExtension {
   endDate: string;   // YYYY-MM-DD
   beforeMinutes: number;
   afterMinutes: number;
+  /** Shift the "before" minutes were attached to at grant time ("" = none / earliest shift that day). */
+  beforeShiftName?: string;
+  /** Shift the "after" minutes were attached to at grant time ("" = none / latest shift that day). */
+  afterShiftName?: string;
   reason: string;
   createdBy: string;
   createdAt: string;
@@ -1644,7 +1693,8 @@ export interface ShiftAssignment {
 export interface ShiftAssignmentInput {
   employeeId: string;
   shiftId: number;
-  machineId: string;
+  /** Optional: empty = the server applies the shift on EVERY PC the employee is assigned to. */
+  machineId?: string;
   startDate: string;
   endDate?: string;
   replacesEmployeeId?: string;
@@ -1964,6 +2014,8 @@ export type ScreenGuardEventType =
   | 'PERSON_RETURN'
   | 'CAPTURE_ALERT'
   | 'PERSON_ALERT'
+  | 'WRISTWATCH_ALERT'
+  | 'EARBUDS_ALERT'
   | 'SESSION_END';
 
 export interface ScreenGuardEvent {
@@ -3282,6 +3334,10 @@ export interface RuntimeSettings {
   uploadBlock: boolean;
   /** Port Control (Device Specs → Ports) on the PCs. */
   portBlock: boolean;
+  /** ScreenGuard: alert when a wristwatch / smartwatch is seen on the employee (alert only). */
+  screenguardWatch: boolean;
+  /** ScreenGuard: alert when earbuds / a handsfree are seen on the employee (alert only). */
+  screenguardEarbuds: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];
@@ -3295,6 +3351,52 @@ export const runtimeSettingsApi = {
   get: () => request<RuntimeSettings>('/settings/runtime'),
   update: (data: RuntimeSettingsPatch) =>
     request<RuntimeSettings>('/settings/runtime', { method: 'PUT', body: data }),
+};
+
+// ──────────────────────────
+// Desktop wallpaper (Settings → Runtime Policies) — one picture for every PC
+// ──────────────────────────
+
+export type WallpaperStyle = 'fill' | 'fit' | 'stretch' | 'center' | 'tile' | 'span';
+
+/** GET|POST|PATCH|DELETE /settings/wallpaper (mirrors server dto.WallpaperResponse). */
+export interface OrgWallpaper {
+  active: boolean;
+  sha256: string;
+  contentType: string;
+  bytes: number;
+  width: number;
+  height: number;
+  style: WallpaperStyle;
+  originalName: string;
+  version: number;
+  updatedAt: string;
+  updatedBy?: string | null;
+  updatedByName: string;
+  /** The server has the wallpaper set but its picture file is gone — upload it again. */
+  fileMissing: boolean;
+  /** Active PCs that reported this picture as applied. */
+  appliedPcs: number;
+  failedPcs: number;
+  /** PCs that never reported a wallpaper state (tracker older than 0.0.20). */
+  notSupportedPcs: number;
+  onlinePcs: number;
+  totalPcs: number;
+}
+
+export const wallpaperApi = {
+  get: () => request<OrgWallpaper>('/settings/wallpaper'),
+  upload: (file: File, style: WallpaperStyle = 'fill') => {
+    const f = new FormData();
+    f.append('file', file);
+    f.append('style', style);
+    return requestFormData<OrgWallpaper>('/settings/wallpaper', f);
+  },
+  setStyle: (style: WallpaperStyle) =>
+    request<OrgWallpaper>('/settings/wallpaper', { method: 'PATCH', body: { style } }),
+  remove: () => request<OrgWallpaper>('/settings/wallpaper', { method: 'DELETE' }),
+  /** <img src> through the Next rewrite (cookies included); ?v busts the cache per picture. */
+  imageSrc: (sha: string) => `${API_BASE}/settings/wallpaper/image?v=${encodeURIComponent(sha)}`,
 };
 
 // ──────────────────────────

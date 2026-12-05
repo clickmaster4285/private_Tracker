@@ -33,6 +33,9 @@ else if (OperatingSystem.IsLinux())
 var cfg = DlpConfig.FromEnvironment();
 ClientFlagsStore.LoadFromDisk();
 cfg.ApplyClientFlags(ClientFlagsStore.Current);
+// Web "Remove restrictions" list saved by this service (SYSTEM-owned file only): holds from the
+// first enforce pass after a restart / reboot, even before the server is reachable.
+TrackingStop.LoadFromDisk();
 builder.Services.AddSingleton(cfg);
 builder.Services.AddSingleton<PolicyStore>();
 builder.Services.AddSingleton<WebBlockState>();
@@ -73,6 +76,8 @@ builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
+// One desktop wallpaper for every account, set on the web (never paused; only Remove / uninstall clear it).
+builder.Services.AddHostedService<WallpaperWorker>();
 
 var host = builder.Build();
 var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("DlpService");

@@ -1,43 +1,54 @@
 #if FACE_WINFORMS_LOCKER
-using System.Diagnostics;
 using System.Drawing;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace client.Services.FaceVerify.WinForms;
 
 /// <summary>
 /// Makes a lock window really cover the PC while it is up:
-///   • taskbar hidden on every monitor (shown again on release),
-///   • every other monitor blacked out,
-///   • Windows key, Alt+Tab, Alt+Esc, Ctrl+Esc and Alt+F4 blocked (Ctrl+Alt+Del cannot be blocked
-///     by any program — by Windows design),
-///   • the lock pushed back on top of every window ~4 times a second, so pop-ups and
-///     "always on top" windows of other programs cannot stay above it.
+///   • taskbar hidden on every monitor (shown again on release, unless another lock still holds it),
+///   • every other monitor blacked out — also one plugged in while the lock is up,
+///   • the Windows key and every Win+key, Alt+Tab, Alt+Shift+Tab, Alt+Esc, Alt+F4, Alt+Space,
+///     Ctrl+Esc, Ctrl+Shift+Esc, the menu key and Print Screen swallowed; Win+L still locks Windows
+///     and Ctrl+Alt+Del cannot be blocked by any program (Windows design),
+///   • pushed back on top / into the foreground / onto the virtual desktop the user is on.
+/// The keyboard hook and the "keep in front" work run on their own threads (<see cref="LockGuard"/>),
+/// so a busy or painting UI thread cannot switch them off. The mouse keeps working (buttons such
+/// as Retry / OK stay clickable).
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal sealed class LockScreenShield : IDisposable
 {
     private readonly Form _main;
-    private readonly List<Form> _covers = new();
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
-    private IntPtr _hook = IntPtr.Zero;
-    private LowLevelKeyboardProc? _proc; // keep the delegate alive while hooked
-    private bool _engaged;
+    private readonly List<CoverForm> _covers = new();
+    private readonly List<Form> _extra;
     private readonly bool _coverOtherScreens;
+    private readonly bool _fitPrimaryScreen;
     private readonly Func<bool>? _yieldTo;
+    private LockGuard? _guard;
+    private bool _engaged;
 
     /// <param name="coverOtherScreens">false when the caller already puts its own window on every monitor.</param>
     /// <param name="yieldTo">
     /// True while a more important lock is up (the ScreenGuard warning over the face lock): this one
-    /// then stays behind it instead of both pushing to the front 4× a second (they flickered).
+    /// then stays behind it instead of both pushing to the front (they flickered). Called from a
+    /// background thread several times a second: must be thread-safe and fast.
     /// </param>
-    public LockScreenShield(Form main, bool coverOtherScreens = true, Func<bool>? yieldTo = null)
+    /// <param name="fitPrimaryScreen">
+    /// false = keep the main window's own size and position (a window that already spans every
+    /// monitor); true = exactly the primary monitor, above the taskbar's area too.
+    /// </param>
+    /// <param name="extraWindows">The caller's own windows on the other monitors (kept in front / on the desktop too).</param>
+    public LockScreenShield(Form main, bool coverOtherScreens = true, Func<bool>? yieldTo = null,
+        bool fitPrimaryScreen = true, IEnumerable<Form>? extraWindows = null)
     {
         _main = main;
         _coverOtherScreens = coverOtherScreens;
         _yieldTo = yieldTo;
+        _fitPrimaryScreen = fitPrimaryScreen;
+        _extra = extraWindows?.Where(f => f != main).ToList() ?? new List<Form>();
     }
 
     /// <summary>A more important lock is on top right now — do not fight it.</summary>
@@ -55,145 +66,215 @@ internal sealed class LockScreenShield : IDisposable
         if (_engaged) return;
         _engaged = true;
 
-        // Main window: exactly the primary monitor, above the taskbar's area too.
-        var primary = Screen.PrimaryScreen ?? Screen.AllScreens[0];
-        _main.ShowInTaskbar = false;
-        _main.WindowState = FormWindowState.Normal;
-        _main.StartPosition = FormStartPosition.Manual;
-        _main.Bounds = primary.Bounds;
+        if (_main.ShowInTaskbar) _main.ShowInTaskbar = false;
+        FitMain();
         _main.TopMost = true;
 
-        foreach (var s in Screen.AllScreens)
+        foreach (var f in new[] { _main }.Concat(_extra))
         {
-            if (s.Primary || !_coverOtherScreens) continue;
-            var f = new Form
-            {
-                FormBorderStyle = FormBorderStyle.None,
-                StartPosition = FormStartPosition.Manual,
-                Bounds = s.Bounds,
-                BackColor = Color.FromArgb(18, 18, 22),
-                ShowInTaskbar = false,
-                TopMost = true,
-            };
-            f.FormClosing += (_, e) => { if (_engaged) e.Cancel = true; };
-            f.Show();
-            _covers.Add(f);
+            f.HandleCreated += OnHandleChanged;
+            f.HandleDestroyed += OnHandleChanged;
         }
+        if (_coverOtherScreens)
+        {
+            foreach (var s in Screen.AllScreens)
+                if (!s.Primary) AddCover(s);
+        }
+        try { SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged; }
+        catch { /* no monitor hot-plug handling; the screens at start stay covered */ }
 
-        TaskbarControl.Hide();
         try
         {
-            _proc = HookCallback;
-            using var cur = Process.GetCurrentProcess();
-            _hook = SetWindowsHookEx(WhKeyboardLl, _proc, GetModuleHandle(cur.MainModule?.ModuleName), 0);
+            _guard = new LockGuard(_yieldTo);
+            PublishWindows();
+            _guard.Start();
         }
-        catch { /* keys stay usable; the window still covers the screen */ }
-
-        _timer.Tick += (_, _) => KeepOnTop();
-        _timer.Start();
-        KeepOnTop();
-    }
-
-    private void KeepOnTop()
-    {
-        if (!_engaged) return;
-        try
+        catch
         {
-            TaskbarControl.Hide(); // Explorer restarts / re-shows it sometimes
-            if (Yielding) return;  // the more important lock stays in front (no flicker)
-            foreach (var f in _covers)
-                if (!f.IsDisposed) SetWindowPos(f.Handle, HwndTopmost, 0, 0, 0, 0, SwpFlags | SwpNoActivate);
-            if (_main.IsDisposed) return;
-            SetWindowPos(_main.Handle, HwndTopmost, 0, 0, 0, 0, SwpFlags);
-            if (GetForegroundWindow() != _main.Handle)
-            {
-                _main.Activate();
-                SetForegroundWindow(_main.Handle);
-            }
+            // Keys stay usable; the window still covers the screen.
         }
-        catch { /* next tick */ }
     }
 
     public void Release()
     {
         if (!_engaged) return;
         _engaged = false;
-        _timer.Stop();
-        try { if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook); } catch { /* ignore */ }
-        _hook = IntPtr.Zero;
-        foreach (var f in _covers)
+        // Keys and taskbar first, before the desktop shows.
+        try { _guard?.Stop(); } catch { /* ignore */ }
+        _guard = null;
+        try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { /* ignore */ }
+        foreach (var f in Tracked())
         {
-            try { f.Close(); f.Dispose(); } catch { /* ignore */ }
+            f.HandleCreated -= OnHandleChanged;
+            f.HandleDestroyed -= OnHandleChanged;
         }
+        foreach (var f in _covers) CloseCover(f);
         _covers.Clear();
-        TaskbarControl.Show();
     }
 
-    public void Dispose()
+    public void Dispose() => Release();
+
+    private void FitMain()
     {
-        Release();
-        _timer.Dispose();
+        if (!_fitPrimaryScreen) return;
+        // Main window: exactly the primary monitor, above the taskbar's area too.
+        var primary = Screen.PrimaryScreen ?? Screen.AllScreens[0];
+        if (_main.WindowState != FormWindowState.Normal) _main.WindowState = FormWindowState.Normal;
+        _main.StartPosition = FormStartPosition.Manual;
+        if (_main.Bounds != primary.Bounds) _main.Bounds = primary.Bounds;
     }
 
-    // ── keyboard: swallow the keys that would leave the lock ──
-
-    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private void AddCover(Screen s)
     {
-        if (nCode >= 0 && _engaged)
+        var f = new CoverForm(s.Bounds);
+        f.FormClosing += (_, e) => { if (_engaged && !f.AllowClose) e.Cancel = true; };
+        f.HandleCreated += OnHandleChanged;
+        f.HandleDestroyed += OnHandleChanged;
+        _covers.Add(f);
+        f.Show();
+    }
+
+    private static void CloseCover(CoverForm f)
+    {
+        try
         {
-            var kb = Marshal.PtrToStructure<KbdLlHookStruct>(lParam);
-            var vk = (Keys)kb.vkCode;
-            var alt = (kb.flags & LlkhfAltdown) != 0;
-            var ctrl = (GetAsyncKeyState((int)Keys.ControlKey) & 0x8000) != 0;
-            var block =
-                vk is Keys.LWin or Keys.RWin or Keys.Apps
-                || (alt && vk is Keys.Tab or Keys.Escape or Keys.F4 or Keys.Space)
-                || (ctrl && vk == Keys.Escape);
-            if (block) return (IntPtr)1;
+            f.AllowClose = true;
+            f.Close();
+            f.Dispose();
         }
-        return CallNextHookEx(_hook, nCode, wParam, lParam);
+        catch { /* ignore */ }
     }
 
-    private const int WhKeyboardLl = 13;
-    private const uint LlkhfAltdown = 0x20;
-    private static readonly IntPtr HwndTopmost = new(-1);
-    private const uint SwpNoSize = 0x0001, SwpNoMove = 0x0002, SwpNoActivate = 0x0010, SwpShowWindow = 0x0040;
-    private const uint SwpFlags = SwpNoSize | SwpNoMove | SwpShowWindow;
-
-    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KbdLlHookStruct
+    /// <summary>
+    /// Monitor plugged in / removed / primary changed while locked: the main window follows the
+    /// primary monitor and every monitor that nothing of this lock covers gets a black cover.
+    /// </summary>
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        public uint vkCode;
-        public uint scanCode;
-        public uint flags;
-        public uint time;
-        public IntPtr dwExtraInfo;
+        try
+        {
+            if (!_engaged || _main.IsDisposed || !_main.IsHandleCreated) return;
+            if (_main.InvokeRequired) _main.BeginInvoke(RefreshScreens);
+            else RefreshScreens();
+        }
+        catch { /* closing */ }
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+    private void RefreshScreens()
+    {
+        if (!_engaged) return;
+        try
+        {
+            FitMain();
+            var screens = Screen.AllScreens;
+            foreach (var c in _covers.ToList())
+            {
+                if (screens.Any(s => s.Bounds == c.Bounds)) continue;
+                c.HandleCreated -= OnHandleChanged;
+                c.HandleDestroyed -= OnHandleChanged;
+                _covers.Remove(c);
+                CloseCover(c); // its monitor is gone
+            }
+            foreach (var s in screens)
+                if (!CoveredByUs(s.Bounds)) AddCover(s);
+            PublishWindows();
+        }
+        catch { /* the guard keeps what is there in front */ }
+    }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    /// <summary>One of this lock's windows covers (almost) all of <paramref name="screen"/>.</summary>
+    private bool CoveredByUs(Rectangle screen)
+    {
+        long area = (long)screen.Width * screen.Height;
+        if (area <= 0) return true;
+        foreach (var f in Tracked())
+        {
+            if (f.IsDisposed || !f.Visible) continue;
+            var i = Rectangle.Intersect(f.Bounds, screen);
+            if ((long)i.Width * i.Height * 100 >= area * 95) return true;
+        }
+        return false;
+    }
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    private IEnumerable<Form> Tracked() => new[] { _main }.Concat(_covers).Concat(_extra);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr GetModuleHandle(string? lpModuleName);
+    private void OnHandleChanged(object? sender, EventArgs e) => PublishWindows();
 
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
+    /// <summary>Window handles for the guard threads (UI thread only: Handle is not thread-safe).</summary>
+    private void PublishWindows()
+    {
+        var guard = _guard;
+        if (guard == null) return;
+        var list = new List<IntPtr>();
+        foreach (var f in Tracked())
+        {
+            var alive = !f.IsDisposed && f.IsHandleCreated && !f.RecreatingHandle;
+            if (f == _main) list.Add(alive ? f.Handle : IntPtr.Zero); // main stays first
+            else if (alive) list.Add(f.Handle);
+        }
+        guard.SetWindows(list.ToArray());
+    }
 
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    /// <summary>Black window over one monitor.</summary>
+    private sealed class CoverForm : Form
+    {
+        public bool AllowClose;
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
+        public CoverForm(Rectangle bounds)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = bounds;
+            BackColor = Color.FromArgb(18, 18, 22);
+            ShowInTaskbar = false;
+            TopMost = true;
+        }
 
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
+        /// <summary>The lock window keeps the keyboard focus when a cover appears.</summary>
+        protected override bool ShowWithoutActivation => true;
+    }
+}
+
+/// <summary>
+/// Which lock is in front when several are up at once:
+/// ScreenGuard warning (admin unlock) &gt; face lock &gt; policy screen.
+/// Thread-safe and cheap (a file check and a named-mutex check). An error never means
+/// "yield": a lock that cannot tell stays in front.
+/// </summary>
+[SupportedOSPlatform("windows")]
+internal static class LockPriority
+{
+    /// <summary>The ScreenGuard warning is showing in this Windows sign-in.</summary>
+    public static bool ScreenGuardWarningUp()
+    {
+        try
+        {
+            return client.Services.ScreenGuard.ScreenGuardLock.IsLocked
+                   && client.Services.ScreenGuard.ScreenGuardLock.IsWindowRunning();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The face lock screen is up in this Windows sign-in.</summary>
+    public static bool FaceLockUp()
+    {
+        try
+        {
+            if (!Mutex.TryOpenExisting(FacePaths.MutexName, out var existing)) return false;
+            existing.Dispose();
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true; // exists, held by the face lock process
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }
 #endif

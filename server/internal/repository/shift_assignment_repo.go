@@ -254,3 +254,37 @@ func MainShiftPCConflictForNewMember(ctx context.Context, pool *pgxpool.Pool, em
 	}
 	return fmt.Sprintf("%s already has the %s shift on PC %s — the same shift cannot be on one PC twice. Change one employee's shift first.", other, shiftName, pc), nil
 }
+
+// EmployeePC is one PC an employee is assigned to.
+type EmployeePC struct {
+	MachineUUID string
+	Name        string
+}
+
+// MachinesOfEmployee lists every PC the employee has a live assignment on (same status rule as
+// EmployeesOnMachine), oldest assignment first.
+func (r *TimeAttendanceRepo) MachinesOfEmployee(ctx context.Context, employeeID string) ([]EmployeePC, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT a.machine_uuid::text, COALESCE(NULLIF(m.hostname, ''), m.machine_id, '')
+		FROM machine_assignments a
+		JOIN machines m ON m.id = a.machine_uuid
+		WHERE a.employee_id = $1 AND a.status NOT IN ('removed', 'removing', 'failed')
+		ORDER BY a.created_at, a.machine_uuid`, employeeID)
+	if err != nil {
+		return nil, fmt.Errorf("machines of employee: %w", err)
+	}
+	defer rows.Close()
+	out := make([]EmployeePC, 0)
+	seen := map[string]bool{}
+	for rows.Next() {
+		var pc EmployeePC
+		if err := rows.Scan(&pc.MachineUUID, &pc.Name); err != nil {
+			return nil, err
+		}
+		if !seen[pc.MachineUUID] {
+			seen[pc.MachineUUID] = true
+			out = append(out, pc)
+		}
+	}
+	return out, rows.Err()
+}

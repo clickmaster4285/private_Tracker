@@ -47,6 +47,84 @@ public class ScreenGuardFlowTests
     }
 
     [Fact]
+    public void Stage2_v31_second_ear_call_rule_near_square_phone_beside_head()
+    {
+        // v3.1 added: 0.45 <= dx <= 1.20, dy <= 0.28, aspect >= 0.85 (a phone held flatter at the ear).
+        var face = new Xywhn(0.5, 0.3, 0.12, 0.2);
+        var phone = new Xywhn(0.5 + 0.12, 0.3 + 0.02, 0.05, 0.09); // dx = 1.0 face widths, ar = 1.0
+        Assert.Equal("SAFE: EAR CALL", SgGeometry.Stage2SafeReason(phone, new[] { face }, 1280, 720));
+    }
+
+    [Fact]
+    public void StreakGate_watch_on2_off5_hysteresis()
+    {
+        var g = new SgStreakGate(2, 5);
+        Assert.False(g.Update(true));
+        Assert.True(g.Update(true));          // 2 hits in a row → on
+        for (var i = 0; i < 4; i++) Assert.True(g.Update(false)); // 4 misses: still on
+        Assert.False(g.Update(false));        // 5th miss → off
+        Assert.False(g.Update(true));
+        g.Reset();
+        Assert.Equal(0, g.Pos);
+    }
+
+    private static PosePerson Person(double wristX, double wristY, double elbowX, double elbowY, double w = 1280, double h = 720)
+    {
+        var p = new PosePerson { Bbox = new Xywhn(0.5, 0.5, 0.4, 0.8) };
+        p.Kps["left_wrist"] = (wristX / w, wristY / h, 0.9);
+        p.Kps["left_elbow"] = (elbowX / w, elbowY / h, 0.9);
+        return p;
+    }
+
+    [Fact]
+    public void Rescue_small_square_phone_on_wrist_becomes_watch()
+    {
+        var person = Person(400, 500, 400, 650);
+        var onWrist = new ScoredBox(380, 480, 420, 524, 0.4f);   // 40×44 at the wrist
+        var bigPhone = new ScoredBox(600, 200, 700, 380, 0.8f);  // a real phone elsewhere
+        var (mobiles, watches) = SgGeometry.RescueWristSmartwatches(
+            new List<ScoredBox> { onWrist, bigPhone }, new List<ScoredBox>(), new[] { person }, 1280, 720);
+        Assert.Single(mobiles);
+        Assert.Equal(bigPhone, mobiles[0]);
+        Assert.Single(watches);
+        Assert.Equal(onWrist, watches[0]);
+    }
+
+    [Fact]
+    public void Rescue_tall_phone_in_hand_stays_a_phone()
+    {
+        var person = Person(400, 500, 400, 650);
+        var tall = new ScoredBox(385, 450, 415, 550, 0.6f);      // aspect 3.3 → not a watch
+        var (mobiles, watches) = SgGeometry.RescueWristSmartwatches(
+            new List<ScoredBox> { tall }, new List<ScoredBox>(), new[] { person }, 1280, 720);
+        Assert.Single(mobiles);
+        Assert.Empty(watches);
+    }
+
+    [Fact]
+    public void PrimaryPerson_is_nearest_to_P01_face_else_largest()
+    {
+        var a = new PosePerson { Bbox = new Xywhn(0.2, 0.5, 0.2, 0.5) };
+        a.Kps["nose"] = (0.2, 0.3, 0.9);
+        var b = new PosePerson { Bbox = new Xywhn(0.7, 0.5, 0.4, 0.8) };
+        b.Kps["nose"] = (0.7, 0.3, 0.9);
+        var nearA = new ScoredBox(240, 180, 280, 250, 0.9f);     // around a's nose (256, 216)
+        Assert.Same(a, SgGeometry.FindPrimaryPerson(new[] { a, b }, nearA, 1280, 720));
+        Assert.Same(b, SgGeometry.FindPrimaryPerson(new[] { a, b }, null, 1280, 720)); // largest
+    }
+
+    [Fact]
+    public void ModelSet_uses_v31_flat_names()
+    {
+        var set = SgModelSet.FromDir(Path.Combine(Path.GetTempPath(), "sg_names"));
+        Assert.EndsWith("detector_model.onnx", set.Stage1);
+        Assert.EndsWith("mouse_model.onnx", set.Mouse);
+        Assert.EndsWith("fusion_config.json", set.Stage3Config);
+        Assert.Contains("mouse_model.onnx", SgModelSet.FileNames);
+        Assert.DoesNotContain("yolo11x.onnx", SgModelSet.FileNames);
+    }
+
+    [Fact]
     public void Session_enter_absent_after_grace_then_return()
     {
         var dir = Path.Combine(Path.GetTempPath(), "sg_test_" + Guid.NewGuid().ToString("N"));

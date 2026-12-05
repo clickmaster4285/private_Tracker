@@ -1,4 +1,4 @@
-"""Configuration loading and package-relative path resolution."""
+"""Configuration loading and package-relative path resolution for ScreenGuard v3.1."""
 
 from pathlib import Path
 from typing import Any, Dict, Union

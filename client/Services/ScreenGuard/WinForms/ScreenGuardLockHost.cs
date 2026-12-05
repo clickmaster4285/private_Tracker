@@ -52,20 +52,25 @@ public static class ScreenGuardLockHost
         private readonly List<LockForm> _forms = new();
         private readonly System.Windows.Forms.Timer _timer;
         private LockForm? _main;
-        // Smooth "breathing" pulse: 40 ms frames, one dark → bright → dark cycle every 1.6 s.
-        private readonly System.Windows.Forms.Timer _pulse = new() { Interval = 40 };
+        // "Breathing" pulse: one dark → bright → dark cycle every 1.6 s. Cheap: at most ~12 frames a
+        // second and a repaint only when the colour step changes (it repainted the whole screen 25×
+        // a second on the UI thread; weak office PCs struggled).
+        private const int PulseSteps = 20;
+        private readonly System.Windows.Forms.Timer _pulse = new() { Interval = 80 };
         private readonly DateTime _pulseStart = DateTime.UtcNow;
+        private int _pulseStep = -1;
 
         private bool _messageMode;
         // Same protection as the face lock: taskbar hidden, Windows key / Alt+Tab / Ctrl+Esc
-        // blocked, pushed back to the front 4× a second.
+        // blocked, kept in front and on the current virtual desktop (own threads, see LockGuard).
         private client.Services.FaceVerify.WinForms.LockScreenShield? _shield;
 
         private void EngageShield()
         {
             if (_main is null) return;
             _shield?.Dispose();
-            _shield = new client.Services.FaceVerify.WinForms.LockScreenShield(_main, coverOtherScreens: false);
+            _shield = new client.Services.FaceVerify.WinForms.LockScreenShield(_main, coverOtherScreens: false,
+                extraWindows: _forms.Where(f => f != _main).ToList());
             _shield.Engage();
         }
 
@@ -116,6 +121,7 @@ public static class ScreenGuardLockHost
             _main ??= _forms.FirstOrDefault();
             _main?.Activate();
             EngageShield();
+            _pulseStep = -1; // new forms: paint the current pulse colour at once
             _pulse.Start();
             _timer.Start();
         }
@@ -137,7 +143,10 @@ public static class ScreenGuardLockHost
         {
             var t = (DateTime.UtcNow - _pulseStart).TotalSeconds;
             var phase = (1 - Math.Cos(2 * Math.PI * t / 1.6)) / 2; // 0..1, eased at both ends
-            foreach (var f in _forms) f.SetPulse(phase);
+            var step = (int)Math.Round(phase * PulseSteps);
+            if (step == _pulseStep) return; // same colour: no repaint
+            _pulseStep = step;
+            foreach (var f in _forms) f.SetPulse((double)step / PulseSteps);
         }
 
         /// <summary>Lock lifted by an admin: turn the main screen into the admin's message.</summary>

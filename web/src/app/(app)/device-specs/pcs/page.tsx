@@ -10,6 +10,7 @@ import { machinesApi, type Machine } from '@/lib/api';
 import { formatDateTime } from '@/lib/format';
 import { useMachineEvents } from '@/lib/useMachineEvents';
 import { LiveBadge, OnlineBadge, errMsg } from '@/components/pcs/PcParts';
+import { RestrictionsChip } from '@/components/pcs/Restrictions';
 
 export default function PcsPage() {
   const [machines, setMachines] = useState<Machine[]>([]);
@@ -121,6 +122,12 @@ export default function PcsPage() {
                             {m.pcStatus?.userAtScreenIsEmployee && (
                               <span className="ml-1 text-xs text-muted-foreground">(employee)</span>
                             )}
+                            {m.pcStatus?.restrictionsPaused === 'tracking_stopped' && (
+                              <div className="text-xs text-amber-600">no restrictions — removed by an admin</div>
+                            )}
+                            {m.pcStatus?.restrictionsPaused === 'admin_console' && (
+                              <div className="text-xs text-muted-foreground">no restrictions — Windows administrator</div>
+                            )}
                           </>
                         ) : (
                           <span className="text-muted-foreground">—</span>
@@ -130,10 +137,11 @@ export default function PcsPage() {
                         {live.length === 0 ? (
                           <span className="text-muted-foreground">none</span>
                         ) : (
-                          <span title={live.map((a) => a.employeeName || a.employeeId).join(', ')}>
-                            {live.length} · {live.map((a) => a.employeeName || a.employeeId).slice(0, 2).join(', ')}
-                            {live.length > 2 ? '…' : ''}
-                          </span>
+                          <div className="flex max-w-[380px] flex-wrap gap-1.5">
+                            {live.map((a) => (
+                              <RestrictionsChip key={a.employeeId} machine={m} assignment={a} onChanged={() => load(true)} />
+                            ))}
+                          </div>
                         )}
                       </td>
                       <td className="px-4 py-3 text-xs">{m.clientVersion || '—'}</td>

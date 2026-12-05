@@ -26,7 +26,11 @@ public sealed class EnforceWorker : BackgroundService
     private string? _lastAppLockdownState;
     private DateTimeOffset _lastAppLockdownWarn = DateTimeOffset.MinValue;
     private DateTimeOffset _nextAppSweepDue = DateTimeOffset.MinValue;
-    private bool _lastAdminConsole;
+    private string? _lastConsolePause;
+    // Pause reason for the person at the screen (ConsolePause), fixed for one enforce pass.
+    private string? _passPause;
+    // First pass after a pause ended: blockers come back on — not a new "blocked" event (no alerts).
+    private bool _quietReapply;
     private string _lastAppSweepAllowFp = "\0";
     private string? _lastDeleteBlockState;
     private string? _lastFileTransferState;
@@ -261,7 +265,10 @@ public sealed class EnforceWorker : BackgroundService
             EnforceStatus.Shared.FinishApply();
             if (version > 0 && EnforceStatus.Shared.IsEnforcing)
             {
-                _ = PolicyAckClient.TryAckAsync(_cfg, version, hash, "verified", "enforcing", ct);
+                // Paused for the person at the screen (administrator / restrictions removed on the web):
+                // say so (the ack detail is free text).
+                var ackDetail = _passPause is { } pr ? "paused:" + pr : "enforcing";
+                _ = PolicyAckClient.TryAckAsync(_cfg, version, hash, "verified", ackDetail, ct);
             }
             else if (version > 0 && armed)
             {
@@ -285,14 +292,20 @@ public sealed class EnforceWorker : BackgroundService
         // "USB storage blocking" in Settings → Runtime Policies is the switch: on = USB mass storage is
         // blocked on every PC. Before, it also needed a separate USB DLP rule, so the switch alone did
         // nothing (PC reported usb "off / no_usb_rule"). A USB rule / port-control "block" still blocks too.
+        // Administrator at the screen, or restrictions removed on the web for the employee at the
+        // screen (TrackingStop): no restrictions (ConsolePause; the administrator wins).
         AdminConsole.Refresh();
-        var adminConsole = AdminConsole.Active;
-        if (_lastAdminConsole && !adminConsole)
+        TrackingStop.Refresh();
+        var pauseReason = ConsolePause.Reason;
+        var consolePaused = pauseReason != null;
+        _passPause = pauseReason;
+        if (_lastConsolePause != null && !consolePaused)
         {
-            // The administrator left and a standard user (or nobody) is at the screen: re-apply
-            // EVERY DLP policy now, ignoring the "already applied" shortcuts.
+            // The administrator / unrestricted employee left and a standard user (or nobody) is at
+            // the screen: re-apply EVERY DLP policy now, ignoring the "already applied" shortcuts.
             _logger.LogWarning("Standard user at the screen — re-applying every DLP policy (forced)");
-            await _store.AuditAsync("admin_console_off", "forced re-apply of every policy", ct);
+            await _store.AuditAsync(_lastConsolePause == "admin_console" ? "admin_console_off" : "tracking_stopped_off",
+                "forced re-apply of every policy", ct);
             _lastVersion = -1;
             _lastUsbBlock = null;
             _lastWebFingerprint = "\0";
@@ -302,14 +315,16 @@ public sealed class EnforceWorker : BackgroundService
             LockdownNetworkEnforcer.ForgetApplied();
             AppAllowEnforcer.ForgetApplied();
             DeleteBlockAclEnforcer.ForgetApplied();
+            _quietReapply = true;
         }
-        else if (!_lastAdminConsole && adminConsole)
+        else if (consolePaused && pauseReason != _lastConsolePause)
         {
-            await _store.AuditAsync("admin_console_on", "administrator at the screen: " + AdminConsole.Who, ct);
+            await _store.AuditAsync(pauseReason == "admin_console" ? "admin_console_on" : "tracking_stopped_on",
+                "at the screen: " + ConsolePause.Who, ct);
         }
-        _lastAdminConsole = adminConsole;
-        var wantUsbBlock = _cfg.UsbBlock && !adminConsole;
-        var wantDomains = _cfg.WebBlock && !adminConsole
+        _lastConsolePause = pauseReason;
+        var wantUsbBlock = _cfg.UsbBlock && !consolePaused;
+        var wantDomains = _cfg.WebBlock && !consolePaused
             ? PolicyBundleParser.ActiveWebBlockDomains(bundle, now)
             : Array.Empty<string>();
         var webFp = PolicyBundleParser.WebBlockFingerprint(wantDomains);
@@ -335,26 +350,56 @@ public sealed class EnforceWorker : BackgroundService
 
         _drives.SetUsbBlocked(wantUsbBlock);
 
-        // File transfer first: a few registry values, independent of every other layer. After the
-        // slow layers (lockdown clear = hundreds of firewall rules), a failure there would also
-        // skip it for the whole pass — an administrator then kept the download/upload block.
-        await ApplyFileTransferAsync(bundle, version, ct);
-        await ApplyUsbAsync(bundle, version, wantUsbBlock, ct);
-        // Lockdown (allow-world) first; explicit web-block domains below still apply inside it.
-        await ApplyLockdownAsync(bundle, ct);
-        // Phase 2 optional WFP app-aware (parked unless ALPHA_DLP_WFP_APP_AWARE=true + driver).
+        try
+        {
+            if (consolePaused)
+            {
+                // Paused: clear the quick layers first. The firewall clear (hundreds of rules, often
+                // over 30 s) runs last — the watcher already set outbound Allow, and apps, USB and
+                // downloads must not wait for it. The session guard is never paused.
+                await ApplyFileTransferAsync(bundle, version, ct);
+                await ApplyUsbAsync(bundle, version, wantUsbBlock, ct);
+                await ApplyAppLockdownAsync(bundle, ct);
+                await ApplyDeleteBlockAsync(bundle, ct);
+                await ApplyStartupAppsAsync(bundle, ct);
+                await ApplyPortControlAsync(bundle, version, ct);
+                await ApplyWebAsync(bundle, version, wantDomains, webFp, ct);
+                await ApplyLockdownAsync(bundle, ct);
+                await AuditWfpAsync(ct);
+                await ApplySessionGuardAsync(ct);
+                return;
+            }
+
+            // File transfer first: a few registry values, independent of every other layer. After the
+            // slow layers (lockdown clear = hundreds of firewall rules), a failure there would also
+            // skip it for the whole pass — an administrator then kept the download/upload block.
+            await ApplyFileTransferAsync(bundle, version, ct);
+            await ApplyUsbAsync(bundle, version, wantUsbBlock, ct);
+            // Lockdown (allow-world) first; explicit web-block domains below still apply inside it.
+            await ApplyLockdownAsync(bundle, ct);
+            // Phase 2 optional WFP app-aware (parked unless ALPHA_DLP_WFP_APP_AWARE=true + driver).
+            await AuditWfpAsync(ct);
+            await ApplyAppLockdownAsync(bundle, ct);
+            await ApplyDeleteBlockAsync(bundle, ct);
+            await ApplyStartupAppsAsync(bundle, ct);
+            await ApplySessionGuardAsync(ct);
+            await ApplyWebAsync(bundle, version, wantDomains, webFp, ct);
+            await ApplyPortControlAsync(bundle, version, ct);
+        }
+        finally
+        {
+            _quietReapply = false;
+        }
+    }
+
+    private async Task AuditWfpAsync(CancellationToken ct)
+    {
         var wfp = WfpAppAwareEnforcer.Apply();
         if (wfp.Detail.Contains("wfp_driver", StringComparison.OrdinalIgnoreCase)
             || WfpAppAwareEnforcer.Enabled)
         {
             await _store.AuditAsync("wfp_status", wfp.Detail, ct);
         }
-        await ApplyAppLockdownAsync(bundle, ct);
-        await ApplyDeleteBlockAsync(bundle, ct);
-        await ApplyStartupAppsAsync(bundle, ct);
-        await ApplySessionGuardAsync(ct);
-        await ApplyWebAsync(bundle, version, wantDomains, webFp, ct);
-        await ApplyPortControlAsync(bundle, version, ct);
     }
 
     /// <summary>
@@ -369,7 +414,7 @@ public sealed class EnforceWorker : BackgroundService
         if (!OperatingSystem.IsWindows())
             return;
 
-        var portOn = _cfg.PortBlock && !AdminConsole.Active;
+        var portOn = _cfg.PortBlock && _passPause == null;
         var instances = portOn ? PolicyBundleParser.BlockedInstances(bundle) : Array.Empty<string>();
         var classes = portOn ? PolicyBundleParser.BlockedClasses(bundle) : Array.Empty<string>();
         var allows = portOn ? PolicyBundleParser.AllowedInstances(bundle) : Array.Empty<string>();
@@ -453,7 +498,7 @@ public sealed class EnforceWorker : BackgroundService
                 instances.Count, classes.Count, result.Changed, result.Detail);
         }
 
-        if (result.Changed && fp != _lastPortFingerprint)
+        if (result.Changed && fp != _lastPortFingerprint && !_quietReapply)
         {
             await _store.EnqueueAlertAsync(
                 Guid.NewGuid().ToString(), null, version, "device_control", "high", "blocked",
@@ -488,9 +533,9 @@ public sealed class EnforceWorker : BackgroundService
 
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         // Fail-closed: apply whenever the local switch is on and not paused — no DeviceAuth gate.
         var active = _cfg.FileTransferBlock && !paused;
         var downloadRule = PolicyBundleParser.BlockingRule(bundle, "file_download");
@@ -500,7 +545,7 @@ public sealed class EnforceWorker : BackgroundService
         var wantDownload = active && (_cfg.DownloadBlock ?? downloadRule is not null);
         var wantUpload = active && (_cfg.UploadBlock ?? uploadRule is not null);
         var state = !_cfg.FileTransferBlock ? "disabled_local"
-            : paused ? (adminConsole ? "admin_console" : "paused")
+            : paused ? (consolePause ?? "paused")
             : $"dl={(wantDownload ? 1 : 0)},ul={(wantUpload ? 1 : 0)}";
 
         var result = await Task.Run(() => FileTransferEnforcer.Apply(wantDownload, wantUpload), ct);
@@ -592,11 +637,11 @@ public sealed class EnforceWorker : BackgroundService
             return;
 
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         var active = _cfg.StartupBlock && !paused;
-        var state = !_cfg.StartupBlock ? "disabled_local" : paused ? (adminConsole ? "admin_console" : "paused") : "on";
+        var state = !_cfg.StartupBlock ? "disabled_local" : paused ? (consolePause ?? "paused") : "on";
 
         var result = active
             ? await Task.Run(() => StartupAppEnforcer.Apply(bundle.AllowApps), ct)
@@ -632,23 +677,23 @@ public sealed class EnforceWorker : BackgroundService
 
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         var want = _cfg.DeleteBlock && !paused && bundle.LockdownEnabled;
 
         if (!want)
         {
             var clear = await Task.Run(DeleteBlockAclEnforcer.Clear, ct);
-            var state = !_cfg.DeleteBlock ? "disabled_local" : paused ? (adminConsole ? "admin_console" : "paused") : "lockdown_off";
-            if (clear.Changed || _lastDeleteBlockState is not (null or "off" or "paused" or "admin_console" or "disabled_local" or "lockdown_off"))
+            var state = !_cfg.DeleteBlock ? "disabled_local" : paused ? (consolePause ?? "paused") : "lockdown_off";
+            if (clear.Changed || _lastDeleteBlockState is not (null or "off" or "paused" or "admin_console" or "tracking_stopped" or "disabled_local" or "lockdown_off"))
             {
                 await _store.AuditAsync("delete_block_clear", $"state={state} detail={clear.Detail}", ct);
                 _logger.LogInformation("Delete-block ACLs CLEARED (state={State}, detail={Detail})", state, clear.Detail);
             }
             if (clear.Applied)
                 _lastDeleteBlockState = state;
-            Report("delete", state is "disabled_local" or "lockdown_off" or "admin_console" ? "off" : "failed", state);
+            Report("delete", ConsolePause.IsIntentionalOff(state) ? "off" : "failed", state);
             return;
         }
 
@@ -691,16 +736,16 @@ public sealed class EnforceWorker : BackgroundService
 
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         var want = _cfg.AppBlock && !paused && bundle.LockdownEnabled;
 
         string? blockedOpen = null;
         if (!want)
         {
             var openReason = !_cfg.AppBlock ? "disabled_local"
-                : paused ? (adminConsole ? "admin_console" : "paused")
+                : paused ? (consolePause ?? "paused")
                 : "lockdown_off";
             if (!ProductionFailClosed.AllowFailOpen(openReason, out var openDetail))
             {
@@ -716,7 +761,7 @@ public sealed class EnforceWorker : BackgroundService
                 if (openDetail.StartsWith("recovery:", StringComparison.Ordinal))
                     await _store.AuditAsync("recovery_bypass", openDetail, ct);
                 var clear = await Task.Run(AppAllowEnforcer.Clear, ct);
-                if (clear.Changed || _lastAppLockdownState is not (null or "off" or "paused" or "admin_console" or "disabled_local" or "lockdown_off"))
+                if (clear.Changed || _lastAppLockdownState is not (null or "off" or "paused" or "admin_console" or "tracking_stopped" or "disabled_local" or "lockdown_off"))
                 {
                     await _store.AuditAsync("app_lockdown_clear", $"state={openReason} detail={clear.Detail}", ct);
                     _logger.LogInformation("AppLocker CLEARED (state={State}, detail={Detail})", openReason, clear.Detail);
@@ -724,7 +769,7 @@ public sealed class EnforceWorker : BackgroundService
                 if (clear.Applied)
                     _lastAppLockdownState = openReason;
                 EnforceStatus.Shared.SetWatch(false, Array.Empty<AllowAppEntry>());
-                Report("applocker", openReason is "disabled_local" or "lockdown_off" or "admin_console" ? "off" : "failed", openReason);
+                Report("applocker", ConsolePause.IsIntentionalOff(openReason) ? "off" : "failed", openReason);
                 return;
             }
         }
@@ -849,22 +894,22 @@ public sealed class EnforceWorker : BackgroundService
     {
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         // Camera attendance gate: until a CCTV camera has seen the employee at the keyboard in
         // the current shift, only the server is reachable. Once seen, only the allowlist is.
         // With the gate on, lockdown off / admin pause never open the full internet (there is
         // no manual unlock — only a camera detection opens it, and only to the allowlist).
         var cameraGateOn = OperatingSystem.IsWindows() && _cfg.CameraGate;
         var cameraGateClosed = cameraGateOn && CameraGateState.IsClosed(_cfg);
-        var want = CameraGateState.WantLockdown(cameraGateOn && !adminConsole, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
+        var want = CameraGateState.WantLockdown(cameraGateOn && consolePause == null, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
 
         string? blockedOpen = null;
         if (!want)
         {
             var openReason = !_cfg.NetworkLockdown ? "disabled_local"
-                : paused ? (adminConsole ? "admin_console" : "paused")
+                : paused ? (consolePause ?? "paused")
                 : "lockdown_off";
             if (!ProductionFailClosed.AllowFailOpen(openReason, out var openDetail))
             {
@@ -880,7 +925,7 @@ public sealed class EnforceWorker : BackgroundService
                 if (openDetail.StartsWith("recovery:", StringComparison.Ordinal))
                     await _store.AuditAsync("recovery_bypass", openDetail, ct);
                 var clear = await Task.Run(LockdownNetworkEnforcer.Clear, ct);
-                if (clear.Changed || _lastLockdownState is not (null or "off" or "paused" or "admin_console" or "disabled_local" or "lockdown_off"))
+                if (clear.Changed || _lastLockdownState is not (null or "off" or "paused" or "admin_console" or "tracking_stopped" or "disabled_local" or "lockdown_off"))
                 {
                     await _store.AuditAsync("lockdown_clear", $"state={openReason} detail={clear.Detail}", ct);
                     _logger.LogInformation("Lockdown filters CLEARED (state={State}, detail={Detail})", openReason, clear.Detail);
@@ -888,7 +933,7 @@ public sealed class EnforceWorker : BackgroundService
                 if (!clear.Detail.StartsWith("lock_clear_failed", StringComparison.Ordinal))
                     _lastLockdownState = openReason;
                 _lockdownOverflowAudited = false;
-                var code = openReason is "disabled_local" or "lockdown_off" or "admin_console" ? "off" : "failed";
+                var code = ConsolePause.IsIntentionalOff(openReason) ? "off" : "failed";
                 Report("network", code, openReason);
                 Report("dns", code, openReason);
                 return;
@@ -1070,7 +1115,7 @@ public sealed class EnforceWorker : BackgroundService
             "USBSTOR {State} (changed={Changed}, detail={Detail})",
             wantUsbBlock ? "BLOCK" : "ALLOW", result.Changed, result.Detail);
 
-        if (result.Changed && wantUsbBlock)
+        if (result.Changed && wantUsbBlock && !_quietReapply)
         {
             var rule = PolicyBundleParser.FirstUsbBlockRule(bundle);
             await _store.EnqueueAlertAsync(
@@ -1100,14 +1145,14 @@ public sealed class EnforceWorker : BackgroundService
     {
         _cfg.RefreshCredentials();
         var pausedUntil = await _store.GetLockdownPausedUntilAsync(ct);
-        // Administrator at the screen = no restrictions (see AdminConsole).
-        var adminConsole = AdminConsole.Active;
-        var paused = adminConsole || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
+        // Administrator at the screen / restrictions removed for the employee there = no restrictions (see ConsolePause).
+        var consolePause = _passPause;
+        var paused = consolePause != null || (pausedUntil is { } p && p > DateTimeOffset.UtcNow);
         // DeviceAuth is not required — fail-closed with network lockdown.
         var lockdownOn = CameraGateState.WantLockdown(
-            OperatingSystem.IsWindows() && _cfg.CameraGate && !adminConsole, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
+            OperatingSystem.IsWindows() && _cfg.CameraGate && consolePause == null, _cfg.NetworkLockdown, paused, bundle.LockdownEnabled);
         if (!lockdownOn && !ProductionFailClosed.AllowFailOpen(
-                !_cfg.NetworkLockdown ? "disabled_local" : paused ? (adminConsole ? "admin_console" : "paused") : "lockdown_off",
+                !_cfg.NetworkLockdown ? "disabled_local" : paused ? (consolePause ?? "paused") : "lockdown_off",
                 out _))
         {
             lockdownOn = true;
@@ -1235,7 +1280,7 @@ public sealed class EnforceWorker : BackgroundService
             DomainBlockEnforcer.CurrentGeneration,
             result.Detail);
 
-        if (result.Changed && wantDomains.Count > 0)
+        if (result.Changed && wantDomains.Count > 0 && !_quietReapply)
         {
             var rule = PolicyBundleParser.FirstWebBlockRule(bundle, DateTimeOffset.UtcNow);
             await _store.EnqueueAlertAsync(

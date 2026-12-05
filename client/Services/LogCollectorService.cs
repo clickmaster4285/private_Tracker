@@ -59,6 +59,8 @@ public class LogCollectorService : BackgroundService
     private string? _currentEmployeeName;
     private string? _currentToken;
     private bool _trackingEnabled;
+    // Restrictions removed on the web for this Windows account (client.Core.TrackingStop): paused.
+    private bool _pausedForTrackingStop;
     private readonly object _trackingLock = new();
     // Serializes on-demand inventory rescans (GUI Rescan button vs InstalledSoftwareWatcher)
     // so two full OS walks never overlap.
@@ -191,7 +193,7 @@ public class LogCollectorService : BackgroundService
     /// Hold the policy screen, then open face verify. Tracking is already started;
     /// this does not block the collector loop.
     /// </summary>
-    private async Task ShowPolicyGateThenFaceAsync(CancellationToken ct)
+    internal async Task ShowPolicyGateThenFaceAsync(CancellationToken ct)
     {
         try
         {
@@ -258,6 +260,38 @@ public class LogCollectorService : BackgroundService
             {
                 _logger.LogDebug(ex, "Failed to set Windows execution state");
             }
+        }
+    }
+
+    /// <summary>
+    /// Restrictions removed on the web (client.Core.TrackingStop): close every open session this collector
+    /// owns (with its items) at once, so nothing keeps counting. Browser sessions are closed by the browser
+    /// tracker itself. After the restrictions are back, fresh sessions open.
+    /// </summary>
+    private async Task PauseForTrackingStopAsync(CancellationToken ct)
+    {
+        _logger.LogWarning("Restrictions removed by an administrator — nothing is recorded until they are back");
+        try
+        {
+            await FlushSessionFocusAsync(ct);
+            var open = await _store.GetAllOpenSessionRecordsAsync(ct);
+            var now = DateTime.UtcNow;
+            var close = open
+                .Where(r => !_config.BrowserTrackingEnabled
+                    || !(_browserRegistry.IsBrowser(AppProcessClassifier.ExtractBaseProcessName(r.ProcessName))
+                         || r.ItemType == "browser_tab"))
+                .Select(r => new AppSession { Id = r.AppSessionId, ProcessName = string.Empty, EndedAt = now })
+                .ToList();
+            if (close.Count > 0)
+                await _store.CloseSessionsAndAppItemsAsync(close, now, ct);
+            _previousSessionKeys.Clear();
+            _sessionRootItems.Clear();
+            _sessionFocusSeconds.Clear();
+            _contextCooldown.Clear();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Closing the open sessions for the restrictions pause failed");
         }
     }
 
@@ -404,9 +438,11 @@ public class LogCollectorService : BackgroundService
 
         var interval = TimeSpan.FromSeconds(Math.Max(5, _config.CollectIntervalSec));
 
-        // Collect hardware and network info immediately on startup
-        await CollectDeviceHardwareAsync(stoppingToken);
-        await CollectNetworkInfoAsync(stoppingToken);
+        // Collect hardware and network info immediately on startup (not while the restrictions are
+        // removed on the web — nothing is recorded then; TrackingStopWatcher collects on re-add).
+        var startStopped = client.Core.TrackingStop.Stopped;
+        if (!startStopped) await CollectDeviceHardwareAsync(stoppingToken);
+        if (!startStopped) await CollectNetworkInfoAsync(stoppingToken);
 
         // Collect the installed app/package inventory immediately too — otherwise a fresh
         // DB shows empty installed_* tables for the first ~15 minutes (the periodic scan
@@ -414,7 +450,7 @@ public class LogCollectorService : BackgroundService
         // Windows DBs did, which read as "the tables are missing".
         try
         {
-            await CollectInstalledApplicationsAsync(stoppingToken);
+            if (!startStopped) await CollectInstalledApplicationsAsync(stoppingToken);
         }
         catch (Exception ex)
         {
@@ -431,6 +467,29 @@ public class LogCollectorService : BackgroundService
                         UpdatePriority.ShouldYield || FaceVerifyYield.ShouldYield ? 10_000 : 5000,
                         stoppingToken);
                     continue;
+                }
+
+                // Restrictions removed on the web for this Windows account: record nothing — close the
+                // open sessions once, then wait until an administrator re-adds them (or their time ends).
+                if (client.Core.TrackingStop.Stopped)
+                {
+                    if (!_pausedForTrackingStop)
+                    {
+                        _pausedForTrackingStop = true;
+                        await PauseForTrackingStopAsync(stoppingToken);
+                    }
+                    await Task.Delay(5000, stoppingToken);
+                    continue;
+                }
+                if (_pausedForTrackingStop)
+                {
+                    _pausedForTrackingStop = false;
+                    _logger.LogWarning("Restrictions are back on — tracking resumes");
+                    if (_trackingEnabled)
+                    {
+                        _ = _eventRecorder.RecordAsync(SessionEventTypes.TrackerLogin);
+                        _attendanceAggregator.RequestImmediateAggregation();
+                    }
                 }
 
                 if (!_trackingEnabled)
@@ -1959,6 +2018,7 @@ public class LogCollectorService : BackgroundService
     /// </summary>
     public async Task RecollectAfterLoginAsync(CancellationToken ct = default)
     {
+        if (client.Core.TrackingStop.Stopped) return; // restrictions removed on the web: nothing recorded
         try
         {
             _lastHardwareFingerprint = null;
@@ -1985,6 +2045,7 @@ public class LogCollectorService : BackgroundService
     /// </summary>
     public async Task RescanInventoryAsync(CancellationToken ct = default)
     {
+        if (client.Core.TrackingStop.Stopped) return; // restrictions removed on the web: nothing recorded
         // Serialize with the background watcher: if an event-driven rescan is already
         // running, wait for it rather than stacking a second full OS walk.
         await _inventoryScanGate.WaitAsync(ct);

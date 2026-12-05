@@ -36,6 +36,12 @@ public sealed class DownloadBlockAlertWatcher : BackgroundService
         try { await Task.Delay(TimeSpan.FromSeconds(20), ct); } catch (OperationCanceledException) { return; }
         while (!ct.IsCancellationRequested)
         {
+            // Restrictions removed on the web for this Windows account: no alerts from this session.
+            if (client.Core.TrackingStop.Stopped)
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
             foreach (var (browser, db) in HistoryFiles())
             {
                 try { await CheckAsync(browser, db); }

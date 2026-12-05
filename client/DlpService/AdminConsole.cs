@@ -17,47 +17,54 @@ namespace AlphaAITracker.Service;
 /// </summary>
 internal static class AdminConsole
 {
+    /// <summary>The user signed in at the console (PC\user + SID; empty = nobody / unknown).</summary>
+    internal sealed record ConsoleIdentity(string Who, string Sid);
+
     private static volatile bool _active;
-    private static string _who = "";
+    private static volatile ConsoleIdentity _console = new("", "");
 
     /// <summary>An administrator is the user at the console right now (last check).</summary>
     internal static bool Active => _active;
 
-    internal static string Who => _who;
+    internal static string Who => _console.Who;
+
+    /// <summary>The console user of the last check (also used by <see cref="TrackingStop.Refresh"/>).</summary>
+    internal static ConsoleIdentity Console => _console;
 
     /// <summary>Re-checks the console user. Returns true when the answer changed.</summary>
     internal static bool Refresh()
     {
-        var (admin, who) = Check();
+        var (admin, who, sid) = Check();
         var changed = admin != _active;
         _active = admin;
-        _who = who;
+        _console = new ConsoleIdentity(who, sid);
         return changed;
     }
 
-    private static (bool Admin, string Who) Check()
+    private static (bool Admin, string Who, string Sid) Check()
     {
-        if (!OperatingSystem.IsWindows()) return (false, "");
+        if (!OperatingSystem.IsWindows()) return (false, "", "");
         try
         {
             var session = WTSGetActiveConsoleSessionId();
-            if (session == 0xFFFFFFFF || session == 0) return (false, "");
-            if (!WTSQueryUserToken(session, out var tok)) return (false, ""); // nobody signed in
+            if (session == 0xFFFFFFFF || session == 0) return (false, "", "");
+            if (!WTSQueryUserToken(session, out var tok)) return (false, "", ""); // nobody signed in
             try
             {
                 using var id = new WindowsIdentity(tok);
                 var who = id.Name ?? "";
+                var sid = id.User?.Value ?? "";
                 // UAC-split token = an administrator (Full = 2, Limited = 3).
                 if (GetTokenInformation(tok, 18 /* TokenElevationType */, out var type, 4, out _) &&
                     (type == 2 || type == 3))
-                    return (true, who);
-                return (new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator), who);
+                    return (true, who, sid);
+                return (new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator), who, sid);
             }
             finally { CloseHandle(tok); }
         }
         catch
         {
-            return (false, ""); // unknown → keep blocking
+            return (false, "", ""); // unknown → keep blocking
         }
     }
 
@@ -74,10 +81,17 @@ internal static class AdminConsole
     private static extern bool CloseHandle(IntPtr handle);
 }
 
-/// <summary>Checks the console user every 2 s; a change wakes the enforce loop at once.</summary>
+/// <summary>
+/// Checks the console user every 2 s (and at once when the web changed the "Remove restrictions" list);
+/// a change of the pause reason (<see cref="ConsolePause"/>: administrator / restrictions removed for the
+/// employee at the screen / none) wakes the enforce loop at once. Keeps its own last reason, so a
+/// Refresh() by another worker can never swallow a change.
+/// </summary>
 public sealed class AdminConsoleWatcher : BackgroundService
 {
     private readonly ILogger<AdminConsoleWatcher> _log;
+    private string? _lastReason;
+    private string? _lastInForce;
 
     public AdminConsoleWatcher(ILogger<AdminConsoleWatcher> log) => _log = log;
 
@@ -88,25 +102,41 @@ public sealed class AdminConsoleWatcher : BackgroundService
         {
             try
             {
-                if (AdminConsole.Refresh())
+                AdminConsole.Refresh();
+                TrackingStop.Refresh();
+
+                // Removals in force changed (new list from the web, or a timed removal ended — also
+                // offline): that account's sign-in hours follow at once.
+                var inForce = string.Join(",", TrackingStop.InForceEmployeeIds(TrackingStop.Accounts, DateTimeOffset.UtcNow));
+                if (inForce != _lastInForce)
                 {
-                    if (AdminConsole.Active)
+                    if (_lastInForce != null)
+                        _log.LogWarning("Restrictions removed (web) now in force for: {List}", inForce.Length == 0 ? "nobody" : inForce);
+                    _lastInForce = inForce;
+                    DlpSignals.RequestLogonHours();
+                }
+
+                var reason = ConsolePause.Reason;
+                if (reason != _lastReason)
+                {
+                    if (reason != null)
                     {
-                        _log.LogWarning("Administrator {Who} signed in at the screen — restrictions OFF", AdminConsole.Who);
+                        _log.LogWarning("{Reason}: {Who} at the screen — restrictions OFF", reason, ConsolePause.Who);
                         // Internet first, at once: the full clear (hundreds of firewall rules) takes a
-                        // while, and an administrator must never sit there without a connection.
+                        // while, and nobody without restrictions must sit there without a connection.
                         var r = await Task.Run(LockdownNetworkEnforcer.EnsureOutboundAllowed, ct);
-                        _log.LogWarning("Administrator sign-in: firewall outbound → {Result}", r);
+                        _log.LogWarning("{Reason}: firewall outbound → {Result}", reason, r);
                         // Browser download / upload block next, also at once: the enforce pass
                         // clears it only after the (slow) firewall + AppLocker clear, so a browser
-                        // the administrator opened in the meantime started with the block on.
+                        // opened in the meantime started with the block on.
                         var ft = await Task.Run(FileTransferEnforcer.Clear, ct);
-                        _log.LogWarning("Administrator sign-in: browser download/upload block → {Result}", ft.Detail);
+                        _log.LogWarning("{Reason}: browser download/upload block → {Result}", reason, ft.Detail);
                     }
                     else
                     {
                         _log.LogWarning("Standard user (or nobody) at the screen — every DLP policy forced back ON");
                     }
+                    _lastReason = reason;
                     DlpSignals.RequestEnforce();
                 }
             }
@@ -114,7 +144,8 @@ public sealed class AdminConsoleWatcher : BackgroundService
             {
                 _log.LogDebug(ex, "Admin console check failed");
             }
-            try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { break; }
+            try { await DlpSignals.WaitConsoleCheckAsync(TimeSpan.FromSeconds(2), ct); }
+            catch (OperationCanceledException) { break; }
         }
     }
 }

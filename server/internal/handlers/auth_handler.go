@@ -358,11 +358,28 @@ func (h *AuthHandler) EmployeeLogin(c echo.Context) error {
 			})
 		}
 		if boundTo != "" {
-			return c.JSON(http.StatusConflict, dto.APIError{
-				Code: http.StatusConflict,
-				Message: "This employee is already signed in from Windows account '" + boundTo +
-					"' on this PC. Use that account, or ask an admin to remove the current device first.",
-			})
+			// The PC's assignment on the web decides which Windows account belongs to the
+			// employee. If it names THIS account (e.g. the account was created again with a new
+			// SID after "Forget PC"), the old binding is stale: release it instead of refusing
+			// this account forever (the web no longer has "Remove current device").
+			assigned, released, rerr := h.deviceRepo.ReleaseStaleWindowsBinding(
+				c.Request().Context(), emp.EmployeeID, req.DeviceName, req.WindowsSid)
+			if rerr != nil {
+				return c.JSON(http.StatusInternalServerError, dto.APIError{
+					Code:    http.StatusInternalServerError,
+					Message: "Failed to check Windows account binding",
+					Detail:  rerr.Error(),
+				})
+			}
+			if !assigned {
+				return c.JSON(http.StatusConflict, dto.APIError{
+					Code: http.StatusConflict,
+					Message: "This employee is already signed in from Windows account '" + boundTo +
+						"' on this PC. Use that account, or ask an admin to remove the current device first.",
+				})
+			}
+			c.Logger().Infof("employee-login: %s now uses Windows account %s on %s (assigned on the web); released %d old sign-in(s) of account %s",
+				emp.EmployeeID, req.WindowsSid, req.DeviceName, released, boundTo)
 		}
 	}
 

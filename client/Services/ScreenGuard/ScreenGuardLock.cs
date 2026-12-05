@@ -57,7 +57,10 @@ public static class ScreenGuardLock
         }
     }
 
-    public static bool IsLocked => File.Exists(StatePath);
+    // Not while the restrictions are removed on the web for this Windows account (TrackingStop): the
+    // window closes itself and stays away; lock.json is kept, so the lock is back once they are re-added
+    // (unless an administrator unlocks it first).
+    public static bool IsLocked => File.Exists(StatePath) && !client.Core.TrackingStop.Stopped;
 
     public static void Write(ScreenGuardLockState state)
     {

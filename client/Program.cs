@@ -224,6 +224,15 @@ if (args.Contains("--admin-uninstall"))
     return;
 }
 
+// Desktop wallpaper set on the web: started by the DLP service as the signed-in user right after it
+// changed this account's wallpaper values — repaints the desktop now. Before the VC++ / native
+// checks and the GUI: nothing here may block or prompt.
+if (args.Contains("--wallpaper-apply"))
+{
+    Environment.ExitCode = client.Services.WallpaperApplyCli.Run();
+    return;
+}
+
 var isCliConsoleMode = isProtectedUninstall || isRemoveAccount || isTeardownCleanupElevated
     || args.Contains("--print-config")
     || args.Contains("--encrypt-config");
@@ -419,6 +428,9 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
     try
     {
         EnvLoader.Load();
+        // Restrictions removed on the web for this Windows account: no face lock (TrackingStop).
+        if (client.Core.TrackingStop.Stopped)
+            return;
         client.Core.FaceVerifyYield.Set("soft_lock");
         client.Core.FaceCameraHandoff.Clear(); // a crashed earlier check must not keep the camera away
         // Preload CPU onnxruntime.dll (+ CRT) before any ORT type touch.
@@ -618,6 +630,11 @@ if (!mutexCreated)
 // requests from any future second launch so it can bring our window forward.
 SingleInstanceService.StartServer();
 
+// A lock screen that died (crash / killed together with an older tracker) may have left the
+// taskbar hidden: bring it back. Locks that are still running keep it hidden.
+if (OperatingSystem.IsWindows())
+    client.Services.FaceVerify.TaskbarControl.RestoreIfOrphaned();
+
 // Cold-start protected-uninstall: APPROVE only before DI host (instant fail),
 // unless we already approved during handoff takeover (code is one-time).
 if (isProtectedUninstall && !coldCodeAlreadyApproved)
@@ -771,6 +788,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Sc
 
 // Shift PCs: sign the employee out of Windows the moment their shift ends. See ShiftEndEnforcer.
 builder.Services.AddHostedService<client.Services.ShiftEndEnforcer>();
+// Shift cards on the desktop: ends in 15/5/1 min, extra time given, new shift assigned. See ShiftNoticeService.
+builder.Services.AddHostedService<client.Services.ShiftNoticeService>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.8): AttendanceAggregator rolls up today's
@@ -956,6 +975,11 @@ if (config.PortScanEnabled && !isProtectedUninstall && !isRemoveAccount)
 // Sign-in without a window: the Windows account assigned to an employee on the web.
 if (OperatingSystem.IsWindows() && !isProtectedUninstall && !isRemoveAccount)
     builder.Services.AddHostedService<MachineAutoLoginService>();
+
+// Web "Remove restrictions" for this Windows account: drop live view / show the policy screen and the
+// face check again the moment it changes (collectors pause in their own loops).
+if (OperatingSystem.IsWindows() && !isProtectedUninstall && !isRemoveAccount)
+    builder.Services.AddHostedService<client.Services.TrackingStopWatcher>();
 
 var host = builder.Build();
 

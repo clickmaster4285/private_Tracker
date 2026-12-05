@@ -40,14 +40,14 @@ vendor/
 # ── face_worker (Python) ──────────
 /face_worker/.venv/
 /face_worker/cascades/
-/face_worker/models/
 /face_worker/__pycache__/
 /face_worker/*.pyc
 
-/phone_worker/models/
-/phone_worker/screenguard/models/
+# Every ONNX model lives flat in /models/ (server/models).
 /phone_worker/**/__pycache__/
 /phone_worker/outputs/
 
 # ── Python virtual environments ──────────
 /.venv/
+/models/
+*.onnx

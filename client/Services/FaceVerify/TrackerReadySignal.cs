@@ -92,8 +92,8 @@ public sealed class TrackerReadySignal : BackgroundService
             if (RuntimeFeatureFlags.Webcam(_config) && !_webcam.IsActive) return "the camera";
             if (RuntimeFeatureFlags.ScreenGuard(_config) && RuntimeFeatureFlags.Webcam(_config))
             {
-                if (!client.Services.ScreenGuard.ScreenGuardModelDownloader.AllPresent(_config.ScreenGuardCocoFallback))
-                    return "the phone / person detection models";
+                if (!client.Services.ScreenGuard.ScreenGuardModelDownloader.AllPresent())
+                    return "the phone / watch / earbuds / person detection models";
                 if (!_screenGuard.IsLoaded)
                     return "phone and person detection to start";
             }

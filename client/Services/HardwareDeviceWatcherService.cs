@@ -67,7 +67,9 @@ public class HardwareDeviceWatcherService : BackgroundService
 
             try
             {
-                await ReconcileWindowsAsync(stoppingToken);
+                // Not while the restrictions are removed on the web (nothing recorded; the loop catches up).
+                if (!client.Core.TrackingStop.Stopped)
+                    await ReconcileWindowsAsync(stoppingToken);
             }
             catch (Exception ex)
             {
@@ -79,6 +81,7 @@ public class HardwareDeviceWatcherService : BackgroundService
                 while (!stoppingToken.IsCancellationRequested)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                    if (client.Core.TrackingStop.Stopped) continue; // restrictions removed on the web
                     try
                     {
                         await ReconcileWindowsAsync(stoppingToken);

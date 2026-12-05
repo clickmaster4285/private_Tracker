@@ -73,8 +73,9 @@ public sealed class LiveStreamClient : BackgroundService
             catch (Exception ex) { _logger.LogDebug(ex, "LiveStreamClient: employee lookup failed"); }
 
             // A pending update does NOT stop the live stream (it is light next to the download);
-            // only the install itself restarts the tracker. Soft-lock still parks it.
-            if (client.Core.FaceVerifyYield.ShouldYield)
+            // only the install itself restarts the tracker. Soft-lock still parks it, and so do the
+            // restrictions removed on the web for this Windows account (no live view then).
+            if (client.Core.FaceVerifyYield.ShouldYield || client.Core.TrackingStop.Stopped)
             {
                 _capture.SetStreamActive(false);
                 try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }
@@ -101,6 +102,10 @@ public sealed class LiveStreamClient : BackgroundService
             {
                 break;
             }
+            catch (OperationCanceledException) when (sessionKill.IsCancellationRequested)
+            {
+                _logger.LogInformation("LiveStreamClient session closed on request (DropSession)");
+            }
             catch (Exception ex)
             {
                 _logger.LogWarning(
@@ -118,6 +123,20 @@ public sealed class LiveStreamClient : BackgroundService
             catch (OperationCanceledException) { break; }
             backoffSec = Math.Min(30, backoffSec * 2);
         }
+    }
+
+    /// <summary>
+    /// End the running live-view session now (restrictions removed on the web for this Windows account);
+    /// the loop then waits instead of reconnecting (client.Core.TrackingStop).
+    /// </summary>
+    internal void DropSession(string reason)
+    {
+        lock (_sessionGate)
+        {
+            try { _sessionKill?.Cancel(); } catch (ObjectDisposedException) { /* session already over */ }
+        }
+        _capture.SetStreamActive(false);
+        _logger.LogInformation("LiveStreamClient: dropping the live session ({Reason})", reason);
     }
 
     private async Task RunSessionAsync(EmployeeInfo employee, CancellationToken ct)

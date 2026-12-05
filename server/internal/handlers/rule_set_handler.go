@@ -327,6 +327,18 @@ func (h *RuleSetHandler) Overlay(ctx context.Context, employeeID, machineID stri
 	for k, v := range switches {
 		flags[k] = v
 	}
+	// Wearable detection (watch / earbuds) is org-wide only: carry the org bundle's published values so a
+	// rule set never turns "off" into "on" by omitting them (a missing key means on at the PC).
+	var orgFlags map[string]json.RawMessage
+	if raw, ok := m["clientFlags"]; ok {
+		_ = json.Unmarshal(raw, &orgFlags)
+	}
+	for _, k := range []string{"screenguardWatch", "screenguardEarbuds"} {
+		var v bool
+		if raw, ok := orgFlags[k]; ok && json.Unmarshal(raw, &v) == nil {
+			flags[k] = v
+		}
+	}
 	// Older trackers only know "fileTransferBlock" (+ DLP rules); keep it in step.
 	flags["fileTransferBlock"] = switches["downloadBlock"] || switches["uploadBlock"]
 	var appList []ruleSetApp

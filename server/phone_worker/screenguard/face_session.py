@@ -1,5 +1,6 @@
-"""Primary Face ID (YuNet + SFace) and Presence/Absence Session Tracking."""
+"""Hardened Primary Face ID (YuNet + SFace, P01), Hysteresis StreakGate, & Multi-Type SessionTracker."""
 
+from collections import Counter
 import csv
 import json
 from datetime import datetime
@@ -11,12 +12,41 @@ import numpy as np
 from .geometry import box_iou_xyxy, fmt_hms
 
 
+class StreakGate:
+    """Hysteresis streak counter (on_frames consecutive hits to trigger, off_frames misses to clear)."""
+
+    def __init__(self, on_frames: int = 3, off_frames: int = 3):
+        self.on_frames = max(1, int(on_frames))
+        self.off_frames = max(1, int(off_frames))
+        self.pos = 0
+        self.neg = 0
+        self.active = False
+
+    def reset(self) -> None:
+        self.pos = 0
+        self.neg = 0
+        self.active = False
+
+    def update(self, hit: bool) -> bool:
+        if hit:
+            self.pos += 1
+            self.neg = 0
+            if self.pos >= self.on_frames:
+                self.active = True
+        else:
+            self.neg += 1
+            self.pos = 0
+            if self.neg >= self.off_frames:
+                self.active = False
+        return self.active
+
+
 class FaceIdentityDetector:
-    """OpenCV YuNet face + 5-landmark detector paired with SFace 128-D recognizer."""
+    """OpenCV YuNet face + 5-landmark detector paired with SFace 128-D recognizer (constant input size)."""
 
     def __init__(self, yunet_path: str, sface_path: str, input_size: Tuple[int, int] = (640, 360), score_thresh: float = 0.60):
         self.input_size = (int(input_size[0]), int(input_size[1]))
-        self.detector = cv2.FaceDetectorYN_create(str(yunet_path), "", self.input_size, float(score_thresh), 0.3, 5000)
+        self.detector = cv2.FaceDetectorYN_create(str(yunet_path), "", self.input_size, float(score_thresh), 0.30, 5000)
         self.recognizer = cv2.FaceRecognizerSF_create(str(sface_path), "")
         dummy = np.zeros((self.input_size[1], self.input_size[0], 3), dtype=np.uint8)
         self.detector.detect(dummy)
@@ -53,7 +83,7 @@ class FaceIdentityDetector:
 
 
 class PrimaryFaceTracker:
-    """Locks one primary operator ID (P01) via SFace identity, never promotes others, and resumes P01 on match."""
+    """Locks one primary operator ID (P01) via SFace identity with multi-person swap resistance."""
 
     def __init__(
         self,
@@ -61,7 +91,7 @@ class PrimaryFaceTracker:
         primary_pid: str = "P01",
         primary_min_h_frac: float = 0.14,
         max_miss: int = 3,
-        reid_thresh: float = 0.34,
+        reid_thresh: float = 0.38,
         embed_interval: int = 3,
         max_prototypes: int = 6,
     ):
@@ -81,6 +111,7 @@ class PrimaryFaceTracker:
         self.miss = 0
         self.age = 0
         self.front_s = 0.0
+        self.pending_reid_hits = 0
 
     def _max_sim(self, emb: Optional[np.ndarray]) -> float:
         if emb is None or not self.prototypes:
@@ -112,6 +143,7 @@ class PrimaryFaceTracker:
             })
 
         if not items:
+            self.pending_reid_hits = 0
             if self.active_box is not None:
                 self.miss += 1
                 if self.miss > self.max_miss:
@@ -128,26 +160,33 @@ class PrimaryFaceTracker:
                     self.prototypes = [emb]
                     self.active_box = chosen["box"]
                     self.miss, self.age = 0, 1
+                    self.pending_reid_hits = 0
                     self.front_s += dt_s
                     chosen.update({"pid": self.primary_pid, "front_s": self.front_s, "is_primary": True, "sim": 1.0})
             return items
 
         matched = None
         if self.active_box is not None:
+            active_h = max(1.0, float(self.active_box[3] - self.active_box[1]))
             best_iou = 0.25
             for it in items:
+                cand_h = max(1.0, float(it["box"][3] - it["box"][1]))
+                if it["h_frac"] < self.primary_min_h_frac * 0.75:
+                    continue
+                if min(active_h, cand_h) / max(active_h, cand_h) < 0.60:
+                    continue
                 iou = box_iou_xyxy(self.active_box, it["box"])
                 if iou >= best_iou:
                     best_iou = iou
                     matched = it
-            if matched is not None and (best_iou < 0.45 or (self.age + 1) % self.embed_interval == 0):
+            if matched is not None and (len(items) > 1 or best_iou < 0.45 or (self.age + 1) % self.embed_interval == 0):
                 emb = self.id_model.embed(raw_frame_bgr, matched["row"])
                 sim = self._max_sim(emb)
                 matched["sim"] = sim
-                if emb is not None and sim < (self.reid_thresh - 0.04):
+                if emb is not None and sim < (self.reid_thresh - 0.02):
                     matched = None
                     self.active_box = None
-                elif emb is not None:
+                elif emb is not None and sim >= 0.48 and (len(items) == 1 or best_iou >= 0.50):
                     self._update_prototypes(emb, sim)
 
         if matched is None:
@@ -158,7 +197,7 @@ class PrimaryFaceTracker:
             if self.active_box is None:
                 best_cand, best_sim = None, self.reid_thresh
                 for it in items:
-                    if it["h_frac"] < self.primary_min_h_frac * 0.65:
+                    if it["h_frac"] < self.primary_min_h_frac * 0.80 or it["conf"] < 0.70:
                         continue
                     emb = self.id_model.embed(raw_frame_bgr, it["row"])
                     sim = self._max_sim(emb)
@@ -166,10 +205,19 @@ class PrimaryFaceTracker:
                     if sim >= best_sim:
                         best_sim, best_cand = sim, it
                 if best_cand is not None:
-                    matched = best_cand
-                    matched["sim"] = best_sim
+                    if best_sim >= 0.48:
+                        matched = best_cand
+                        matched["sim"] = best_sim
+                    else:
+                        self.pending_reid_hits += 1
+                        if self.pending_reid_hits >= 2:
+                            matched = best_cand
+                            matched["sim"] = best_sim
+                else:
+                    self.pending_reid_hits = 0
 
         if matched is not None:
+            self.pending_reid_hits = 0
             self.active_box = matched["box"]
             self.miss = 0
             self.age += 1
@@ -179,10 +227,17 @@ class PrimaryFaceTracker:
 
 
 class SessionTracker:
-    """Manages PRESENT vs ABSENT session segments, event stream JSONL, alert logs & summary export."""
+    """Manages PRESENT vs ABSENT intervals, JSONL event stream, multi-type alerts_log.csv, & summary export."""
 
-    def __init__(self, session_dir: Path, absent_grace_s: float = 1.5, on_event: Optional[Callable[[Dict[str, Any]], None]] = None):
+    def __init__(
+        self,
+        session_dir: Path,
+        stage1_model_name: str = "detector_model.onnx",
+        absent_grace_s: float = 1.5,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
         self.session_dir = Path(session_dir)
+        self.stage1_model_name = stage1_model_name
         self.alerts_dir = self.session_dir / "alerts"
         self.clips_dir = self.session_dir / "clips"
         self.alerts_dir.mkdir(parents=True, exist_ok=True)
@@ -201,7 +256,7 @@ class SessionTracker:
         self.seg_dur_s = 0.0
         self.segments: List[Dict[str, Any]] = []
         self.alerts: List[Dict[str, Any]] = []
-        self._emit_event("SESSION_START", {"session_dir": str(self.session_dir)})
+        self._emit_event("SESSION_START", {"pipeline": "ScreenGuard v3.1", "session_dir": str(self.session_dir)})
 
     def _emit_event(self, event_type: str, payload: Dict[str, Any]) -> None:
         ev = {"timestamp": datetime.now().isoformat(timespec="seconds"), "event": event_type, **payload}
@@ -256,19 +311,28 @@ class SessionTracker:
                 self.streak_s += dt_s
                 self.seg_dur_s += dt_s
 
-    def log_alert(self, pid: str, front_s: float, prob: float, snapshot_name: Optional[str] = None, clip_name: Optional[str] = None) -> None:
+    def log_alert(
+        self,
+        alert_type: str,
+        pid: str,
+        front_s: float,
+        score: float,
+        snapshot_name: Optional[str] = None,
+        clip_name: Optional[str] = None,
+    ) -> None:
         row = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "alert_type": alert_type,
             "person_id": pid or "UNKNOWN",
             "person_front_s": round(float(front_s), 2),
             "person_front_hms": fmt_hms(front_s),
             "absent_total_s": round(self.absent_total_s, 2),
-            "capture_prob": round(float(prob), 4),
+            "score": round(float(score), 4),
             "snapshot_file": snapshot_name or "",
             "clip_file": clip_name or "",
         }
         self.alerts.append(row)
-        self._emit_event("CAPTURE_ALERT", row)
+        self._emit_event(f"{alert_type}_ALERT", row)
 
     def finalize(self, per_person_front_s: Dict[str, float], session_video_path: Optional[Path] = None) -> Dict[str, Any]:
         end_iso = datetime.now().isoformat(timespec="seconds")
@@ -283,7 +347,10 @@ class SessionTracker:
                 writer = csv.DictWriter(fh, fieldnames=list(self.alerts[0].keys()))
                 writer.writeheader()
                 writer.writerows(self.alerts)
+        by_type = dict(Counter(a["alert_type"] for a in self.alerts))
         summary = {
+            "pipeline": "ScreenGuard v3.1 (4-class)",
+            "stage1_model": self.stage1_model_name,
             "started_at": self.started_iso,
             "ended_at": end_iso,
             "present_total_s": round(self.present_total_s, 2),
@@ -293,6 +360,7 @@ class SessionTracker:
             "per_person_front_s": {k: round(v, 2) for k, v in per_person_front_s.items()},
             "num_segments": len(self.segments),
             "num_alerts": len(self.alerts),
+            "alerts_by_type": by_type,
             "session_video": session_video_path.name if session_video_path else None,
         }
         (self.session_dir / "session_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

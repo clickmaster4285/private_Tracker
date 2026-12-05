@@ -6,6 +6,7 @@ import { ArrowLeft, Info, Loader2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
+import { WallpaperCard } from '@/components/settings/WallpaperCard';
 import {
   runtimeSettingsApi,
   type RuntimeSettings,
@@ -142,10 +143,24 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
       {
         key: 'screenGuard',
         label: 'ScreenGuard (phone & person check)',
-        what: 'Watches the webcam for a phone pointed at the screen, or a second / unknown person.',
+        what: 'Watches the webcam for a phone pointed at the screen, a second / unknown person, and (switches below) a watch or earbuds.',
         on: 'Phone at the screen → PC locks until an admin unlocks it. Another person → face lock. Each alert is saved with a camera photo and a screenshot.',
         off: 'No phone or person checks.',
         pcOverride: true,
+      },
+      {
+        key: 'screenguardWatch',
+        label: 'Detect wristwatch / smartwatch',
+        what: 'ScreenGuard also looks for a wristwatch or smartwatch on the employee at the PC.',
+        on: 'A watch seen on the employee raises an alert with a camera photo and a screenshot. The PC is not locked.',
+        off: 'Watches are ignored.',
+      },
+      {
+        key: 'screenguardEarbuds',
+        label: 'Detect earbuds / handsfree',
+        what: "ScreenGuard also looks for earbuds or a handsfree in the employee's ears at the PC.",
+        on: 'Earbuds seen on the employee raise an alert with a camera photo and a screenshot. The PC is not locked.',
+        off: 'Earbuds and handsfree are ignored.',
       },
       {
         key: 'screenshots',
@@ -197,6 +212,8 @@ const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
   policyGate: ['dlpEnabled'],
   cameraGate: ['dlpEnabled'],
   screenGuard: ['webcam'],
+  screenguardWatch: ['screenGuard'],
+  screenguardEarbuds: ['screenGuard'],
 };
 
 /** key plus everything it needs, recursively. */
@@ -205,6 +222,9 @@ function withDependencies(key: FlagKey, seen = new Set<FlagKey>()): FlagKey[] {
   seen.add(key);
   return [key, ...(DEPENDS_ON[key] ?? []).flatMap((d) => withDependencies(d, seen))];
 }
+
+/** Dependents NOT switched off with what they need (server: noCascadeOff). */
+const NO_CASCADE_OFF = new Set<FlagKey>(['screenguardWatch', 'screenguardEarbuds']);
 
 /** Switches that need key (directly or through another switch). */
 function dependents(key: FlagKey): FlagKey[] {
@@ -275,7 +295,9 @@ export default function RuntimePoliciesPage() {
       return;
     }
     // Off → everything that needs it goes off too (e.g. DLP master off = every blocker off).
-    const affected = dependents(key).filter((k) => draft[k]);
+    // Watch / earbuds stay as they are (the PC only runs them with ScreenGuard on), so a ScreenGuard
+    // off/on does not leave them off. Mirrors noCascadeOff on the server.
+    const affected = dependents(key).filter((k) => draft[k] && !NO_CASCADE_OFF.has(k));
     publish({ ...draft, [key]: false, ...Object.fromEntries(affected.map((k) => [k, false])) });
     if (affected.length > 0) {
       toast.warning(`Also switched off: ${affected.map((k) => LABELS[k] ?? k).join(', ')}`, {
@@ -296,8 +318,8 @@ export default function RuntimePoliciesPage() {
           </button>
           <h2 className="font-display font-bold text-xl text-foreground">Runtime Policies</h2>
           <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
-            Switch features on or off for every PC. A change is saved as soon as you flip a switch and
-            reaches signed-in PCs within seconds.
+            Switch features on or off for every PC and set one desktop wallpaper for all of them. A change
+            is saved as soon as you make it and reaches the PCs within seconds.
           </p>
         </div>
         {save.isPending && (
@@ -392,6 +414,9 @@ export default function RuntimePoliciesPage() {
           ))}
         </div>
       )}
+
+      {/* Own API (/settings/wallpaper): shown even when the switches above fail to load. */}
+      <WallpaperCard />
     </div>
   );
 }

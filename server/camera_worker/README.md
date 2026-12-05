@@ -40,7 +40,7 @@ pip install -r requirements.txt
 python worker.py
 ```
 
-- **Models:** shared with face_worker (`server/face_worker/models/det_10g.onnx` and
+- **Models:** shared with face_worker (`server/models/det_10g.onnx` and
   `w600k_r50.onnx`). If they are missing, run face_worker once to download them.
 - **GPU:** recognition does not run on the CPU. At startup the log prints
   `models ready on CUDAExecutionProvider` or `DmlExecutionProvider`. If neither provider

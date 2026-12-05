@@ -18,6 +18,7 @@ import {
   type RuleSet,
 } from '@/lib/api';
 import { formatDateTime } from '@/lib/format';
+import { RestrictionsBadge, RestrictionsButton, RestrictionsPendingHint } from '@/components/pcs/Restrictions';
 
 export const STATUS_LABEL: Record<MachineAssignmentStatus, string> = {
   pending: 'Waiting for PC',
@@ -112,6 +113,30 @@ export function OverviewSection({ machine: m }: { machine: Machine }) {
 
 // ─── Status on the PC ─────────────────────────────────────────────────────────
 
+/** "Desktop wallpaper" row: what the PC reported in pcStatus.wallpaper (PC 0.0.20+). */
+function wallpaperStatus(w: NonNullable<Machine['pcStatus']>['wallpaper']): { text: string; warn?: boolean; muted?: boolean } {
+  if (!w) return { text: '— (needs tracker 0.0.20)', muted: true };
+  const accounts = w.accounts ? ` (${w.accounts} accounts)` : '';
+  switch (w.state) {
+    case 'applied':
+      return { text: `applied${accounts}` };
+    case 'downloading':
+      return { text: 'downloading…' };
+    case 'applying':
+      return { text: `applying…${accounts}` };
+    case 'removing':
+      return { text: 'removing…' };
+    case 'failed':
+      return { text: w.error ? `failed — ${w.error}` : 'failed', warn: true };
+    case 'disabled_local':
+      return { text: 'turned off on this PC', muted: true };
+    case 'off':
+      return { text: 'off', muted: true };
+    default:
+      return { text: '—', muted: true };
+  }
+}
+
 export function PcStatusSection({ machine: m }: { machine: Machine }) {
   const s = m.pcStatus ?? {};
   if (!m.online) {
@@ -125,6 +150,7 @@ export function PcStatusSection({ machine: m }: { machine: Machine }) {
     );
   }
   const trackers = s.trackers ?? [];
+  const wallpaper = wallpaperStatus(s.wallpaper);
   const employeeAtScreen = !!s.userAtScreenIsEmployee;
   const trackerAtScreen = trackers.some((t) => t.endsWith('(at screen)'));
   let hint = '';
@@ -147,6 +173,20 @@ export function PcStatusSection({ machine: m }: { machine: Machine }) {
             <span className="text-muted-foreground">nobody signed in</span>
           )}
         </dd>
+        {s.restrictionsPaused !== undefined && (
+          <>
+            <dt className="text-muted-foreground">Restrictions</dt>
+            <dd className={s.restrictionsPaused === 'tracking_stopped' ? 'font-medium text-amber-600' : ''}>
+              {s.restrictionsPaused === 'tracking_stopped'
+                ? 'Off — removed for the employee at the screen'
+                : s.restrictionsPaused === 'admin_console'
+                  ? 'Off — a Windows administrator is at the screen'
+                  : s.restrictionsPaused
+                    ? 'Off'
+                    : 'On'}
+            </dd>
+          </>
+        )}
         <dt className="text-muted-foreground">Tracker running for</dt>
         <dd>{trackers.length ? trackers.join(', ') : <span className="text-muted-foreground">not running</span>}</dd>
         <dt className="text-muted-foreground">Last automatic sign-in</dt>
@@ -154,6 +194,10 @@ export function PcStatusSection({ machine: m }: { machine: Machine }) {
         <dt className="text-muted-foreground">Face presence lock</dt>
         <dd className={s.awayLock?.startsWith('LOCKED') || s.awayLock?.startsWith('DIFFERENT') ? 'font-medium text-amber-600' : ''}>
           {s.awayLock || <span className="text-muted-foreground">—</span>}
+        </dd>
+        <dt className="text-muted-foreground">Desktop wallpaper</dt>
+        <dd className={wallpaper.warn ? 'font-medium text-amber-600' : wallpaper.muted ? 'text-muted-foreground' : ''}>
+          {wallpaper.text}
         </dd>
       </dl>
       {hint && <p className="mt-2 text-xs text-amber-600">{hint}</p>}
@@ -267,18 +311,21 @@ export function EmployeesSection({
       ) : (
         <ul className="mb-3 divide-y rounded-md border">
           {m.assignments.map((a) => (
-            <li key={a.employeeId} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
+            <li key={a.employeeId} className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 text-sm">
               <div className="min-w-0">
                 <div className="font-medium">
                   {a.employeeName || a.employeeId}{' '}
                   <span className="text-xs text-muted-foreground">({a.employeeId})</span>
+                  <RestrictionsBadge assignment={a} className="ml-2 align-middle" />
                 </div>
                 <div className="text-xs text-muted-foreground">
                   Windows user: <span className="font-mono">{a.windowsUser}</span>
                 </div>
+                <RestrictionsPendingHint machine={m} assignment={a} />
                 {a.status === 'failed' && a.lastError && <div className="mt-1 text-xs text-red-600">{a.lastError}</div>}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="ml-auto flex shrink-0 items-center gap-2">
+                <RestrictionsButton machine={m} assignment={a} onChanged={onChanged} />
                 <Badge variant="outline" className={STATUS_CLASS[a.status]}>
                   {STATUS_LABEL[a.status] ?? a.status}
                 </Badge>
@@ -623,6 +670,7 @@ export function FaceGateSection({ machine: m, onChanged }: { machine: Machine; o
           • Employees who can open this PC: <b>{ready}</b> (each needs an enrolled face — faces sync from CIIS)
         </li>
         <li>• Administrator: press <b>Ctrl + Shift + F12</b> on the camera screen for the normal sign-in.</li>
+        <li>• On by default: every new PC (or a PC added again after “Forget PC”) starts with Face Gate on.</li>
       </ul>
       {m.faceGate && (
         <p className="mt-3 text-sm">

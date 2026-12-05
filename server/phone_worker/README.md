@@ -1,397 +1,293 @@
-# ScreenGuard — Deployment, Integration & Operations Guide
+> **Alpha AI Tracker note (2026-12-05):** this folder is the ScreenGuard **v3.1** Python reference
+> (copied from `screenguard_v3_handover`). The C# port on the PCs lives in `client/Services/ScreenGuard/`.
+> Every ONNX model lives flat in **`server/models/`** (`SCREEN_GUARD_MODELS_DIR=models` in `server/.env`);
+> the API serves exactly these files to PCs: `detector_model.onnx`, `fusion_model.onnx`,
+> `fusion_config.json`, `pose_model.onnx`, `mouse_model.onnx`, `yunet.onnx`, `sface_model.onnx`.
+> `.pt` training checkpoints and `export_onnx.py` are not kept here.
 
-Self-contained, **100% offline-capable** real-time pipeline for **Unauthorized Screen Capture Detection** paired with **Locked Primary Face Identity & Session Time Tracking**.
+# ScreenGuard AI v3.1 — Developer Integration & Handover Guide
 
-Designed for direct handover to engineering/integration teams: **zero Jupyter notebooks, zero training datasets, zero hardcoded workspace paths, and zero internet calls at runtime.**
-
-See [docs/architecture_diagram.md](docs/architecture_diagram.md) for the full visual data-flow diagram.
-
----
-
-## Table of Contents
-1. [System Capabilities](#1-system-capabilities)
-2. [Package Contents & Bundled Models](#2-package-contents--bundled-models)
-3. [Environment & Offline Installation (No Internet PC)](#3-environment--offline-installation-no-internet-pc)
-4. [Quick Start — Standalone Live Verification](#4-quick-start--standalone-live-verification)
-5. [Host Application Integration (3 Modes)](#5-host-application-integration-3-modes)
-6. [Data Contracts & JSON Schemas](#6-data-contracts--json-schemas)
-7. [Session Output Structure & Audit Logs](#7-session-output-structure--audit-logs)
-8. [Configuration Reference (`config.yaml`)](#8-configuration-reference-configyaml)
-9. [Optional ONNX Runtime Export (`export_onnx.py`)](#9-optional-onnx-runtime-export-export_onnxpy)
-10. [Troubleshooting](#10-troubleshooting)
+Self-contained, offline-ready, **100% Pure-ONNX** **4-Class Multi-Gadget Detection + Primary Operator Face ID** SDK and local REST/WebSocket microservice designed to drop directly into your existing application — with **zero PyTorch or Ultralytics dependencies at runtime**.
 
 ---
 
-## 1. System Capabilities
+## 1. Executive Overview — What This System Detects
 
-Every webcam frame (`raw_frame`) is processed by two parallel real-time pipelines inside `ScreenGuardEngine`:
+| Class ID | Class | Behavior in Pipeline | Alert Trigger |
+| :---: | :--- | :--- | :--- |
+| `0` | `face` | Primary Operator Face Lock (`YuNet + SFace`, `P01`, swap-resistant Re-ID) + `PRESENT`/`ABSENT` session timers | Emits `PERSON_ENTER` / `PERSON_ABSENT` / `PERSON_RETURN` |
+| `1` | `phone` | **On-Demand COCO Mouse Veto** → **Stage 2 Safe Rules** (`DESK REST`, `EAR CALL`) → **Stage 3 `DualBranchFusionNet`** (`ACTIVE` capture vs. `PASSIVE` use) | `PHONE_CAPTURE_ALERT` (`3` consecutive frames with `p >= 0.50`) |
+| `2` | `wristwatch` | Detection-only alert covering **square smartwatches & round analog watches**, backed by **Forearm-Segment Rescue** & **`P01` Pose Wrist-Zoom** | `WRISTWATCH_ALERT` (`2`-frame lock / `5`-frame flicker hold) |
+| `3` | `earbuds` | Detection-only alert covering **wireless AirPods, wired earphones, & neckbands** | `EARBUDS_ALERT` (`3`-frame lock / `3`-frame clear) |
 
-1. **Primary Face ID & Session Presence/Absence Tracker (`YuNet` + `SFace 128-D`):**
-   - Automatically enrolls the initial foreground operator (`P01`) sitting in front of the camera (`face_height / frame_height >= 0.14`).
-   - Tracks **`front_time_s`** exclusively for `P01`.
-   - Other people or coworkers in the background are ignored (`OTHER`, no timer, never promoted to `P01`).
-   - When `P01` leaves the camera (`> 1.5s` grace), state transitions to `ABSENT` and accumulates `absent_total_s`.
-   - When a person returns, their 5-landmark-aligned **`SFace`** vector (`cosine >= 0.34`) must match `P01` before the `PRESENT` session and `front_time_s` resume.
-2. **3-Stage Screen Capture Detection (`Stage 1 -> Stage 2 -> Stage 3`):**
-   - **Stage 1:** Detects `face`, `mobile` boxes (`stage1_yolo_best.pt` + optional COCO `yolo11x.pt` class `67`) and `17` upper-body pose keypoints (`yolo11n-pose.pt`).
-   - **Stage 2 (Zero-Compute Spatial Filter):** Immediately clears obvious safe positions (`SAFE: DESK REST`, `SAFE: EAR CALL`) before running ConvNeXt.
-   - **Stage 3 (`DualBranchFusionNet`):** Classifies remaining candidates using a `35%`-expanded `224x224` visual crop (`ConvNeXt-Tiny`) fused with a standardized `14-D` isotropic pose kinematic vector (`kin_mlp`).
-   - **Temporal Hysteresis:** Requires `3` consecutive positive frames (`p >= 0.50`) to raise `ALERT: CAPTURE!`, then archives pre/post-buffered `.mp4` clips and snapshots stamped with `P01` and `Front:` duration.
+### Validated Model Performance (`v3.1` Pure ONNX)
+- **Overall 4-class validation:** **`85.9% mAP@50`** | **`87.7%` Precision** | **`83.5%` Recall** | **`55.6% mAP@50-95`**
+- **Held-out wearable test split (`302` images):** Square Smartwatches **`98.7%`** recall, Analog Watches **`97.5%`** recall, Earbuds **`86.4%`** recall (`91.9%` wristwatch `mAP@50`, `96.6%` face `mAP@50`).
+- **ONNX Numerical Parity:** Stage 3 `DualBranchFusionNet` max abs diff vs. PyTorch = `7.15e-7`; Stage 1 `YOLO26x v3.1` matches PyTorch box-for-box.
 
 ---
 
-## 2. Package Contents & Bundled Models
+## 2. Complete File-by-File Purpose Reference
 
+### Root Folder (`server/phone_worker/`)
+| File | Purpose | Required for Integration? |
+| :--- | :--- | :---: |
+| `config.yaml` | Single source of truth for all ONNX model paths, per-class thresholds, streak counts, alert toggles, camera settings, recording options, and API host/port. | **Yes** |
+| `requirements.txt` | Minimal pure-ONNX Python dependencies (`numpy`, `opencv-python`, `pyyaml`, `onnxruntime`, plus optional `fastapi`/`uvicorn`). **No PyTorch or Ultralytics needed.** | **Yes** |
+| `api_server.py` | Local loopback (`127.0.0.1:8765`) FastAPI + WebSocket microservice for non-Python apps (Electron, C#/.NET, React, Java, Node.js) or out-of-process integration. | Optional (for REST/WS) |
+| `run_live.py` | Standalone CLI webcam launcher with keyboard controls and `--headless` / `--print-events` flags. | Optional (testing/CLI) |
+| `smoke_test.py` | 1-command developer verification script — confirms all 6 ONNX models exist, verifies `torch`/`ultralytics` are NOT imported, and tests `ScreenGuardEngine` end-to-end. | Recommended first run |
+| `start_live.bat` | Double-click Windows launcher for `run_live.py --print-events`. | Optional |
+| `start_api.bat` | Double-click Windows launcher for `api_server.py` (`SCREENGUARD_OWN_CAMERA=0`). | Optional |
+| `docs/architecture_diagram.md` | Mermaid system pipeline flowchart and host-app integration sequence diagram. | Reference |
+| `README.md` | This developer integration manual. | Reference |
+
+### Python SDK Package (`screenguard/`)
+| File | Purpose |
+| :--- | :--- |
+| `screenguard/__init__.py` | Package entry point exporting `ScreenGuardEngine`, `StreakGate`, `load_config`, and `__version__` (`"3.1.0"`). |
+| `screenguard/config.py` | Loads `config.yaml` and resolves every relative model and output path cleanly against the folder holding `config.yaml` (`server/phone_worker`); model paths are `../models/<file>` (safe regardless of current working directory). |
+| `screenguard/engine.py` | **Main developer entrypoint (`ScreenGuardEngine`).** Orchestrates `FaceIdentityDetector`, `PrimaryFaceTracker`, `MultiGadgetDetector`, `StreakGate`s, `SessionTracker`, and `SessionRecorder`. Exposes `process_frame()`, `update_alert_config()`, `reset_primary()`, `run_webcam()`, and `close()`. |
+| `screenguard/detector.py` | **Pure ONNX Runtime inference engine (`MultiGadgetDetector`).** Runs `detector_model.onnx` (4 classes), `pose_model.onnx` (17 keypoints), on-demand `mouse_model.onnx` (suppresses computer mice), `P01` pose wrist-zoom (recovers small/angled watches), Stage 2 safe rules, and `fusion_model.onnx` (active vs. passive phone capture). |
+| `screenguard/face_session.py` | Contains `FaceIdentityDetector` (YuNet + SFace), hardened `PrimaryFaceTracker` (`P01` enrollment, `0.38` cosine Re-ID + 2-hit confirmation preventing identity swaps with background colleagues), `StreakGate` hysteresis counter, and `SessionTracker` (`PRESENT`/`ABSENT` intervals, `events.jsonl`, `alerts_log.csv`, `session_summary.json`). |
+| `screenguard/geometry.py` | Stateless geometry utilities: IoU, Stage 2 spatial rules (`DESK REST`, `EAR CALL`), `224×224` 35%-padded Stage 3 crops, `14-D` pose kinematic feature vector, primary-person matching, and **Forearm-Segment Smartwatch Rescue** (reclassifies tiny square smartwatch boxes pinned on the wrist→forearm strap). |
+| `screenguard/recorder.py` | Draws the 4-class annotated HUD overlay (faces, active/passive phones, cyan watches, magenta earbuds, optional pose/MLP panel) and manages full session MP4 recording, pre/post-roll alert clips, and independent per-alert-type snapshot cooldowns. |
+
+### Pure-ONNX Models (`server/models/`, flat — shared with face_worker, camera_worker and served to PCs by the API)
+| File | Size | Input → Output Shape | Purpose |
+| :--- | :---: | :--- | :--- |
+| `../models/detector_model.onnx` | `222.9 MB` | `[1, 3, 640, 640]` → `[1, 8, 8400]` | Unified 4-class `YOLO26x v3.1` detector (`0: face`, `1: phone`, `2: wristwatch`, `3: earbuds`). |
+| `../models/fusion_model.onnx` | `111.9 MB` | `image [B, 3, 224, 224]`, `kinematics [B, 14]` → `logit [B]` | `ConvNeXt-Tiny` + `14-D` Pose MLP classifier deciding if a detected phone is actively capturing the screen vs. passive use. |
+| `../models/fusion_config.json` | `1.2 KB` | JSON metadata | Exact `kin_mean`, `kin_std`, `kin_features`, `crop_size`, and `optimal_threshold` required by `fusion_model.onnx`. |
+| `../models/pose_model.onnx` | `11.7 MB` | `[1, 3, 480, 480]` → `[1, 56, 4725]` | 17-keypoint COCO pose estimator supplying wrist/elbow/shoulder/head keypoints for Stage 3 MLP, forearm smartwatch rescue, and `P01` wrist-zoom. |
+| `../models/mouse_model.onnx` | `10.7 MB` | `[1, 3, 480, 480]` → `[1, 84, 4725]` | Pretrained COCO 80-class detector run **only on frames where Stage 1 detects a phone** (`0 ms` idle cost) to veto computer mice (`class 64`) as `SAFE: MOUSE`. |
+| `../models/yunet.onnx` | `0.23 MB` | `[1, 3, 360, 640]` (fixed) | OpenCV YuNet face + 5-landmark detector for face alignment & `P01` tracking. |
+| `../models/sface_model.onnx` | `38.7 MB` | Aligned `112×112` → `128-D` | OpenCV SFace 128-D face embedding model for `P01` primary operator Re-ID. |
+
+---
+
+## 3. Quick Setup & Verification (1 Minute)
+
+```bash
+cd server/phone_worker
+pip install -r requirements.txt
+
+# On machines with an NVIDIA CUDA GPU, use onnxruntime-gpu for ~10-15 FPS:
+# pip uninstall -y onnxruntime && pip install onnxruntime-gpu>=1.17.0
+
+# Verify all 6 ONNX models, telemetry JSON schema, & zero PyTorch dependency:
+python smoke_test.py
+```
+
+Expected output:
 ```text
-screenguard_handover/
-├── README.md                              # This complete handover & setup guide
-├── config.yaml                            # Relative-path configuration, thresholds, camera & server settings
-├── requirements.txt                       # Python dependencies
-├── start_live.bat                         # One-click Windows standalone launcher
-├── run_live.py                            # CLI runner (--headless, --camera, --backend, --print-events)
-├── api_server.py                          # Local 127.0.0.1:8765 FastAPI REST + WebSocket microservice
-├── export_onnx.py                         # Exports Stage 1, Pose, COCO & Stage 3 to ONNX + verifies parity
-├── docs/
-│   └── architecture_diagram.md            # Mermaid end-to-end architecture flowchart
-├── models/                                # All PyTorch & pre-exported ONNX weights bundled locally
-│   ├── stage1_yolo_best.pt                # 38.64 MB — Fine-tuned YOLO11m (0: face, 1: phone)
-│   ├── stage3_fusion_best.pt              # 106.64 MB — Trained DualBranchFusionNet (ConvNeXt-Tiny + 14-D MLP)
-│   ├── yolo11n-pose.pt                    # 5.97 MB — COCO 17-keypoint upper-body pose estimator
-│   ├── yolo11x.pt                         # 109.33 MB — Pretrained COCO fallback (class 67: cell phone)
-│   ├── face_detection_yunet_2023mar.onnx  # 0.22 MB — YuNet face + 5-landmark detector
-│   ├── face_recognition_sface_2021dec.onnx# 36.90 MB — SFace 128-D facial identity recognizer
-│   └── onnx/                              # Pre-exported ONNX graphs & runtime metadata
-│       ├── stage1_yolo_best.onnx          # 76.71 MB — ONNX Stage 1 detector (imgsz=640)
-│       ├── yolo11n-pose.onnx              # 11.19 MB — ONNX pose estimator (imgsz=480, 17 keypoints)
-│       ├── yolo11x.onnx                   # 217.49 MB — ONNX COCO fallback (imgsz=640, class 67 phone)
-│       ├── stage3_fusion.onnx             # 106.67 MB — ONNX DualBranchFusionNet (diff 4.77e-07 vs PT)
-│       └── stage3_config.json             # Feature names, kin_mean/kin_std, tau*, crop config
-└── screenguard/                           # Importable Python SDK package
-    ├── __init__.py                        # Public package exports (ScreenGuardEngine, load_config)
-    ├── config.py                          # YAML loader resolving all paths relative to package root
-    ├── geometry.py                        # Bounding-box math, Stage 2 heuristics, 224x224 crop, 14-D kinematics
-    ├── face_session.py                    # YuNet+SFace FaceIdentityDetector, PrimaryFaceTracker, SessionTracker
-    ├── capture_detector.py                # Stage 1-3 CapturePipeline (PyTorch + ONNX Runtime backends)
-    ├── recorder.py                        # HUD renderer, MP4 session writer, pre/post alert clips, snapshots
-    └── engine.py                          # Unified ScreenGuardEngine orchestrator
+  [OK] Pure ONNX Runtime confirmed (torch & ultralytics NOT imported!)
+  [OK] Engine process_frame() -> backend=onnx | device=cuda:0 (or cpu) | model=detector_model.onnx
+ALL PURE-ONNX SMOKE TESTS PASSED! Ready for developer integration.
 ```
-
-### Detailed File-by-File Use Cases
-| File | Role / Use Case | When Used |
-|---|---|---|
-| `README.md` | Full installation, integration, schema, and operations manual | Developer onboarding & target-PC setup |
-| `config.yaml` | Central configuration (`backend`, `device`, thresholds, camera, recording, server) | Loaded at startup; edit to tune behavior without code changes |
-| `requirements.txt` | Pinned Python runtime dependencies (`torch`, `ultralytics`, `opencv`, `fastapi`) | Used with `pip install` or `pip download` for offline wheels |
-| `start_live.bat` | One-click Windows launcher running `run_live.py --config config.yaml` | Quick standalone desktop launch/verification |
-| `run_live.py` | Standalone CLI runner supporting `--headless`, `--camera`, `--backend`, `--print-events` | Standalone monitoring or headless child-process sidecar |
-| `api_server.py` | Localhost `127.0.0.1:8765` FastAPI REST + WebSocket server (`/analyze_frame`, `/ws/events`, `/status`, `/stream`) | Host-app integration from C#/.NET, Electron, Node, Java, or Web |
-| `export_onnx.py` | Converts `.pt` models to `models/onnx/*.onnx` + `stage3_config.json` and checks numerical parity | Run once during build if updating `.pt` weights before ONNX deploy |
-| `docs/architecture_diagram.md` | End-to-end Mermaid flowchart linking Identity + Detection + Recording | Architecture review & dev-team onboarding |
-| `screenguard/__init__.py` | Exports `ScreenGuardEngine` and `load_config` cleanly at package level | Imported via `from screenguard import ScreenGuardEngine` |
-| `screenguard/config.py` | Loads YAML and converts all relative model/output paths to absolute paths | Called automatically at `ScreenGuardEngine` / server startup |
-| `screenguard/geometry.py` | Pure math helpers: IoU, NMS merge, Stage 2 (`DESK REST`/`EAR CALL`), `224×224` crop, `14-D` pose vector | Runs on every frame inside `capture_detector.py` and `recorder.py` |
-| `screenguard/face_session.py` | Enrolls & tracks `P01` (`YuNet` + `SFace`), tracks `PRESENT`/`ABSENT` durations, writes CSV/JSON/JSONL logs | Runs on every frame for identity locking & session auditing |
-| `screenguard/capture_detector.py` | Auto-selects GPU ONNX / GPU PyTorch / CPU ONNX, runs Stage 1 + Pose + Stage 2 + Stage 3 `DualBranchFusionNet` | Runs per-frame phone detection & capture probability scoring |
-| `screenguard/recorder.py` | Draws HUD/boxes/`14-D` MLP overlay, writes `session_recording.mp4`, `15`-frame pre/post alert clips, snapshots | Runs per-frame for visual preview and evidence archiving |
-| `screenguard/engine.py` | Ties face tracking, Stage 1–3 inference, 3-frame hysteresis, and recording into `process_frame()` & `run_webcam()` | Main programmatic API for SDK, CLI, and FastAPI server |
-| `models/*.pt` | Bundled PyTorch/Ultralytics weights (`stage1_yolo_best`, `stage3_fusion_best`, `yolo11n-pose`, `yolo11x`) | Active when `backend: "pt"` (or `"auto"` on CUDA Torch without `onnxruntime-gpu`) |
-| `models/face_*.onnx` | OpenCV Zoo `YuNet` (`0.22 MB`) & `SFace` (`36.90 MB`) facial identity models | Always active for Face ID (`P01`) locking & returning Re-ID |
-| `models/onnx/*` | Pre-exported ONNX graphs (`stage1_yolo_best`, `yolo11n-pose`, `yolo11x`, `stage3_fusion` + `stage3_config.json`) | Active when `backend: "onnx"` (or `"auto"` with `onnxruntime-gpu` or CPU-only) |
 
 ---
 
-## 3. Environment & Offline Installation (No Internet PC)
+## 4. Integration Guide (Choose One Pattern)
 
-### Hardware & OS Requirements
-- **OS:** Windows 10/11 x64 (or Linux x64 — adjust webcam index/backend automatically handled in `engine.py`).
-- **Python:** Python `3.10` or `3.11` (`3.11` recommended).
-- **Compute:** NVIDIA GPU with CUDA recommended (`~4.5–7 FPS` measured on GTX 1650 `4 GB`; higher on RTX GPUs). CPU-only works but runs significantly slower while `use_coco_fallback: true` (`yolo11x.pt`).
-
-### Option A — Setup on an Internet-Connected Machine (or creating an Offline Wheelhouse)
-1. Create and activate a virtual environment:
-   ```bat
-   cd screenguard_handover
-   python -m venv .venv
-   .venv\Scripts\activate
-   ```
-2. Install **CUDA PyTorch** (if the target PC has an NVIDIA GPU; match CUDA driver e.g. `cu118` or `cu121`):
-   ```bat
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
-   ```
-3. Install runtime packages:
-   ```bat
-   pip install -r requirements.txt
-   ```
-
-### Option B — Transferring to a 100% Offline (Air-Gapped) Target PC
-1. On a **connected machine matching the target OS & Python version** (e.g., Windows x64 + Python 3.11):
-   ```bat
-   mkdir wheels
-   pip download torch torchvision --index-url https://download.pytorch.org/whl/cu118 -d wheels
-   pip download -r requirements.txt -d wheels
-   ```
-   *(Optional if exporting/running pure ONNX Runtime on the offline PC: also run `pip download onnx onnxruntime-gpu -d wheels`, or `onnxruntime` for CPU-only.)*
-2. Copy the entire `screenguard_handover/` folder (including `wheels/`) onto the offline target PC.
-3. On the **offline target PC**, create a venv (or use target system Python) and install offline:
-   ```bat
-   cd screenguard_handover
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install --no-index --find-links=wheels torch torchvision -r requirements.txt
-   ```
-
-> **Note on `torchvision::nms` CUDA mismatch:** Some Windows CUDA builds install a CPU `torchvision` wheel alongside CUDA `torch`. `screenguard/capture_detector.py` includes `_install_torchvision_cuda_nms_shim()` automatically so YOLO inference still runs at full GPU speed without errors.
-
----
-
-## 4. Quick Start — Standalone Live Verification
-
-Verify everything works on the target PC before integrating:
-
-```bat
-start_live.bat
-```
-Or via Python with CLI flags:
-```bat
-python run_live.py --config config.yaml --camera 0 --print-events
-```
-
-### CLI Arguments (`run_live.py`)
-| Flag | Default | Description |
-|---|---|---|
-| `--config` | `config.yaml` | Path to YAML configuration |
-| `--camera` | `config.yaml` (`0`) | Override webcam device index (`0`, `1`, ...) |
-| `--backend` | `auto` | Force `auto`, `pt` (PyTorch), or `onnx` (ONNX Runtime) |
-| `--output-dir` | `outputs/sessions` | Override where session folders are written |
-| `--headless` | `False` | Run without OpenCV GUI window (background/sidecar mode) |
-| `--print-events` | `False` | Print JSON session & alert events to `stdout` in real time |
-
-### Live Window Keyboard Controls (when UI is open)
-| Key | Action |
-|---|---|
-| `Q` or `ESC` | Quit cleanly, finalize `.mp4` files, and write `session_segments.csv`, `alerts_log.csv`, and `session_summary.json` |
-| `E` | Reset Primary Face enrollment (`P01`) so the next foreground face locks as `P01` |
-| `R` | Cycle Stage 1 inference resolution (`640` → `960` → `1280`) |
-| `M` | Toggle COCO `cell phone` + Pose face fallback (`ON` / `OFF`) |
-| `P` | Toggle Pose skeleton keypoints & live `MLP 14-D Inputs` debug panel (`ON` / `OFF`) |
-| `S` | Toggle saving alert `.jpg` snapshots (`ON` / `OFF`) |
-| `V` | Toggle full session `.mp4` recording (`REC` / `OFF`) |
-| `[` / `]` | Lower / raise Stage 3 alert threshold `tau` by `0.05` live |
-
----
-
-## 5. Host Application Integration (3 Modes)
-
-Choose the mode that matches the existing software architecture.
-
-### Mode A — Direct Python SDK (Existing software is Python)
-Embed `ScreenGuardEngine` directly into your existing frame loop or background thread:
+### Pattern A — Direct Python SDK (In-Process, Lowest Latency)
+Best when your host application is written in Python (PyQt, PySide, Tkinter, FastAPI, Django, Flask):
 
 ```python
 import cv2
 from screenguard import ScreenGuardEngine
 
-def handle_event(event: dict) -> None:
-    # Events: SESSION_START, PERSON_ENTER, PERSON_ABSENT, PERSON_RETURN, CAPTURE_ALERT, SESSION_END
-    print("EVENT:", event)
+def on_event(ev: dict) -> None:
+    # Fires on: SESSION_START, PERSON_ENTER, PERSON_RETURN, PERSON_ABSENT,
+    #           PHONE_CAPTURE_ALERT, WRISTWATCH_ALERT, EARBUDS_ALERT, SESSION_END
+    print(f"[{ev['timestamp']}] {ev['event']} ->", ev)
 
-engine = ScreenGuardEngine(config_path="config.yaml", on_event=handle_event)
+engine = ScreenGuardEngine(
+    config_path="config.yaml",
+    output_dir="outputs/sessions",   # Optional override
+    device_override="auto",          # "auto", "cuda", or "cpu"
+    on_event=on_event,
+)
+
+# Optional: disable MP4 recording or overlay if your host app handles its own UI/storage
+# engine.recorder.record_session = False
+# engine.show_pose_overlay = False
 
 cap = cv2.VideoCapture(0)
 try:
     while True:
         ok, frame_bgr = cap.read()
         if not ok:
+            continue
+
+        annotated_bgr, status = engine.process_frame(frame_bgr)
+
+        if status["phone_alert_active"]:
+            print("PHONE CAPTURE ALERT! prob =", status["capture_prob"])
+        if status["watch_alert_active"]:
+            print("WRISTWATCH ALERT! conf =", status["watch_max_conf"])
+        if status["earbuds_alert_active"]:
+            print("EARBUDS ALERT! conf =", status["earbuds_max_conf"])
+
+        cv2.imshow("Host App", annotated_bgr)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
             break
-        annotated_frame, status = engine.process_frame(frame_bgr)
-        if status["alert_active"]:
-            print(f"CAPTURE ALERT! P01 front={status['front_time_hms']} prob={status['capture_prob']}")
 finally:
     cap.release()
-    summary = engine.close()
-    print("Saved session summary:", summary)
+    summary = engine.close()  # MUST call close() to flush MP4s, CSVs, and session_summary.json
+    print("Session finished:", summary)
 ```
-
-- **Thread safety:** Call `process_frame()` and `close()` from a single worker thread (or protect with a lock as shown in `api_server.py`).
-- **Reset Primary Operator:** Call `engine.reset_primary()`.
 
 ---
 
-### Mode B — Localhost REST + WebSocket Service (`api_server.py` on `127.0.0.1:8765`)
-Recommended when the existing system is written in **C#/.NET, Electron, Node.js, Java, Go, or a local web UI**. Binds strictly to `127.0.0.1` (no external network / no internet).
+### Pattern B — Local REST + WebSocket Microservice (Electron, C#/.NET, React, Java, Node.js)
+Runs strictly on loopback **`127.0.0.1:8765`** (100% offline).
 
-> **Important Windows Webcam Rule:** On Windows, **only one process can open camera index `0` at a time**.
-> - If the **host app already opens the webcam**, leave `SCREENGUARD_OWN_CAMERA=0` and push frames to `POST /analyze_frame`.
-> - If **ScreenGuard should open the webcam**, set `SCREENGUARD_OWN_CAMERA=1`.
+#### Start the Server
+```bash
+# Mode 1 (Recommended when existing app already owns the webcam):
+set SCREENGUARD_OWN_CAMERA=0
+python api_server.py
 
-**Start server (Host App owns webcam):**
-```bat
-uvicorn api_server:app --host 127.0.0.1 --port 8765
-```
-
-**Start server (ScreenGuard owns webcam `0`):**
-```bat
+# Mode 2 (Let ScreenGuard own the webcam and serve annotated MJPEG on /stream):
 set SCREENGUARD_OWN_CAMERA=1
-uvicorn api_server:app --host 127.0.0.1 --port 8765
+python api_server.py
 ```
 
-#### API Endpoints (`http://127.0.0.1:8765`)
-| Method / Protocol | Path | Purpose |
-|---|---|---|
-| `GET` | `/status` | Returns the latest `status` JSON object |
-| `POST` | `/analyze_frame` | Multipart `file` upload (JPEG/PNG frame bytes) → processes frame and returns `status` JSON |
-| `POST` | `/session/reset` | Clears current `P01` lock so next foreground face enrolls as `P01` |
-| `GET` | `/stream` | Live `multipart/x-mixed-replace` MJPEG stream of annotated frames |
-| `WS` | `/ws/events` | Real-time WebSocket JSON push on `PERSON_ENTER`, `PERSON_ABSENT`, `PERSON_RETURN`, `CAPTURE_ALERT`, `SESSION_END` |
+#### Endpoint Reference
+| Method | Endpoint | Request | Response |
+| :---: | :--- | :--- | :--- |
+| `GET` | `/health` | — | `{ok, version, backend, stage1_model, device, classes}` |
+| `GET` | `/status` | — | Latest frame telemetry JSON |
+| `POST` | `/analyze_frame` | `multipart/form-data` (`file`: JPEG/PNG bytes) | Frame telemetry JSON (schema in Section 5) |
+| `GET` | `/stream` | — | Annotated MJPEG stream (`<img src="http://127.0.0.1:8765/stream" />`) |
+| `WS` | `/ws/events` | — | Real-time JSON push events (catalog in Section 6) |
+| `POST` | `/session/reset` | — | Resets primary face `P01` lock (next foreground face enrolls) |
+| `POST` | `/config/alerts` | JSON patch (`watch_enabled`, `earbuds_enabled`, `wrist_zoom`, `mouse_veto`, `phone_threshold`, `watch_conf`, `earbuds_conf`) | `{ok: true, config: {...}}` |
 
-**Example C# / HTTP client push (`POST /analyze_frame`):**
-```python
-# Equivalent Python test client pushing a frame to localhost API
-import requests
-with open("frame.jpg", "rb") as f:
-    r = requests.post("http://127.0.0.1:8765/analyze_frame", files={"file": ("frame.jpg", f, "image/jpeg")})
-print(r.json())
+#### Example JavaScript / Electron / Node Client
+```javascript
+// 1. Subscribe to real-time proctoring alerts & presence transitions
+const ws = new WebSocket("ws://127.0.0.1:8765/ws/events");
+ws.onmessage = (msg) => {
+  const ev = JSON.parse(msg.data);
+  if (["PHONE_CAPTURE_ALERT", "WRISTWATCH_ALERT", "EARBUDS_ALERT"].includes(ev.event)) {
+    console.warn("PROCTORING ALERT:", ev.alert_type, "score:", ev.score, "snapshot:", ev.snapshot_file);
+  }
+};
+
+// 2. Send a webcam frame (Canvas Blob) from your existing app every 100-200ms
+async function sendFrame(jpegBlob) {
+  const fd = new FormData();
+  fd.append("file", jpegBlob, "frame.jpg");
+  const res = await fetch("http://127.0.0.1:8765/analyze_frame", { method: "POST", body: fd });
+  const status = await res.json();
+  return status; // { session_state, alert_active, active_alerts, detections, ... }
+}
+
+// 3. Toggle policies dynamically at runtime
+await fetch("http://127.0.0.1:8765/config/alerts", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ watch_enabled: true, earbuds_enabled: true, watch_conf: 0.20 }),
+});
 ```
 
 ---
 
-### Mode C — Headless Subprocess Sidecar (Zero Code Coupling)
-Launch `run_live.py` as a managed child process from any host application and read live events from `stdout` or `outputs/sessions/session_<TS>/events.jsonl`:
-
-```bat
-python run_live.py --headless --print-events
+### Pattern C — Standalone CLI Launcher
+```bash
+python run_live.py --print-events
+python run_live.py --headless --print-events --camera 0
+python run_live.py --no-watch --no-earbuds   # Phone + Face only mode
 ```
+**Live Keyboard Controls:** `[Q]`/`[ESC]` Quit & save | `[E]` Re-enroll `P01` | `[P]` Pose/MLP HUD | `[W]` Watch alerts | `[B]` Earbuds alerts | `[Z]` Wrist-Zoom | `[S]` Snapshots | `[V]` Video rec | `[` / `]` Phone `tau` | `-` / `=` Watch conf.
 
 ---
 
-## 6. Data Contracts & JSON Schemas
+## 5. Telemetry JSON Schema (`process_frame` / `/status` / `/analyze_frame`)
 
-### Per-Frame `status` JSON (Returned by `process_frame`, `GET /status`, `POST /analyze_frame`)
 ```json
 {
-  "timestamp": "2026-11-17T13:17:40",
-  "backend": "pt",
+  "pipeline": "ScreenGuard v3.1",
+  "stage1_model": "detector_model.onnx",
+  "timestamp": "2026-12-03T15:30:12",
   "session_state": "PRESENT",
   "primary_id": "P01",
   "primary_enrolled": true,
-  "front_time_s": 84.2,
-  "front_time_hms": "01m24s",
-  "present_total_s": 84.2,
-  "absent_total_s": 12.0,
+  "front_time_s": 142.5,
+  "front_time_hms": "02m23s",
+  "present_total_s": 145.0,
+  "absent_total_s": 1.2,
   "alert_active": true,
-  "capture_prob": 0.9028,
+  "active_alerts": ["PHONE", "WATCH"],
+  "phone_alert_active": true,
+  "watch_alert_active": true,
+  "earbuds_alert_active": false,
+  "capture_prob": 0.9124,
+  "watch_max_conf": 0.6412,
+  "earbuds_max_conf": 0.0,
   "alert_threshold": 0.5,
   "num_faces": 1,
-  "num_mobiles": 2,
-  "fps": 5.8,
-  "snapshot_saved": "alert_P01_front01m24s_131740_p0.90.jpg",
-  "active_clip": "alert_clip_P01_front01m24s_131740.mp4",
-  "session_dir": "C:\\...\\outputs\\sessions\\session_20261117_131616"
+  "num_mobiles": 1,
+  "num_watches": 1,
+  "num_earbuds": 0,
+  "detections": [
+    {"class_name": "face", "conf": 0.9312, "bbox_xyxy": [520.1, 140.4, 672.8, 342.0], "person_id": "P01", "is_primary": true},
+    {"class_name": "phone", "conf": 0.8145, "bbox_xyxy": [702.0, 290.5, 810.2, 468.1], "status": "ACTIVE", "label": "ACTIVE p=0.91", "capture_prob": 0.9124},
+    {"class_name": "wristwatch", "conf": 0.6412, "bbox_xyxy": [512.0, 448.0, 566.5, 514.2]}
+  ],
+  "fps": 11.4,
+  "snapshots_saved": ["alert_wristwatch_P01_front02m23s_153012_s0.64.jpg"],
+  "snapshot_saved": "alert_wristwatch_P01_front02m23s_153012_s0.64.jpg",
+  "active_clip": "alert_clip_phone-watch_P01_front02m23s_153010.mp4",
+  "session_dir": ".../outputs/sessions/session_20261203_152745"
 }
 ```
 
-### Real-Time Event Objects (`events.jsonl`, `WS /ws/events`, `on_event`)
-- `SESSION_START`: `{"timestamp": "...", "event": "SESSION_START", "session_dir": "..."}`
-- `PERSON_ENTER` / `PERSON_RETURN`: `{"timestamp": "...", "event": "PERSON_RETURN", "person_id": "P01", "front_s": 84.2}`
-- `PERSON_ABSENT`: `{"timestamp": "...", "event": "PERSON_ABSENT", "person_id": "P01"}`
-- `CAPTURE_ALERT`:
-  ```json
-  {
-    "timestamp": "2026-11-17T13:17:40",
-    "event": "CAPTURE_ALERT",
-    "person_id": "P01",
-    "person_front_s": 84.2,
-    "person_front_hms": "01m24s",
-    "absent_total_s": 12.0,
-    "capture_prob": 0.9028,
-    "snapshot_file": "alert_P01_front01m24s_131740_p0.90.jpg",
-    "clip_file": "alert_clip_P01_front01m24s_131740.mp4"
-  }
-  ```
-- `SESSION_END`: Identical to `session_summary.json`.
+---
+
+## 6. Event Stream Catalog (`events.jsonl` & `WS /ws/events`)
+
+| `event` Value | When Fired | Key Fields |
+| :--- | :--- | :--- |
+| `SESSION_START` | Engine initialized | `pipeline`, `session_dir` |
+| `PERSON_ENTER` | Primary operator `P01` first enrolls | `person_id`, `front_s` |
+| `PERSON_ABSENT` | `P01` missing longer than `absent_grace_s` (`1.5s`) | `person_id` |
+| `PERSON_RETURN` | `P01` returns & passes SFace Re-ID | `person_id`, `front_s` |
+| `PHONE_CAPTURE_ALERT` | Active screen capture (`3/3` streak) | `alert_type: "PHONE_CAPTURE"`, `score`, `person_id`, `person_front_s`, `snapshot_file`, `clip_file` |
+| `WRISTWATCH_ALERT` | Wristwatch/smartwatch (`2/2` streak) | `alert_type: "WRISTWATCH"`, `score`, `person_id`, `person_front_s`, `snapshot_file`, `clip_file` |
+| `EARBUDS_ALERT` | AirPods/wired earphones (`3/3` streak) | `alert_type: "EARBUDS"`, `score`, `person_id`, `person_front_s`, `snapshot_file`, `clip_file` |
+| `SESSION_END` | `engine.close()` called | Full `session_summary.json` including `alerts_by_type` |
 
 ---
 
-## 7. Session Output Structure & Audit Logs
+## 7. Upgrading From Existing v1 Handover (`screenguard_handover` → `v3.1`)
 
-Each run creates one timestamped folder under `outputs/sessions/`:
-
-```text
-outputs/sessions/session_20261117_131616/
-├── session_recording.mp4                               # Full annotated session video (when record_session=true)
-├── events.jsonl                                        # Real-time append-only JSON event log
-├── alerts_log.csv                                      # Saved alert snapshots & clips with P01 front_s
-├── session_segments.csv                                # Every PRESENT/ABSENT interval with start/end/duration
-├── session_summary.json                                # Final totals on exit
-├── alerts/
-│   └── alert_P01_front01m24s_131740_p0.90.jpg          # Stamped HUD snapshot (rate-limited every 3.0s)
-└── clips/
-    └── alert_clip_P01_front01m24s_131740.mp4           # 15 pre-roll + alert + 15 post-roll frames
-```
-
-- **`session_segments.csv` columns:** `state`, `person_id`, `start_time`, `end_time`, `duration_s`, `duration_hms`
-- **`alerts_log.csv` columns:** `timestamp`, `person_id`, `person_front_s`, `person_front_hms`, `absent_total_s`, `capture_prob`, `snapshot_file`, `clip_file`
+If your app already integrates v1 `screenguard_handover`, upgrading to v3.1 is **drop-in backwards-compatible**:
+1. **Unchanged APIs:** `ScreenGuardEngine(config_path, output_dir, on_event)`, `process_frame(frame_bgr)`, `reset_primary()`, `close()`, plus `GET /status`, `POST /analyze_frame`, `GET /stream`, `WS /ws/events`, `POST /session/reset` all keep their exact v1 signatures and fields (`session_state`, `primary_id`, `alert_active`, `capture_prob`, `snapshot_saved`).
+2. **New Additions to Read:**
+   - Read `status["active_alerts"]` (`["PHONE", "WATCH", "EARBUDS"]`) or `phone_alert_active` / `watch_alert_active` / `earbuds_alert_active` to display distinct badges/policies per gadget.
+   - Read `status["detections"]` if your host UI renders custom bounding boxes instead of using `annotated_bgr`.
+   - Listen for `PHONE_CAPTURE_ALERT`, `WRISTWATCH_ALERT`, and `EARBUDS_ALERT` in `/ws/events` (replaces v1's single `CAPTURE_ALERT`).
+   - Use `POST /config/alerts` (or `engine.update_alert_config(...)`) to toggle individual gadget policies per exam/session.
+3. **Lighter Deployment:** Removed the `228 MB` `yolo11x.onnx` COCO fallback (replaced by unified `YOLO26x v3.1` + tiny `10.7 MB` on-demand Mouse Veto) and removed all PyTorch/Ultralytics runtime dependencies.
 
 ---
 
-## 8. Configuration Reference (`config.yaml`)
+## 8. Session Artifacts & Configuration Tuning
 
-| Section | Key | Default | Meaning / Tuning |
-|---|---|---|---|
-| Root | `backend` | `"auto"` | `"auto"` uses ONNX GPU if `onnxruntime-gpu` is installed, else PyTorch CUDA if available, else ONNX CPU; or force `"pt"` / `"onnx"` |
-| Root | `device` | `"auto"` | `"auto"`, `"cuda:0"`, or `"cpu"` |
-| `camera` | `index`, `width`, `height`, `fps` | `0`, `1280`, `720`, `30` | Webcam hardware settings |
-| `detection` | `use_coco_fallback` | `true` | Merges COCO `cell phone` (`yolo11x`) with Stage 1; set `false` for higher FPS if Stage 1 alone suffices |
-| `detection` | `stage1_conf`, `coco_phone_conf` | `0.20`, `0.25` | Detection confidence cutoffs |
-| `detection` | `stage1_imgsz`, `pose_imgsz` | `640`, `480` | YOLO input sizes (`640`/`960`/`1280` for Stage 1) |
-| `alerts` | `threshold` | `0.50` | Minimum Stage 3 capture probability (`tau`) to count as active capture |
-| `alerts` | `streak_on`, `streak_off` | `3`, `3` | Consecutive frames required to trigger / clear alert |
-| `alerts` | `snapshot_cooldown_s`, `save_snapshots` | `3.0`, `true` | Minimum seconds between saved `.jpg` alert snapshots |
-| `face_session` | `yunet_input_size`, `yunet_score_thresh` | `[640, 360]`, `0.60` | YuNet face detector speed vs recall |
-| `face_session` | `primary_min_h_frac` | `0.14` | Minimum face height relative to frame height to enroll `P01` (filters distant coworkers) |
-| `face_session` | `absent_grace_s` | `1.5` | Seconds `P01` must be missing before closing `PRESENT` and entering `ABSENT` |
-| `face_session` | `reid_sim_thresh` | `0.34` | `SFace` cosine similarity threshold (`0.39–0.78` same person vs `0.03–0.19` different person) |
-| `face_session` | `embed_every_n_frames`, `max_track_miss` | `3`, `3` | Active `SFace` re-verification cadence & spatial drop tolerance |
-| `recording` | `output_dir`, `record_session`, `record_fps` | `"outputs/sessions"`, `true`, `10.0` | Video output directory, recording toggle, playback FPS |
-| `recording` | `pre_roll_frames`, `post_roll_frames` | `15`, `15` | Pre-alert and post-alert clip frame buffers |
-| `server` | `host`, `port` | `"127.0.0.1"`, `8765` | Localhost API bind settings |
+### Automatic Output Files (`outputs/sessions/session_<YYYYMMDD_HHMMSS>/`)
+- `session_summary.json` — total `PRESENT`/`ABSENT` time, `P01` front time, `alerts_by_type` counts.
+- `alerts_log.csv` — chronological alert table (`timestamp, alert_type, person_id, person_front_s, score, snapshot_file, clip_file`).
+- `session_segments.csv` — `PRESENT` / `ABSENT` intervals.
+- `events.jsonl` — append-only real-time event stream.
+- `alerts/*.jpg` — annotated evidence snapshots (3-second cooldown per alert type).
+- `clips/*.mp4` — pre-roll (`15` frames) + alert + post-roll (`15` frames) video clips.
+- `session_recording.mp4` — full session video (set `recording.record_session: false` in `config.yaml` to disable).
 
----
-
-## 9. Optional ONNX Runtime Export (`export_onnx.py`)
-
-If you want the target PC to run **pure ONNX Runtime** (`onnxruntime-gpu` or `onnxruntime` CPU, eliminating PyTorch & Ultralytics runtime dependencies):
-
-1. Install export/runtime packages on a build machine:
-   ```bat
-   pip install onnx onnxruntime-gpu onnxslim
-   ```
-   *(Use `onnxruntime` on CPU-only PCs.)*
-2. Run the exporter inside `screenguard_handover/`:
-   ```bat
-   python export_onnx.py
-   ```
-   This creates `models/onnx/`:
-   - `stage1_yolo_best.onnx`
-   - `yolo11n-pose.onnx`
-   - `yolo11x.onnx`
-   - `stage3_fusion.onnx`
-   - `stage3_config.json`
-3. Verify `Stage 3 PyTorch vs ONNX max abs diff` printed by the script, then run `run_live.py` or `api_server.py` — `backend: "auto"` automatically selects ONNX Runtime.
-
----
-
-## 10. Troubleshooting
-
-- **Webcam fails to open (`Could not open webcam index 0`):**
-  - Ensure no other application (Teams, Zoom, browser, or the host software) is holding camera `0`. Try `--camera 1`, or use **Mode B (`POST /analyze_frame`)** if the host app owns the camera.
-- **Wrong person enrolled as `P01` on startup:**
-  - Press **`E`** in the live window, or call `POST http://127.0.0.1:8765/session/reset`, or call `engine.reset_primary()` while the primary operator sits centered in front of the webcam.
-- **Returning `P01` is not recognized in dim lighting:**
-  - Slightly lower `face_session.reid_sim_thresh` in `config.yaml` from `0.34` to `0.30` (keep above `0.22` to reject coworkers).
-- **Too many alerts / missed subtle captures:**
-  - Tune `alerts.threshold` (`0.45`–`0.65`) or `alerts.streak_on` (`3`–`5`) in `config.yaml`, or adjust live with **`[` / `]`**.
-- **Low FPS on a CPU-only PC:**
-  - Set `detection.use_coco_fallback: false` in `config.yaml` (skips `yolo11x`) and keep `detection.stage1_imgsz: 640`, or run ONNX Runtime on an NVIDIA GPU PC.
-- **Corrupted or unplayable `.mp4` after crash:**
-  - Always stop via **`Q` / `ESC`**, `Ctrl+C`, or `engine.close()` so `VideoWriter.release()` finalizes the `.mp4` index. If `mp4v` fails on a stripped Windows image, `open_video_writer` automatically falls back to `XVID` `.avi`.
+### Tuning & Troubleshooting
+- **GPU Acceleration:** Install `onnxruntime-gpu>=1.17.0` (with CUDA 11.8/12.x + cuDNN) for `~10–15 FPS` on GTX 1650 or faster. On CPU-only machines (`onnxruntime`), set `detection.watch_wrist_zoom: false` and `recording.show_pose_overlay: false` to maximize FPS.
+- **Too many / too few watch alerts:** Adjust `detection.class_conf.wristwatch` (`0.20` default; raise to `0.28` for stricter precision, lower to `0.17` for distant desks).
+- **Too many / too few earbuds alerts:** Adjust `detection.class_conf.earbuds` (`0.25` default).
+- **Host app owns webcam (Windows `VideoCapture` busy):** Always run `api_server.py` with `SCREENGUARD_OWN_CAMERA=0` and push frames to `POST /analyze_frame`.

@@ -22,19 +22,23 @@ public static class PolicyGate
     {
         // Defer AppBlockNotice until the gate closes — competing GetEnforceStatus
         // calls starve the pipe during AppLocker Apply and caused false pipe_timeout.
+        // IsEnabled is false while the restrictions are removed on the web (TrackingStop).
         if (!OperatingSystem.IsWindows() || !IsEnabled)
         {
             AppBlockNotice.Start();
             return Task.CompletedTask;
         }
 
+        // Restrictions removed on the web while the screen is up: close it (the window closes itself
+        // once its token is cancelled). Re-adding them shows it again (TrackingStopWatcher).
+        var gateCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
             try
             {
 #if FACE_WINFORMS_LOCKER
-                PolicyGateForm.Run(ct, employeeId);
+                PolicyGateForm.Run(gateCts.Token, employeeId);
 #endif
                 tcs.TrySetResult();
             }
@@ -51,7 +55,29 @@ public static class PolicyGate
         thread.SetApartmentState(ApartmentState.STA);
         thread.Name = "policy-gate";
         thread.Start();
+        _ = CloseOnTrackingStopAsync(gateCts, tcs.Task);
         return tcs.Task;
+    }
+
+    private static async Task CloseOnTrackingStopAsync(CancellationTokenSource gateCts, Task gate)
+    {
+        try
+        {
+            while (!gate.IsCompleted)
+            {
+                await Task.WhenAny(gate, Task.Delay(1000)).ConfigureAwait(false);
+                if (!gate.IsCompleted && !gateCts.IsCancellationRequested && TrackingStop.Stopped)
+                    gateCts.Cancel();
+            }
+        }
+        catch
+        {
+            /* best effort */
+        }
+        finally
+        {
+            gateCts.Dispose(); // the window has closed: nothing uses the token any more
+        }
     }
 }
 
@@ -102,6 +128,7 @@ internal static class PolicyGateForm
         private readonly System.Windows.Forms.Timer _timer;
         private readonly CancellationToken _ct;
         private readonly string? _employeeId;
+        private readonly client.Services.FaceVerify.WinForms.LockScreenShield _shield;
         private bool _allowClose;
         private int _pollBusy;
         private int _shiftBusy;
@@ -116,7 +143,7 @@ internal static class PolicyGateForm
             StartPosition = System.Windows.Forms.FormStartPosition.Manual;
             Bounds = screen;
             TopMost = true;
-            ShowInTaskbar = true;
+            ShowInTaskbar = false; // the taskbar itself is hidden while this screen is up
             BackColor = System.Drawing.Color.FromArgb(15, 23, 42);
             ForeColor = System.Drawing.Color.White;
             Font = new System.Drawing.Font("Segoe UI", 12f);
@@ -189,8 +216,17 @@ internal static class PolicyGateForm
 
             _timer = new System.Windows.Forms.Timer { Interval = 1000 };
             _timer.Tick += (_, _) => _ = PollAsync();
+            // Same protection as the face lock: taskbar hidden, Win / Alt+Tab / Ctrl+Esc blocked,
+            // kept in front and on the current virtual desktop. This window already spans every
+            // monitor. The mouse keeps working (Retry). A face lock or ScreenGuard warning up at the
+            // same time is in front: this screen waits behind it instead of fighting (flicker).
+            _shield = new client.Services.FaceVerify.WinForms.LockScreenShield(this, coverOtherScreens: false,
+                yieldTo: static () => client.Services.FaceVerify.WinForms.LockPriority.ScreenGuardWarningUp()
+                                      || client.Services.FaceVerify.WinForms.LockPriority.FaceLockUp(),
+                fitPrimaryScreen: false);
             Shown += (_, _) =>
             {
+                _shield.Engage();
                 _timer.Start();
                 _ = PollAsync();
             };
@@ -199,6 +235,7 @@ internal static class PolicyGateForm
                 if (!_allowClose)
                     e.Cancel = true;
             };
+            FormClosed += (_, _) => _shield.Dispose();
         }
 
         private async Task PollAsync()
@@ -505,13 +542,17 @@ internal static class PolicyGateForm
                 return;
             _allowClose = true;
             _timer.Stop();
+            _shield.Release(); // keys + taskbar back before the desktop shows
             Close();
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
+            {
                 _timer.Dispose();
+                _shield.Dispose();
+            }
             base.Dispose(disposing);
         }
     }

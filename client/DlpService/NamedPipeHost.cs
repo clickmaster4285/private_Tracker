@@ -367,6 +367,10 @@ public sealed class NamedPipeHost : BackgroundService
                 "GetEnforceStatus" => RequireDlpSync(GetEnforceStatusJson),
                 // Shift store (independent of ALPHA_DLP_ENABLED): face lock + end-of-shift check.
                 "GetShift" => GetShiftJson(doc.RootElement),
+                // Web "Remove restrictions" for the CALLER's own Windows account (from its process
+                // token, never from the request body). Independent of ALPHA_DLP_ENABLED: the tracker,
+                // face lock and lock window pause themselves.
+                "GetTrackingStop" => TrackingStopJson(pipeServer),
                 "Health" => await HealthJson(ct),
                 "GetWebBlockStatus" => await RequireDlp(() => GetWebBlockStatusJson(ct)),
                 // Teardown unlock must work even when ALPHA_DLP_ENABLED=false (pipe still
@@ -411,6 +415,31 @@ public sealed class NamedPipeHost : BackgroundService
         // The server sends the same push after a shift edit / reassignment.
         DlpSignals.RequestLogonHours();
         return JsonSerializer.Serialize(new { ok = true, queued = true });
+    }
+
+    /// <summary>
+    /// Pipe op <c>GetTrackingStop</c>: are the restrictions removed (web) for the caller's own Windows
+    /// account right now? Asked by the tracker, the face lock and the lock window — never answered from a
+    /// file (users can plant files in the dlp folder). Unknown caller / not Windows → ok:false, and the
+    /// tracker then keeps the restrictions on (fail closed).
+    /// </summary>
+    private static string TrackingStopJson(NamedPipeServerStream? pipeServer)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows())
+            return JsonSerializer.Serialize(new { ok = false, error = "windows_only" });
+        var sid = MachineAccountWorker.PipeClientSid(pipeServer);
+        if (string.IsNullOrWhiteSpace(sid))
+            return JsonSerializer.Serialize(new { ok = false, error = "caller_unknown" });
+        var hit = TrackingStop.FindForSid(sid);
+        return JsonSerializer.Serialize(new
+        {
+            ok = true,
+            stopped = hit != null,
+            employeeId = hit?.EmployeeId ?? "",
+            stoppedAt = hit?.StoppedAt,
+            stoppedBy = hit?.StoppedBy ?? "",
+            stoppedUntil = hit?.StoppedUntil,
+        });
     }
 
     private static string GateJson(NamedPipeServerStream? pipeServer, Func<int, object> action)
@@ -578,10 +607,14 @@ public sealed class NamedPipeHost : BackgroundService
             deleteBlock = _cfg.DeleteBlock,
             fileTransferBlock = _cfg.FileTransferBlock,
             startupBlock = _cfg.StartupBlock,
+            wallpaper = WallpaperEnforcer.StatusForWeb(),
             singleSession = _cfg.SingleSession,
             loginReboot = _cfg.LoginReboot,
             avEnforce = _cfg.AvEnforce,
             update = _updateState.Snapshot(),
+            // Diagnostics: pause for the person at the screen + web "Remove restrictions" in force.
+            consolePause = ConsolePause.Reason ?? "",
+            trackingStopped = TrackingStop.InForce().Select(a => a.WindowsUser).ToArray(),
         });
     }
 
@@ -734,6 +767,11 @@ public sealed class NamedPipeHost : BackgroundService
                     _logger.LogWarning(
                         "Teardown restored startup apps (changed={Changed}, detail={Detail})",
                         su.Changed, su.Detail);
+                    var wp = WallpaperEnforcer.Clear("teardown", _logger);
+                    _logger.LogWarning(
+                        "Teardown restored the desktop wallpaper (changed={Changed}, detail={Detail})",
+                        wp.Changed, wp.Detail);
+                    WallpaperEnforcer.LaunchSessionRefresh(_logger);
                     var sg = SessionGuardEnforcer.Clear();
                     _logger.LogWarning(
                         "Teardown restored Switch user (changed={Changed}, detail={Detail})",

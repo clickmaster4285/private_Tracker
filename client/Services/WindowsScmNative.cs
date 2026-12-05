@@ -61,6 +61,56 @@ internal static class WindowsScmNative
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS_PROCESS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+        public uint dwProcessId;
+        public uint dwServiceFlags;
+    }
+
+    private const uint SC_STATUS_PROCESS_INFO = 0;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(
+        IntPtr hService, uint infoLevel, out SERVICE_STATUS_PROCESS buffer, uint bufSize, out uint bytesNeeded);
+
+    /// <summary>
+    /// Process id of the service while its process runs (0 = stopped / not installed / no access).
+    /// Needs only SERVICE_QUERY_STATUS, which standard users have.
+    /// </summary>
+    public static uint TryGetServiceProcessId(string serviceName)
+    {
+        var scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == IntPtr.Zero) return 0;
+        try
+        {
+            var svc = OpenServiceW(scm, serviceName, SERVICE_QUERY_STATUS);
+            if (svc == IntPtr.Zero) return 0;
+            try
+            {
+                return QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, out var st,
+                    (uint)Marshal.SizeOf<SERVICE_STATUS_PROCESS>(), out _)
+                    ? st.dwProcessId
+                    : 0;
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
+    }
+
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
 

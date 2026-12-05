@@ -9,11 +9,30 @@ namespace client.Services.ScreenGuard;
 /// <summary>All ScreenGuard tunables (config.yaml equivalents), read from ALPHA_SCREENGUARD_*.</summary>
 public sealed record ScreenGuardOptions
 {
-    public bool UseCocoFallback { get; init; }
-    public double Stage1Conf { get; init; } = 0.20;
-    public double CocoPhoneConf { get; init; } = 0.25;
+    // ── v3.1 detection (screenguard_v3_handover config.yaml) ──
+    /// <summary>Stage 1 base floor; each class then has its own threshold.</summary>
+    public double Stage1MinConf { get; init; } = 0.10;
+    public double FaceConf { get; init; } = 0.28;
+    public double PhoneConf { get; init; } = 0.28;
+    public double WatchConf { get; init; } = 0.20;
+    public double EarbudsConf { get; init; } = 0.25;
     public double PoseKptConf { get; init; } = 0.25;
+    /// <summary>A phone box the COCO model sees as a computer mouse is SAFE (runs only when a phone is seen).</summary>
+    public bool MouseVeto { get; init; } = true;
+    public double MouseVetoConf { get; init; } = 0.25;
+    /// <summary>224×224 zoom on the primary person's wrists when the full frame finds no watch.</summary>
+    public bool WristZoom { get; init; } = true;
+    public double WristZoomConf { get; init; } = 0.25;
+    public double CropExpandRatio { get; init; } = 0.35;
+    public int CropSize { get; init; } = 224;
     public double Threshold { get; init; } = 0.50;
+    /// <summary>Wristwatch / earbuds alerts (alert only, no lock). Changed at runtime from the web switches.</summary>
+    public bool WatchEnabled { get; init; } = true;
+    public bool EarbudsEnabled { get; init; } = true;
+    public int WatchStreakOn { get; init; } = 2;
+    public int WatchStreakOff { get; init; } = 5;
+    public int EarbudsStreakOn { get; init; } = 3;
+    public int EarbudsStreakOff { get; init; } = 3;
     /// <summary>Detection area (cm from the webcam). Outside it nothing is tracked or drawn. 0 = unlimited.</summary>
     public double MaxDistanceCm { get; init; }
     public double MinDistanceCm { get; init; }
@@ -41,7 +60,7 @@ public sealed record ScreenGuardOptions
     public float YuNetScoreThresh { get; init; } = 0.60f;
     public double PrimaryMinHFrac { get; init; } = 0.14;
     public double AbsentGraceSec { get; init; } = 1.5;
-    public double ReidSimThresh { get; init; } = 0.34;
+    public double ReidSimThresh { get; init; } = 0.38;
     public int EmbedEveryNFrames { get; init; } = 3;
     public int MaxTrackMiss { get; init; } = 3;
     public bool RecordSession { get; init; }
@@ -72,10 +91,20 @@ public sealed record ScreenGuardOptions
 
     public static ScreenGuardOptions FromConfig(AppConfig c) => new()
     {
-        UseCocoFallback = c.ScreenGuardCocoFallback,
         Threshold = c.ScreenGuardThreshold,
-        Stage1Conf = c.ScreenGuardPhoneConf,
-        CocoPhoneConf = c.ScreenGuardCocoPhoneConf,
+        Stage1MinConf = c.ScreenGuardStage1MinConf,
+        FaceConf = c.ScreenGuardFaceConf,
+        PhoneConf = c.ScreenGuardPhoneConf,
+        WatchConf = c.ScreenGuardWatchConf,
+        EarbudsConf = c.ScreenGuardEarbudsConf,
+        MouseVeto = c.ScreenGuardMouseVeto,
+        MouseVetoConf = c.ScreenGuardMouseVetoConf,
+        WristZoom = c.ScreenGuardWristZoom,
+        WristZoomConf = c.ScreenGuardWristZoomConf,
+        WatchStreakOn = c.ScreenGuardWatchStreakOn,
+        WatchStreakOff = c.ScreenGuardWatchStreakOff,
+        EarbudsStreakOn = c.ScreenGuardEarbudsStreakOn,
+        EarbudsStreakOff = c.ScreenGuardEarbudsStreakOff,
         MaxDistanceCm = c.ScreenGuardMaxDistanceCm,
         MinDistanceCm = c.ScreenGuardMinDistanceCm,
         LockOnMultipleFaces = c.ScreenGuardLockOnMultipleFaces,
@@ -108,11 +137,26 @@ public sealed class SgModelSet
     public string SFace { get; init; } = "";
     public string Stage1 { get; init; } = "";
     public string Pose { get; init; } = "";
-    public string? Coco { get; init; }
+    /// <summary>COCO model used only to veto phone boxes that are a computer mouse.</summary>
+    public string? Mouse { get; init; }
     public string Stage3 { get; init; } = "";
     public string Stage3Config { get; init; } = "";
 
-    /// <summary>Flat folder (the client cache) or the handover layout (face models + onnx\ subfolder).</summary>
+    /// <summary>File names served by the API (server/models, flat) and cached on the PC.</summary>
+    public static readonly string[] FileNames =
+    {
+        "detector_model.onnx", "fusion_model.onnx", "fusion_config.json", "pose_model.onnx",
+        "mouse_model.onnx", "yunet.onnx", "sface_model.onnx",
+    };
+
+    /// <summary>v2 model names: deleted from the PC cache when found (replaced by <see cref="FileNames"/>).</summary>
+    public static readonly string[] StaleFileNames =
+    {
+        "face_detection_yunet_2023mar.onnx", "face_recognition_sface_2021dec.onnx", "stage1_yolo_best.onnx",
+        "yolo11n-pose.onnx", "yolo11x.onnx", "stage3_fusion.onnx", "stage3_config.json",
+    };
+
+    /// <summary>Flat folder (the client cache / server/models) or the handover layout (models\onnx\ subfolder).</summary>
     public static SgModelSet FromDir(string dir)
     {
         string F(string name)
@@ -123,13 +167,13 @@ public sealed class SgModelSet
         }
         return new SgModelSet
         {
-            YuNet = F("face_detection_yunet_2023mar.onnx"),
-            SFace = F("face_recognition_sface_2021dec.onnx"),
-            Stage1 = F("stage1_yolo_best.onnx"),
-            Pose = F("yolo11n-pose.onnx"),
-            Coco = F("yolo11x.onnx"),
-            Stage3 = F("stage3_fusion.onnx"),
-            Stage3Config = F("stage3_config.json"),
+            YuNet = F("yunet.onnx"),
+            SFace = F("sface_model.onnx"),
+            Stage1 = F("detector_model.onnx"),
+            Pose = F("pose_model.onnx"),
+            Mouse = F("mouse_model.onnx"),
+            Stage3 = F("fusion_model.onnx"),
+            Stage3Config = F("fusion_config.json"),
         };
     }
 }
@@ -169,6 +213,14 @@ public sealed class SgEngine : IDisposable
     private Mat? _motionRef;                // 16×12 grey of the last frame the phone pipeline saw
     private double _lastCaptureMono = double.NegativeInfinity;
     private CaptureResult? _lastDet;
+    // v3.1 wristwatch / earbuds gates (alert only): one step per phone-check result, like the phone streak.
+    private readonly SgStreakGate _watchGate;
+    private readonly SgStreakGate _earbudsGate;
+    private bool _watchArmed = true, _earbudsArmed = true;
+    private double _lastWatchAlertMono = double.NegativeInfinity, _lastEarbudsAlertMono = double.NegativeInfinity;
+    private bool _watchEnabled, _earbudsEnabled;
+    private long _statWatchFrames, _statEarbudsFrames, _statWatchAlerts, _statEarbudsAlerts, _statMouseVetoed, _statWatchRescued, _statWatchZoomed;
+    private double _statMaxWatchConf, _statMaxEarbudsConf;
     // Alert timing uses phone-pipeline frames only (skipped frames are fast and would fake a fast PC).
     private double _captureIntervalEma, _captureMsEma;
     private bool _closed;
@@ -255,7 +307,7 @@ public sealed class SgEngine : IDisposable
         // big phone models run at the same time, so each gets half of the budget — together they
         // never use more than the budget.
         PhoneWorkerThreads = opt.OrtThreads > 0 ? opt.OrtThreads : Math.Max(1, Environment.ProcessorCount / 2);
-        var perModel = opt.UseCocoFallback ? Math.Max(1, PhoneWorkerThreads / 2) : PhoneWorkerThreads;
+        var perModel = PhoneWorkerThreads;
         using var ortOpts = new SessionOptions
         {
             IntraOpNumThreads = perModel,
@@ -279,11 +331,45 @@ public sealed class SgEngine : IDisposable
         _recorder = new SgRecorder(Session, opt);
         Session.StatsProvider = Stats;
         _prevMono = _clock.Elapsed.TotalSeconds;
+        _watchGate = new SgStreakGate(opt.WatchStreakOn, opt.WatchStreakOff);
+        _earbudsGate = new SgStreakGate(opt.EarbudsStreakOn, opt.EarbudsStreakOff);
+        _watchEnabled = opt.WatchEnabled;
+        _earbudsEnabled = opt.EarbudsEnabled;
     }
+
+    /// <summary>Wristwatch / smartwatch alerts (web Runtime Policies). Off resets the gate (Python update_alert_config).</summary>
+    public bool WatchAlertsEnabled
+    {
+        get => _watchEnabled;
+        set
+        {
+            if (_watchEnabled == value) return;
+            _watchEnabled = value;
+            if (!value) { _watchGate.Reset(); _watchArmed = true; }
+        }
+    }
+
+    /// <summary>Earbuds / handsfree alerts (web Runtime Policies). Off resets the gate.</summary>
+    public bool EarbudsAlertsEnabled
+    {
+        get => _earbudsEnabled;
+        set
+        {
+            if (_earbudsEnabled == value) return;
+            _earbudsEnabled = value;
+            if (!value) { _earbudsGate.Reset(); _earbudsArmed = true; }
+        }
+    }
+
+    public bool WatchAlertActive => _watchGate.Active;
+    public bool EarbudsAlertActive => _earbudsGate.Active;
+
+    private SgGadgetHud GadgetHud() => new(_watchGate.Active, _watchGate.Pos, _watchGate.OnFrames, _watchEnabled,
+        _earbudsGate.Active, _earbudsGate.Pos, _earbudsGate.OnFrames, _earbudsEnabled, _capture.WristZoom, _capture.WatchConf);
 
     /// <summary>Latest detection, redrawn on every live webcam frame (the "ScreenGuard Detection" stream source).</summary>
     private sealed record LiveOverlay(List<TrackedFace> Faces, CaptureResult Det, string Pid, double FrontS,
-        bool Alert, int PosStreak, double Fps, int Width, int Height, DateTime AtUtc);
+        bool Alert, int PosStreak, double Fps, int Width, int Height, DateTime AtUtc, SgGadgetHud Gadgets);
     private volatile LiveOverlay? _overlay;
 
     public SgSessionTracker Session { get; }
@@ -304,7 +390,12 @@ public sealed class SgEngine : IDisposable
         var small = new Mat();
         Cv2.Resize(gray, small, new Size(16, 12), 0, 0, InterpolationFlags.Area);
 
-        var phoneContext = AlertActive || PosStreak > 0 || (_lastDet?.Mobiles.Count ?? 0) > 0;
+        // A phone, watch or earbuds in view (or a gate counting) keeps the check running every frame: a
+        // skipped check counts as a miss for the gadget gates, so a still employee wearing earbuds would
+        // otherwise never reach the streak.
+        var phoneContext = AlertActive || PosStreak > 0 || (_lastDet?.Mobiles.Count ?? 0) > 0
+            || _watchGate.Active || _watchGate.Pos > 0 || _earbudsGate.Active || _earbudsGate.Pos > 0
+            || (_lastDet?.Watches.Count ?? 0) > 0 || (_lastDet?.Earbuds.Count ?? 0) > 0;
         var idleDue = mono - _lastCaptureMono >= _opt.IdleCaptureSec;
         var changed = true;
         if (_motionRef is not null)
@@ -366,6 +457,17 @@ public sealed class SgEngine : IDisposable
         ["threshold"] = Math.Round(_capture.AlertThresh, 2),
         ["lastPhoneAt"] = _statLastPhoneUtc?.ToString("O"),
         ["identity"] = _tracker.IdentitySource,
+        ["mouseVetoed"] = _statMouseVetoed,
+        ["framesWithWatch"] = _statWatchFrames,
+        ["framesWithEarbuds"] = _statEarbudsFrames,
+        ["watchRescued"] = _statWatchRescued,
+        ["watchZoomed"] = _statWatchZoomed,
+        ["watchAlerts"] = _statWatchAlerts,
+        ["earbudsAlerts"] = _statEarbudsAlerts,
+        ["maxWatchConf"] = Math.Round(_statMaxWatchConf, 3),
+        ["maxEarbudsConf"] = Math.Round(_statMaxEarbudsConf, 3),
+        ["watchEnabled"] = _watchEnabled,
+        ["earbudsEnabled"] = _earbudsEnabled,
         ["captureRuns"] = _statCaptureRuns,
         ["captureSkipped"] = _statCaptureSkipped,
     };
@@ -373,7 +475,7 @@ public sealed class SgEngine : IDisposable
     public void ResetPrimary() => _tracker.Reset();
 
     /// <summary>Phone check on this thread (CLI / parity): one result per frame.</summary>
-    private CaptureResult RunCaptureNow(Mat frameBgr, List<YuNetFace> faces, double mono)
+    private CaptureResult RunCaptureNow(Mat frameBgr, List<YuNetFace> faces, ScoredBox? primaryFace, double mono)
     {
         if (!ShouldRunCapture(frameBgr, mono))
         {
@@ -382,7 +484,7 @@ public sealed class SgEngine : IDisposable
             return new CaptureResult { ImgSz = _capture.Stage1ImgSz };
         }
         var c0 = Stopwatch.GetTimestamp();
-        var det = _capture.DetectAndClassify(frameBgr, faces);
+        var det = _capture.DetectAndClassify(frameBgr, faces, primaryFace, _watchEnabled, _opt.ShowPoseOverlay);
         NoteCaptureRun(Stopwatch.GetElapsedTime(c0).TotalMilliseconds, mono);
         return det;
     }
@@ -403,7 +505,7 @@ public sealed class SgEngine : IDisposable
     /// Background phone check: picks up a finished result (fresh) and starts the next run on the newest frame
     /// once the CPU rest is over. Between results the last phone result is shown (not counted again).
     /// </summary>
-    private (CaptureResult Det, bool Fresh, Mat? Analysed) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, double mono)
+    private (CaptureResult Det, bool Fresh, Mat? Analysed) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, ScoredBox? primaryFace, double mono)
     {
         var det = _lastDet ?? new CaptureResult { ImgSz = _capture.Stage1ImgSz };
         var fresh = false;
@@ -432,11 +534,13 @@ public sealed class SgEngine : IDisposable
             {
                 var clone = frameBgr.Clone();
                 var snapshotFaces = faces.ToList();
+                var watchOn = _watchEnabled;
+                var pose = _opt.ShowPoseOverlay;
                 _captureFrame = clone;
                 _captureTask = Task.Run(() =>
                 {
                     var c0 = Stopwatch.GetTimestamp();
-                    var r = _capture.DetectAndClassify(clone, snapshotFaces);
+                    var r = _capture.DetectAndClassify(clone, snapshotFaces, primaryFace, watchOn, pose);
                     return (r, Stopwatch.GetElapsedTime(c0).TotalMilliseconds);
                 });
             }
@@ -524,7 +628,10 @@ public sealed class SgEngine : IDisposable
         Session.Update(primary, dtS, mono);
 
         // fresh = a new phone-check result is available this frame (one streak step per phone check).
-        var (det, fresh, analysed) = _opt.AsyncCapture ? NextCaptureAsync(frameBgr, yunetAll, mono) : (RunCaptureNow(frameBgr, yunetAll, mono), true, null);
+        var primaryBox = primary?.Box;
+        var (det, fresh, analysed) = _opt.AsyncCapture
+            ? NextCaptureAsync(frameBgr, yunetAll, primaryBox, mono)
+            : (RunCaptureNow(frameBgr, yunetAll, primaryBox, mono), true, null);
         _analysedFrame?.Dispose();
         _analysedFrame = analysed;
         var maxP = det.FrameMaxProb;
@@ -540,7 +647,8 @@ public sealed class SgEngine : IDisposable
             var wasAlert = AlertActive;
             // Strict mode: a phone in view is enough — lock on this very check (no "pointed at the
             // screen" score, no waiting for a streak of slow CPU checks).
-            phoneSeen = _opt.LockOnAnyPhone && det.Mobiles.Count > 0;
+            // A phone box the mouse model vetoed is a computer mouse, never a phone in view.
+            phoneSeen = _opt.LockOnAnyPhone && det.Outcomes.Any(o => o.Tag != "SAFE: MOUSE");
             if (maxP >= _capture.AlertThresh || phoneSeen)
             {
                 PosStreak++;
@@ -555,6 +663,18 @@ public sealed class SgEngine : IDisposable
             }
             if (AlertActive && !wasAlert) _statAlerts++;
             if (det.Mobiles.Count > 0) { _statFramesWithPhone++; _statLastPhoneUtc = DateTime.UtcNow; }
+            // v3.1 watch / earbuds hysteresis (Python: gate.update(bool(items) and enabled)).
+            _watchGate.Update(det.Watches.Count > 0 && _watchEnabled);
+            _earbudsGate.Update(det.Earbuds.Count > 0 && _earbudsEnabled);
+            if (!_watchGate.Active) _watchArmed = true;
+            if (!_earbudsGate.Active) _earbudsArmed = true;
+            if (det.Watches.Count > 0) _statWatchFrames++;
+            if (det.Earbuds.Count > 0) _statEarbudsFrames++;
+            _statMouseVetoed += det.MouseVetoed;
+            _statWatchRescued += det.WatchRescued;
+            _statWatchZoomed += det.WatchZoomed;
+            _statMaxWatchConf = Math.Max(_statMaxWatchConf, det.MaxWatchConf);
+            _statMaxEarbudsConf = Math.Max(_statMaxEarbudsConf, det.MaxEarbudsConf);
             foreach (var o in det.Outcomes)
             {
                 if (o.Tag == "SAFE: DESK REST") _statSafeDesk++;
@@ -577,17 +697,20 @@ public sealed class SgEngine : IDisposable
         // A fresh phone result was computed on an OLDER frame (a phone check takes seconds on a slow
         // CPU). Draw it on that frame, so the alert picture shows the phone that was actually seen —
         // not the newest frame, where the phone may already be gone.
-        if (fresh && det.Mobiles.Count > 0 && _analysedFrame is { IsDisposed: false } seen && seen.Rows == h && seen.Cols == w)
+        if (fresh && (det.Mobiles.Count > 0 || det.Watches.Count > 0 || det.Earbuds.Count > 0)
+            && _analysedFrame is { IsDisposed: false } seen && seen.Rows == h && seen.Cols == w)
         {
             annotated.Dispose();
             annotated = seen.Clone();
         }
 
+        var gadgets = GadgetHud();
         SgRecorder.RenderAnnotations(annotated, tracked, det, Session, activePid, frontS, AlertActive, PosStreak,
-            streakOn, _fpsEma, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, _capture.UseFallback);
+            streakOn, _fpsEma, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, gadgets);
 
-        _overlay = new LiveOverlay(tracked, det, activePid, frontS, AlertActive, PosStreak, _fpsEma, w, h, DateTime.UtcNow);
+        _overlay = new LiveOverlay(tracked, det, activePid, frontS, AlertActive, PosStreak, _fpsEma, w, h, DateTime.UtcNow, gadgets);
         CheckPersons(tracked, annotated, activePid, frontS);
+        if (fresh) EmitGadgetAlerts(det, annotated, activePid, frontS, mono);
 
         var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS,
             phoneAlert: fresh && phoneSeen);
@@ -604,11 +727,21 @@ public sealed class SgEngine : IDisposable
             ["front_time_hms"] = SgGeometry.FmtHms(frontS),
             ["present_total_s"] = Math.Round(Session.PresentTotalS, 2),
             ["absent_total_s"] = Math.Round(Session.AbsentTotalS, 2),
-            ["alert_active"] = AlertActive,
+            ["alert_active"] = AlertActive || _watchGate.Active || _earbudsGate.Active,
             ["capture_prob"] = Math.Round(maxP, 4),
             ["alert_threshold"] = Math.Round(_capture.AlertThresh, 2),
             ["num_faces"] = tracked.Count,
             ["num_mobiles"] = det.Mobiles.Count,
+            ["num_watches"] = det.Watches.Count,
+            ["num_earbuds"] = det.Earbuds.Count,
+            ["phone_alert_active"] = AlertActive,
+            ["watch_alert_active"] = _watchGate.Active,
+            ["earbuds_alert_active"] = _earbudsGate.Active,
+            ["active_alerts"] = ActiveAlerts(),
+            ["watch_max_conf"] = Math.Round(det.MaxWatchConf, 4),
+            ["earbuds_max_conf"] = Math.Round(det.MaxEarbudsConf, 4),
+            ["mouse_vetoed"] = det.MouseVetoed,
+            ["detections"] = Detections(tracked, det),
             ["fps"] = Math.Round(_fpsEma, 1),
             ["infer_ms"] = Math.Round(inferMs, 1),
             ["snapshot_saved"] = snap,
@@ -648,14 +781,76 @@ public sealed class SgEngine : IDisposable
             det = new CaptureResult
             {
                 Persons = o.Det.Persons, Mobiles = o.Det.Mobiles.Select(S).ToList(), Outcomes = o.Det.Outcomes,
+                Watches = o.Det.Watches.Select(S).ToList(), Earbuds = o.Det.Earbuds.Select(S).ToList(),
                 KinDebug = o.Det.KinDebug, FrameMaxProb = o.Det.FrameMaxProb, ImgSz = o.Det.ImgSz,
             };
         }
         SgRecorder.RenderAnnotations(frameBgr, faces, det, Session, o.Pid, o.FrontS, o.Alert, o.PosStreak,
-            CurrentStreakOn, o.Fps, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, _capture.UseFallback);
+            CurrentStreakOn, o.Fps, _capture.AlertThresh, _opt.ShowPoseOverlay, _recorder.RecordSession, o.Gadgets);
         var age = (DateTime.UtcNow - o.AtUtc).TotalSeconds;
         Cv2.PutText(frameBgr, $"detection {age:0.0}s ago | p={o.Det.FrameMaxProb:0.00}", new Point(8, h - 10),
             HersheyFonts.HersheySimplex, 0.45, age > 10 ? new Scalar(0, 165, 255) : new Scalar(230, 230, 230), 1, LineTypes.AntiAlias);
+    }
+
+    private JsonArray ActiveAlerts()
+    {
+        var a = new JsonArray();
+        if (AlertActive) a.Add("PHONE");
+        if (_watchGate.Active) a.Add("WATCH");
+        if (_earbudsGate.Active) a.Add("EARBUDS");
+        return a;
+    }
+
+    /// <summary>Structured detection list (v3.1 status "detections"): faces, phones (+ outcome), watches, earbuds.</summary>
+    private static JsonArray Detections(List<TrackedFace> tracked, CaptureResult det)
+    {
+        static JsonArray Box(ScoredBox b) => new(Math.Round(b.X1, 1), Math.Round(b.Y1, 1), Math.Round(b.X2, 1), Math.Round(b.Y2, 1));
+        var list = new JsonArray();
+        foreach (var t in tracked)
+            list.Add(new JsonObject
+            {
+                ["class_name"] = "face", ["conf"] = Math.Round(t.Box.Conf, 4), ["bbox_xyxy"] = Box(t.Box),
+                ["person_id"] = t.Pid, ["is_primary"] = t.IsPrimary,
+            });
+        for (var i = 0; i < det.Mobiles.Count; i++)
+        {
+            var o = i < det.Outcomes.Count ? det.Outcomes[i] : new MobileOutcome("SAFE", "SAFE", 0);
+            list.Add(new JsonObject
+            {
+                ["class_name"] = "phone", ["conf"] = Math.Round(det.Mobiles[i].Conf, 4), ["bbox_xyxy"] = Box(det.Mobiles[i]),
+                ["status"] = o.Status, ["label"] = o.Tag, ["capture_prob"] = Math.Round(o.P, 4),
+            });
+        }
+        foreach (var b in det.Watches)
+            list.Add(new JsonObject { ["class_name"] = "wristwatch", ["conf"] = Math.Round(b.Conf, 4), ["bbox_xyxy"] = Box(b) });
+        foreach (var b in det.Earbuds)
+            list.Add(new JsonObject { ["class_name"] = "earbuds", ["conf"] = Math.Round(b.Conf, 4), ["bbox_xyxy"] = Box(b) });
+        return list;
+    }
+
+    /// <summary>
+    /// Watch / earbuds gate just turned on (and this check still sees the item): one WRISTWATCH_ALERT /
+    /// EARBUDS_ALERT with the annotated picture. Re-armed once the gate turns off; never more often than
+    /// the snapshot cooldown per type. Alert only — no lock.
+    /// </summary>
+    private void EmitGadgetAlerts(CaptureResult det, Mat annotated, string pid, double frontS, double mono)
+    {
+        void Try(string evType, string kind, SgStreakGate gate, ref bool armed, ref double lastMono, List<ScoredBox> items, ref long counter)
+        {
+            if (!gate.Active || !armed || items.Count == 0) return;
+            if (mono - lastMono < _opt.SnapshotCooldownSec) return;
+            armed = false;
+            lastMono = mono;
+            counter++;
+            byte[]? jpeg = null;
+            try { Cv2.ImEncode(".jpg", annotated, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, _opt.SnapshotJpegQuality)); }
+            catch { /* the alert still goes out without the picture */ }
+            Session.LogGadgetAlert(evType, kind, items, pid, frontS, jpeg, _opt.SaveSnapshots);
+        }
+        if (_watchEnabled)
+            Try("WRISTWATCH_ALERT", "wristwatch", _watchGate, ref _watchArmed, ref _lastWatchAlertMono, det.Watches, ref _statWatchAlerts);
+        if (_earbudsEnabled)
+            Try("EARBUDS_ALERT", "earbuds", _earbudsGate, ref _earbudsArmed, ref _lastEarbudsAlertMono, det.Earbuds, ref _statEarbudsAlerts);
     }
 
     /// <summary>Finalize videos + CSV/JSON logs and emit SESSION_END. Safe to call twice.</summary>
@@ -678,5 +873,45 @@ public sealed class SgEngine : IDisposable
         _id.Dispose();
         _motionRef?.Dispose();
         _analysedFrame?.Dispose();
+    }
+}
+
+/// <summary>Port of v3.1 StreakGate: on_frames hits in a row turn it on, off_frames misses in a row turn it off.</summary>
+public sealed class SgStreakGate
+{
+    public SgStreakGate(int onFrames, int offFrames)
+    {
+        OnFrames = Math.Max(1, onFrames);
+        OffFrames = Math.Max(1, offFrames);
+    }
+
+    public int OnFrames { get; }
+    public int OffFrames { get; }
+    public int Pos { get; private set; }
+    public int Neg { get; private set; }
+    public bool Active { get; private set; }
+
+    public void Reset()
+    {
+        Pos = 0;
+        Neg = 0;
+        Active = false;
+    }
+
+    public bool Update(bool hit)
+    {
+        if (hit)
+        {
+            Pos++;
+            Neg = 0;
+            if (Pos >= OnFrames) Active = true;
+        }
+        else
+        {
+            Neg++;
+            Pos = 0;
+            if (Neg >= OffFrames) Active = false;
+        }
+        return Active;
     }
 }
