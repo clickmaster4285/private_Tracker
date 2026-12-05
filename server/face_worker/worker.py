@@ -36,6 +36,7 @@ from embed import (
     detect_faces_detail,
     distance_frac_bounds,
     embed_single_face,
+    models_dir,
     ort_thread_count,
     resolve_det_path,
     resolve_rec_path,
@@ -52,8 +53,9 @@ DET_SCORE_THRESHOLD = float(os.environ.get("FACE_WORKER_DET_SCORE", "0.5") or "0
 MIN_FACE_PX = int(os.environ.get("FACE_WORKER_MIN_FACE_PX", "60") or "60")
 
 WORKER_DIR = Path(__file__).resolve().parent
-MODELS_DIR = WORKER_DIR / "models"
 SERVER_ROOT = WORKER_DIR.parent
+# Every model lives flat in server/models; FACE_MODELS_DIR (server/.env) is applied in main().
+MODELS_DIR = SERVER_ROOT / "models"
 SERVER_DOTENV = SERVER_ROOT / ".env"
 
 # Filled in main()
@@ -256,7 +258,7 @@ def ensure_models() -> Path:
         print(f"[FaceWorker]   w600k_r50 = {rec.name} ({rec.stat().st_size} bytes)", flush=True)
     else:
         print(
-            f"[FaceWorker]   w600k_r50 = MISSING — place {REC_FILENAME} under models/ or set "
+            f"[FaceWorker]   w600k_r50 = MISSING — place {REC_FILENAME} under {MODELS_DIR} or set "
             "FACE_BUFFALO_ZIP_URL / FACE_BUFFALO_REC_DOWNLOAD_URL",
             flush=True,
         )
@@ -422,7 +424,7 @@ def process_job(job_id: str) -> dict[str, Any]:
                 "succeeded",
                 "embeddings_deferred",
                 "All images passed single-face checks. "
-                f"Place {REC_FILENAME} under models/ (or FACE_BUFFALO_REC_ONNX) "
+                f"Place {REC_FILENAME} under server/models (or FACE_BUFFALO_REC_ONNX) "
                 "and restart face_worker to persist embeddings.",
             )
             print(f"[FaceWorker] job {job_id} face-check OK; embeddings_deferred", flush=True)
@@ -596,7 +598,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
-    global API_BASE, API_KEY, WORKER_ID, DETECTOR, EMBEDDER, HTTP
+    global API_BASE, API_KEY, WORKER_ID, DETECTOR, EMBEDDER, HTTP, MODELS_DIR
 
     loaded = load_server_dotenv()
     if loaded:
@@ -604,6 +606,7 @@ def main() -> int:
     else:
         print(f"[FaceWorker] warning: {SERVER_DOTENV} not found — using process env only", flush=True)
 
+    MODELS_DIR = models_dir()
     API_BASE = resolve_server_url()
     API_KEY = env("FACE_WORKER_API_KEY")
     WORKER_ID = env("FACE_WORKER_ID") or f"faceworker-{socket.gethostname()}"

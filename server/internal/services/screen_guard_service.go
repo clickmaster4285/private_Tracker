@@ -2,8 +2,8 @@ package services
 
 import (
 	"bytes"
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -16,19 +16,32 @@ import (
 )
 
 // ScreenGuardModelNames is the allowlist served to PCs (DeviceAuth). The PC runs ONNX only.
+// ScreenGuard v3.1 (server/models, flat): 4-class detector (face, phone, wristwatch, earbuds),
+// fusion (active vs passive phone), pose, on-demand COCO mouse veto, YuNet + SFace.
 var ScreenGuardModelNames = []string{
-	"face_detection_yunet_2023mar.onnx",
-	"face_recognition_sface_2021dec.onnx",
-	"stage1_yolo_best.onnx",
-	"yolo11n-pose.onnx",
-	"yolo11x.onnx",
-	"stage3_fusion.onnx",
-	"stage3_config.json",
+	"detector_model.onnx",
+	"fusion_model.onnx",
+	"fusion_config.json",
+	"pose_model.onnx",
+	"mouse_model.onnx",
+	"yunet.onnx",
+	"sface_model.onnx",
 }
 
 var ScreenGuardEventTypes = map[string]bool{
 	"SESSION_START": true, "PERSON_ENTER": true, "PERSON_ABSENT": true,
 	"PERSON_RETURN": true, "CAPTURE_ALERT": true, "PERSON_ALERT": true, "SESSION_END": true,
+	// v3.1 wearables (migration 107): alert only, never a lock.
+	"WRISTWATCH_ALERT": true, "EARBUDS_ALERT": true,
+}
+
+// isScreenGuardAlert: event types copied into the one alert inbox (dlp_alerts, same id).
+func isScreenGuardAlert(eventType string) bool {
+	switch eventType {
+	case "CAPTURE_ALERT", "PERSON_ALERT", "WRISTWATCH_ALERT", "EARBUDS_ALERT":
+		return true
+	}
+	return false
 }
 
 // ScreenGuardModel is one manifest entry.
@@ -60,7 +73,7 @@ func (s *ScreenGuardService) MediaDir() string    { return s.mediaDir }
 func (s *ScreenGuardService) ModelsDir() string   { return s.modelsDir }
 func (s *ScreenGuardService) MaxSnapBytes() int64 { return s.maxSnapBytes }
 
-// resolveModel finds an allowlisted model in the models dir (flat or the handover onnx/ layout).
+// resolveModel finds an allowlisted model in the models dir (flat; an onnx/ sub-folder is also accepted).
 func (s *ScreenGuardService) resolveModel(name string) string {
 	ok := false
 	for _, n := range ScreenGuardModelNames {
@@ -85,12 +98,11 @@ func (s *ScreenGuardService) resolveModel(name string) string {
 // modelDirs: the configured dir as given (relative to the working dir), then relative to the
 // server folder next to bin\ — the API finds its models however it was started.
 //
-// The phone_worker handover keeps its models in phone_worker/models (the old default was
-// phone_worker/screenguard/models). Both are searched, so a moved folder never leaves the PCs
-// without models — the face lock waits for them, so a missing model locks every PC.
+// Every model lives flat in server/models (SCREEN_GUARD_MODELS_DIR=models). "models" is also
+// searched when the env points elsewhere, so a stale setting never leaves the PCs without models.
 func (s *ScreenGuardService) modelDirs() []string {
 	rels := []string{s.modelsDir}
-	for _, alt := range []string{"phone_worker/models", "phone_worker/screenguard/models"} {
+	for _, alt := range []string{"models"} {
 		if filepath.Clean(alt) != filepath.Clean(s.modelsDir) {
 			rels = append(rels, alt)
 		}
@@ -185,7 +197,7 @@ func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuar
 		return false, err
 	}
 	// Every ScreenGuard alert also lands in the one alert inbox (bell / pop-up / All alerts page).
-	if inserted && (ev.EventType == "CAPTURE_ALERT" || ev.EventType == "PERSON_ALERT") {
+	if inserted && isScreenGuardAlert(ev.EventType) {
 		t, sev, note := screenGuardAlertText(ev)
 		action := "alerted"
 		if isLockingAlert(ev) {
@@ -251,6 +263,7 @@ func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string)
 }
 
 // isLockingAlert: a capture alert or a person alert (2+ faces / not the employee) that locked the PC.
+// Wristwatch / earbuds alerts never lock (even if a payload says lock=true).
 func isLockingAlert(ev *repository.ScreenGuardEvent) bool {
 	return (ev.EventType == "CAPTURE_ALERT" || ev.EventType == "PERSON_ALERT") && payloadFlag(ev.Payload, "lock")
 }
@@ -279,11 +292,29 @@ func payloadFlag(payload json.RawMessage, key string) bool {
 // screenGuardAlertText: inbox type, severity and a plain sentence for a ScreenGuard alert.
 func screenGuardAlertText(ev *repository.ScreenGuardEvent) (string, string, string) {
 	var p struct {
-		Reason    string `json:"reason"`
-		FaceCount int    `json:"face_count"`
-		Lock      bool   `json:"lock"`
+		Reason    string   `json:"reason"`
+		FaceCount int      `json:"face_count"`
+		Lock      bool     `json:"lock"`
+		Conf      *float64 `json:"conf"`
+		Count     int      `json:"count"`
 	}
 	_ = json.Unmarshal(ev.Payload, &p)
+	sure := func() string {
+		c := p.Conf
+		if c == nil {
+			c = ev.CaptureProb
+		}
+		if c == nil || *c <= 0 {
+			return ""
+		}
+		return fmt.Sprintf(" (%.0f%% sure)", *c*100)
+	}
+	switch ev.EventType {
+	case "WRISTWATCH_ALERT":
+		return "wristwatch", "high", "A wristwatch / smartwatch was seen on the employee at the PC" + sure() + "."
+	case "EARBUDS_ALERT":
+		return "earbuds", "high", "Earbuds or a handsfree were seen on the employee at the PC" + sure() + "."
+	}
 	locked := ""
 	if p.Lock {
 		locked = " The screen was locked."

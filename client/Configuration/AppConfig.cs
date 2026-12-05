@@ -191,13 +191,24 @@ public class AppConfig
     public bool ScreenGuardEnabled { get; init; } = true;
     /// <summary>Frames analysed per second (CPU budget; the webcam itself runs at ALPHA_WEBCAM_FPS).</summary>
     public double ScreenGuardFps { get; init; } = 2.0;
-    /// <summary>Also run the big COCO yolo11x phone detector (217 MB, slow on CPU).</summary>
-    public bool ScreenGuardCocoFallback { get; init; } = true;
     public double ScreenGuardThreshold { get; init; } = 0.50;
-    /// <summary>Phone model (stage 1) detection confidence.</summary>
-    public double ScreenGuardPhoneConf { get; init; } = 0.20;
-    /// <summary>Backup COCO phone model detection confidence.</summary>
-    public double ScreenGuardCocoPhoneConf { get; init; } = 0.25;
+    // v3.1 4-class detector (face, phone, wristwatch, earbuds): base floor, then one threshold per class.
+    public double ScreenGuardStage1MinConf { get; init; } = 0.10;
+    public double ScreenGuardFaceConf { get; init; } = 0.28;
+    /// <summary>Phone box confidence (v3.1 class_conf.phone).</summary>
+    public double ScreenGuardPhoneConf { get; init; } = 0.28;
+    public double ScreenGuardWatchConf { get; init; } = 0.20;
+    public double ScreenGuardEarbudsConf { get; init; } = 0.25;
+    /// <summary>A "phone" that the COCO model says is a computer mouse is SAFE (runs only when a phone is seen).</summary>
+    public bool ScreenGuardMouseVeto { get; init; } = true;
+    public double ScreenGuardMouseVetoConf { get; init; } = 0.25;
+    /// <summary>Zoom on the employee's wrists (pose) when the full picture finds no watch.</summary>
+    public bool ScreenGuardWristZoom { get; init; } = true;
+    public double ScreenGuardWristZoomConf { get; init; } = 0.25;
+    public int ScreenGuardWatchStreakOn { get; init; } = 2;
+    public int ScreenGuardWatchStreakOff { get; init; } = 5;
+    public int ScreenGuardEarbudsStreakOn { get; init; } = 3;
+    public int ScreenGuardEarbudsStreakOff { get; init; } = 3;
     /// <summary>Phones further than this from the webcam are ignored (cm, from the face size like the face lock). 0 = off.</summary>
     public double ScreenGuardMaxDistanceCm { get; init; } = 70;
     /// <summary>People / phones closer than this (cm) are ignored too. 0 = no near limit.</summary>
@@ -235,7 +246,7 @@ public class AppConfig
     public double ScreenGuardSnapshotCooldownSec { get; init; } = 3.0;
     public double ScreenGuardPrimaryMinHFrac { get; init; } = 0.14;
     public double ScreenGuardAbsentGraceSec { get; init; } = 1.5;
-    public double ScreenGuardReidThreshold { get; init; } = 0.34;
+    public double ScreenGuardReidThreshold { get; init; } = 0.38;
     public bool ScreenGuardRecordSession { get; init; }
     public bool ScreenGuardSaveClips { get; init; } = true;
     public bool ScreenGuardPoseOverlay { get; init; } = true;
@@ -365,11 +376,22 @@ public class AppConfig
             StreamSplitCamPercent = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_SPLIT_CAM_PERCENT"), out var camPct) ? camPct : 25, 10, 50),
             ScreenGuardEnabled = GetEnv("ALPHA_SCREENGUARD_ENABLED") is not ("0" or "false" or "False"),
             ScreenGuardFps = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_FPS"), 2.0), 0.2, 10.0),
-            // Handover parity: config.yaml use_coco_fallback: true (COCO phones + pose faces in the geometry).
-            ScreenGuardCocoFallback = GetEnv("ALPHA_SCREENGUARD_COCO_FALLBACK") is "1" or "true" or "True",
+            // v3.1 (screenguard_v3_handover config.yaml). ALPHA_SCREENGUARD_COCO_FALLBACK / _COCO_PHONE_CONF are
+            // no longer read (the yolo11x fallback is gone; mouse_model.onnx only vetoes mice).
             ScreenGuardThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_THRESHOLD"), 0.50), 0.05, 0.95),
-            ScreenGuardPhoneConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PHONE_CONF"), 0.20), 0.01, 0.95),
-            ScreenGuardCocoPhoneConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_COCO_PHONE_CONF"), 0.25), 0.01, 0.95),
+            ScreenGuardStage1MinConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_STAGE1_MIN_CONF"), 0.10), 0.01, 0.95),
+            ScreenGuardFaceConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_FACE_CONF"), 0.28), 0.01, 0.95),
+            ScreenGuardPhoneConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PHONE_CONF"), 0.28), 0.01, 0.95),
+            ScreenGuardWatchConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_WATCH_CONF"), 0.20), 0.01, 0.95),
+            ScreenGuardEarbudsConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_EARBUDS_CONF"), 0.25), 0.01, 0.95),
+            ScreenGuardMouseVeto = GetEnv("ALPHA_SCREENGUARD_MOUSE_VETO") is not ("0" or "false" or "False"),
+            ScreenGuardMouseVetoConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOUSE_VETO_CONF"), 0.25), 0.01, 0.95),
+            ScreenGuardWristZoom = GetEnv("ALPHA_SCREENGUARD_WRIST_ZOOM") is not ("0" or "false" or "False"),
+            ScreenGuardWristZoomConf = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_WRIST_ZOOM_CONF"), 0.25), 0.01, 0.95),
+            ScreenGuardWatchStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_WATCH_STREAK_ON"), out var sgWOn) ? sgWOn : 2, 1, 20),
+            ScreenGuardWatchStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_WATCH_STREAK_OFF"), out var sgWOff) ? sgWOff : 5, 1, 20),
+            ScreenGuardEarbudsStreakOn = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_EARBUDS_STREAK_ON"), out var sgEOn) ? sgEOn : 3, 1, 20),
+            ScreenGuardEarbudsStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_EARBUDS_STREAK_OFF"), out var sgEOff) ? sgEOff : 3, 1, 20),
             ScreenGuardMaxDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_DISTANCE_CM"), 70), 0, 500),
             ScreenGuardMinDistanceCm = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MIN_DISTANCE_CM"), 50), 0, 500),
             ScreenGuardLockOnMultipleFaces = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_MULTIPLE_FACES") is not ("0" or "false" or "False"),
@@ -390,7 +412,7 @@ public class AppConfig
             ScreenGuardSnapshotCooldownSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_SNAPSHOT_COOLDOWN_SEC"), 3.0), 0.5, 600),
             ScreenGuardPrimaryMinHFrac = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_PRIMARY_MIN_H_FRAC"), 0.14), 0.02, 0.9),
             ScreenGuardAbsentGraceSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ABSENT_GRACE_SEC"), 1.5), 0.2, 120),
-            ScreenGuardReidThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_REID_THRESHOLD"), 0.34), 0.1, 0.9),
+            ScreenGuardReidThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_REID_THRESHOLD"), 0.38), 0.1, 0.9),
             ScreenGuardRecordSession = GetEnv("ALPHA_SCREENGUARD_RECORD_SESSION") is "1" or "true" or "True",
             ScreenGuardSaveClips = GetEnv("ALPHA_SCREENGUARD_SAVE_CLIPS") is not ("0" or "false" or "False"),
             ScreenGuardPoseOverlay = GetEnv("ALPHA_SCREENGUARD_POSE_OVERLAY") is not ("0" or "false" or "False"),

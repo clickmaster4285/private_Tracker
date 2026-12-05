@@ -196,7 +196,8 @@ public static class SgGeometry
         {
             var dxNorm = Math.Abs(phone.Cx - f.Cx) / Math.Max(f.W, 1e-4);
             var dyNorm = Math.Abs(phone.Cy - f.Cy) / Math.Max(f.H, 1e-4);
-            if (dxNorm is >= 0.26 and <= 0.95 && dyNorm <= 0.38 && pxAr >= 1.25)
+            if ((dxNorm is >= 0.26 and <= 0.95 && dyNorm <= 0.38 && pxAr >= 1.25) ||
+                (dxNorm is >= 0.45 and <= 1.20 && dyNorm <= 0.28 && pxAr >= 0.85))
                 return "SAFE: EAR CALL";
         }
         return null;
@@ -249,6 +250,80 @@ public static class SgGeometry
             if (d < bestD) { bestD = d; best = p; }
         }
         return best;
+    }
+
+    /// <summary>
+    /// Pose person nearest the tracked primary face P01 (nose, else bbox centre, within 25 % of the frame
+    /// width); otherwise the largest person in view (v3.1 find_primary_person).
+    /// </summary>
+    public static PosePerson? FindPrimaryPerson(IReadOnlyList<PosePerson> persons, ScoredBox? primaryFace, double imgW, double imgH)
+    {
+        if (persons.Count == 0) return null;
+        if (primaryFace is { } pb)
+        {
+            double fcx = 0.5 * (pb.X1 + pb.X2), fcy = 0.5 * (pb.Y1 + pb.Y2);
+            double Dist(PosePerson p) => KpPx(p, "nose", imgW, imgH) is { } nose
+                ? Hypot(nose.X - fcx, nose.Y - fcy)
+                : Hypot(p.Bbox.Cx * imgW - fcx, p.Bbox.Cy * imgH - fcy);
+            var best = persons[0];
+            var bestD = Dist(best);
+            for (var i = 1; i < persons.Count; i++)
+            {
+                var d = Dist(persons[i]);
+                if (d < bestD) { bestD = d; best = persons[i]; }
+            }
+            if (bestD < 0.25 * imgW) return best;
+        }
+        var largest = persons[0];
+        for (var i = 1; i < persons.Count; i++)
+            if (persons[i].Bbox.W * persons[i].Bbox.H > largest.Bbox.W * largest.Bbox.H) largest = persons[i];
+        return largest;
+    }
+
+    /// <summary>
+    /// v3.1 forearm-segment rescue: a small near-square "phone" box sitting on a wrist → elbow strap point
+    /// (wrist, 15 % and 30 % toward the elbow) of any person is really a smartwatch.
+    /// </summary>
+    public static (List<ScoredBox> Mobiles, List<ScoredBox> Watches) RescueWristSmartwatches(
+        List<ScoredBox> mobiles, List<ScoredBox> watches, IReadOnlyList<PosePerson> persons, int imgW, int imgH)
+    {
+        if (mobiles.Count == 0 || persons.Count == 0) return (mobiles, watches);
+        var strap = new List<(double X, double Y)>();
+        foreach (var p in persons)
+        {
+            foreach (var (wNm, eNm) in new[] { ("left_wrist", "left_elbow"), ("right_wrist", "right_elbow") })
+            {
+                if (KpPx(p, wNm, imgW, imgH) is not { } wPt) continue;
+                strap.Add(wPt);
+                if (KpPx(p, eNm, imgW, imgH) is { } ePt)
+                    foreach (var frac in new[] { 0.15, 0.30 })
+                        strap.Add((wPt.X + frac * (ePt.X - wPt.X), wPt.Y + frac * (ePt.Y - wPt.Y)));
+            }
+        }
+        if (strap.Count == 0) return (mobiles, watches);
+
+        var keptMobiles = new List<ScoredBox>();
+        var outWatches = new List<ScoredBox>(watches);
+        foreach (var box in mobiles)
+        {
+            var bw = Math.Max(1.0, (double)box.X2 - box.X1);
+            var bh = Math.Max(1.0, (double)box.Y2 - box.Y1);
+            var cx = 0.5 * ((double)box.X1 + box.X2);
+            var cy = 0.5 * ((double)box.Y1 + box.Y2);
+            var ar = bh / bw;
+            var smallSquare = Math.Max(bw, bh) <= 0.10 * imgW && ar >= 0.50 && ar <= 1.75;
+            var onStrap = strap.Any(s => Math.Abs(cx - s.X) <= 0.80 * bw && Math.Abs(cy - s.Y) <= 0.80 * bh);
+            if (smallSquare && onStrap)
+            {
+                if (outWatches.All(wb => Iou(box, wb) < 0.30))
+                    outWatches.Add(box);
+            }
+            else
+            {
+                keptMobiles.Add(box);
+            }
+        }
+        return (keptMobiles, outWatches);
     }
 
     /// <summary>The 14 body measurements the Stage 3 MLP was trained on (isotropic pixel space).</summary>

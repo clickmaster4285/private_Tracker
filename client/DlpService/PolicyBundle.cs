@@ -64,6 +64,9 @@ internal sealed class ClientFlags
     public bool? DeleteBlock { get; init; }
     public bool? StartupBlock { get; init; }
     public bool? SingleSession { get; init; }
+    /// <summary>ScreenGuard wristwatch / smartwatch and earbuds / handsfree alerts (null = older server → on).</summary>
+    public bool? ScreenGuardWatch { get; init; }
+    public bool? ScreenGuardEarbuds { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -258,6 +261,8 @@ internal static class PolicyBundleParser
             DeleteBlock = Optional(cf, "deleteBlock"),
             StartupBlock = Optional(cf, "startupBlock"),
             SingleSession = Optional(cf, "singleSession"),
+            ScreenGuardWatch = Optional(cf, "screenguardWatch"),
+            ScreenGuardEarbuds = Optional(cf, "screenguardEarbuds"),
         };
 
         static bool? Optional(JsonElement o, string name) =>

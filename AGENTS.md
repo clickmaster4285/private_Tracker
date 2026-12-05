@@ -3,6 +3,42 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **All models in one flat `server/models/` + ScreenGuard v3.1: phone, wristwatch, earbuds
+>   (+ mouse veto) (server + web + DlpService + client).** Office policy: no phone, watch / smartwatch or
+>   earbuds / handsfree at the PC. **Models:** every model now lives flat in `server/models/` — face
+>   (`det_10g.onnx`, `w600k_r50.onnx`, git-moved from `face_worker/models`) and the 7 ScreenGuard v3.1
+>   files from `C:\projects\models\screenguard_v3_handover` (ONNX only, no `.pt`): `detector_model.onnx`
+>   (4-class YOLO26x 640: face / phone / wristwatch / earbuds), `fusion_model.onnx` + `fusion_config.json`,
+>   `pose_model.onnx` (480), `mouse_model.onnx` (COCO 480, mouse = 64), `yunet.onnx`, `sface_model.onnx`.
+>   `server/phone_worker/models/**` (yolo11x, stage1 v1/v2, stage3_*, old yunet/sface names) and the empty
+>   `face_worker/models` were deleted; `phone_worker/` is now the v3.1 Python reference (`config.yaml` →
+>   `../models/<file>`; `smoke_test.py` passes). Env: `SCREEN_GUARD_MODELS_DIR=models`,
+>   `FACE_MODELS_DIR=models`, `FACE_BUFFALO_DET_ONNX=models/det_10g.onnx`,
+>   `FACE_BUFFALO_REC_ONNX=models/w600k_r50.onnx` (Go defaults likewise; face_worker / camera_worker use
+>   `server/models`). **PC (C# port of v3.1, 166/166 images identical to the Python reference):** 4-class
+>   Stage 1 (floor 0.10, per class face 0.28 / phone 0.28 / watch 0.20 / earbuds 0.25), pose at 480,
+>   forearm-segment smartwatch rescue (always runs, so a watch read as a "phone" never locks the PC via
+>   `LOCK_ON_ANY_PHONE`; phones below `ALPHA_SCREENGUARD_PHONE_CONF` are dropped only after it), P01
+>   wrist zoom (after the 50–70 cm distance filter, which now also drops out-of-area watches / earbuds),
+>   mouse veto (only when a phone is seen → `SAFE: MOUSE`, never alerts), v3.1 second ear-call rule.
+>   Watch gate on 2 / off 5, earbuds on 3 / off 3 → **`WRISTWATCH_ALERT` / `EARBUDS_ALERT`, alert only, no
+>   lock** (camera + screen images, normal pending/upload path); phone capture unchanged (lock + admin
+>   unlock). Watch cyan / earbuds magenta on the live "ScreenGuard Detection" view. Downloader needs the 7
+>   new names and deletes the old v2 files only once the new set is complete. New client keys
+>   `ALPHA_SCREENGUARD_WATCH_STREAK_ON/OFF`, `…_EARBUDS_STREAK_ON/OFF`, `…_MOUSE_VETO`, `…_WRIST_ZOOM`,
+>   per-class conf; `REID_THRESHOLD` 0.38; COCO fallback (`…_COCO_FALLBACK`) removed.
+>   **Server:** migration **107** — `screen_guard_events` type check adds the two alert types (copied to
+>   `dlp_alerts` with the same id as `wristwatch` / `earbuds`, severity high, action alerted, never a
+>   lock row), `org_runtime_settings.screenguard_watch` / `screenguard_earbuds` (default TRUE) + nullable
+>   snapshot columns (NULL = omitted = on). clientFlags `screenguardWatch` / `screenguardEarbuds`; both
+>   depend on `screenGuard` (on pulls ScreenGuard on; ScreenGuard off does NOT store them off, so an
+>   off/on keeps them); rule-set PCs carry the org values. `/screen-guard/summary` counts all alert
+>   types. **Web:** Runtime Policies "Detect wristwatch / smartwatch" and "Detect earbuds / handsfree";
+>   labels on /alerts, toasts, /dlp-alerts; /screen-guard "Alerts" view with `?kind=` filter.
+>   **Deploy:** restart API (**107**; it must serve the new names before PCs update), restart
+>   face_worker + camera_worker, re-bake `config.enc` and rebuild Windows Setup. PCs on older builds ask
+>   for the old model names and lose phone detection until updated (accepted).
+>
 > - 2026-12-05: **Shift-end sign-out loop fixed + extra time adds up per shift + PC reserved while
 >   in shift + shift notice cards (0.0.23, server + web + DlpService + client).** **Root cause (PC
 >   TEST, Face Gate on, EMP-10002 signed out and straight back in, over and over):**
@@ -808,7 +844,7 @@
 > (2 ORT threads) — same as Python on CPU. **Sync:** each event is queued in `pending\` and sent via
 > DeviceAuth multipart `POST /screen-guard/events/upload` (event JSON + alert JPEG), deleted only on
 > `accepted`. **Models:** DeviceAuth `GET /screen-guard/models` (manifest) + `/screen-guard/models/:name`
-> from `SCREEN_GUARD_MODELS_DIR` (default `phone_worker/screenguard/models`, git-ignored); the PC
+> from `SCREEN_GUARD_MODELS_DIR` (then `phone_worker/screenguard/models`; since 2026-12-05 the flat `server/models`); the PC
 > re-downloads a file when its size changes. **Server:** migration **080** `screen_guard_events`
 > (client UUID id, idempotent), snapshots in `SCREEN_GUARD_MEDIA_DIR`; JWT `GET /screen-guard/events`
 > (cursor), `/screen-guard/summary`, `/screen-guard/events/:id/snapshot`; RBAC `screen-guard` under

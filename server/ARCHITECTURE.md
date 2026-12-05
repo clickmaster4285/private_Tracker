@@ -2,6 +2,22 @@
 
 > **Last audited:** 2026-11-14 (auth cookies match main)
 > **Changelog:**
+> - 2026-12-05: **One flat `server/models/` + ScreenGuard v3.1 wearables.** Every ONNX model now lives
+>   in `server/models/` (`SCREEN_GUARD_MODELS_DIR=models`, `FACE_MODELS_DIR=models`,
+>   `FACE_BUFFALO_DET_ONNX=models/det_10g.onnx`, `FACE_BUFFALO_REC_ONNX=models/w600k_r50.onnx`; Go
+>   defaults likewise). `phone_worker/models/**` and `face_worker/models/` are gone; face_worker /
+>   camera_worker / parity_check read `server/models` (FACE_MODELS_DIR). `GET /screen-guard/models`
+>   allowlist = `detector_model.onnx` (4-class v3.1: face, phone, wristwatch, earbuds),
+>   `fusion_model.onnx`, `fusion_config.json`, `pose_model.onnx`, `mouse_model.onnx`, `yunet.onnx`,
+>   `sface_model.onnx` (no yolo11x / COCO fallback). `server/phone_worker` is the v3.1 Python reference
+>   (`config.yaml` points at `../models/<file>`). Migration **107**: `screen_guard_events` accepts
+>   `WRISTWATCH_ALERT` / `EARBUDS_ALERT` (payload `{conf, count, boxes, stats}`; alert only, never a
+>   lock row) — each is copied into `dlp_alerts` with the same id (types `wristwatch` / `earbuds`,
+>   action `alerted`, severity high, plain-English note); `org_runtime_settings.screenguard_watch` /
+>   `screenguard_earbuds` (default TRUE) + nullable snapshot columns on `dlp_policy_client_flags`
+>   (NULL = published before 107 → omitted → PC default on). Wire `clientFlags.screenguardWatch` /
+>   `screenguardEarbuds`; `RuntimeDependsOn` → `screenGuard`; `GET|PUT /settings/runtime` carry them.
+>   Restart API (107).
 > - 2026-12-05: **Face Gate on by default.** Migration **105** sets `machines.face_gate` DEFAULT TRUE.
 >   `Register` (INSERT … ON CONFLICT (machine_id)) never writes `face_gate`, so a newly registered PC
 >   (also after "Forget PC" = `DELETE FROM machines`) gets TRUE and an existing row keeps its value.
@@ -31,7 +47,7 @@
 > - 2026-11-13: **Face verify activity.** Migration **070** `face_verify_events`; DeviceAuth
 >   `GET /face-profiles/me/samples` + image; `POST /face-profiles/verify-events/sync`;
 >   JWT `GET /face-verify/events`; RBAC `users/face-verify`.
-> - 2026-11-13: **Face models hub.** `face_worker/models/` shared by worker `ensure_models()`
+> - 2026-11-13: **Face models hub.** `face_worker/models/` (moved to `server/models/` 2026-12-05) shared by worker `ensure_models()`
 >   (YuNet auto-download; AdaFace disk / `FACE_ADAFACE_DOWNLOAD_URL`) and DeviceAuth
 >   `GET /face-models/packages/yunet|adaface-ir50`. Env `FACE_MODELS_DIR`, `FACE_YUNET_ONNX`.
 >

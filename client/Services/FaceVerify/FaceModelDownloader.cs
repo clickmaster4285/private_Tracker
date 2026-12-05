@@ -67,7 +67,7 @@ public sealed class FaceModelDownloader
         {
             var msg =
                 "buffalo_l w600k_r50 missing locally and API download failed. " +
-                "Ensure face_worker/models/det_10g.onnx and w600k_r50.onnx exist on the API host " +
+                "Ensure server/models/det_10g.onnx and w600k_r50.onnx exist on the API host " +
                 "(served at GET /face-models/packages/buffalo-l-det|buffalo-l-rec), " +
                 "or set ALPHA_FACE_BUFFALO_REC_URL. " +
                 $"Local cache: {FacePaths.RecPath}. ({ex.Message})";

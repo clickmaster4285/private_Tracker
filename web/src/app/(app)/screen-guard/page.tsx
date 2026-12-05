@@ -12,8 +12,10 @@ import { employeesApi, screenGuardApi, type ScreenGuardEvent, type ScreenGuardLo
 
 type View = 'alerts' | 'locks' | 'presence' | 'all';
 
+const ALERT_TYPES = 'CAPTURE_ALERT,PERSON_ALERT,WRISTWATCH_ALERT,EARBUDS_ALERT';
+
 const VIEW_TYPES: Record<View, string | undefined> = {
-  alerts: 'CAPTURE_ALERT,PERSON_ALERT',
+  alerts: ALERT_TYPES,
   locks: undefined,
   presence: 'SESSION_START,PERSON_ENTER,PERSON_ABSENT,PERSON_RETURN,SESSION_END',
   all: undefined,
@@ -22,12 +24,42 @@ const VIEW_TYPES: Record<View, string | undefined> = {
 const EVENT_LABEL: Record<string, { label: string; className: string }> = {
   CAPTURE_ALERT: { label: 'Capture alert', className: 'bg-red-500/15 text-red-600 dark:text-red-400' },
   PERSON_ALERT: { label: 'Person alert', className: 'bg-red-500/15 text-red-600 dark:text-red-400' },
+  WRISTWATCH_ALERT: { label: 'Wristwatch / smartwatch', className: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-400' },
+  EARBUDS_ALERT: { label: 'Earbuds / handsfree', className: 'bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-400' },
   PERSON_ENTER: { label: 'Employee in front', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
   PERSON_RETURN: { label: 'Employee returned', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
   PERSON_ABSENT: { label: 'Employee away', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400' },
   SESSION_START: { label: 'Session start', className: 'bg-muted text-muted-foreground' },
   SESSION_END: { label: 'Session end', className: 'bg-muted text-muted-foreground' },
 };
+
+/** Alert kinds the "Alerts" view can be narrowed to (URL key `kind`). */
+const ALERT_KINDS = [
+  ['', 'All alerts', ALERT_TYPES],
+  ['phone', 'Phone at the screen', 'CAPTURE_ALERT'],
+  ['person', 'Person', 'PERSON_ALERT'],
+  ['watch', 'Wristwatch / smartwatch', 'WRISTWATCH_ALERT'],
+  ['earbuds', 'Earbuds / handsfree', 'EARBUDS_ALERT'],
+] as const;
+
+function isAlertEvent(t: string): boolean {
+  return t === 'CAPTURE_ALERT' || t === 'PERSON_ALERT' || t === 'WRISTWATCH_ALERT' || t === 'EARBUDS_ALERT';
+}
+
+/** Dialog title for one alert. */
+function alertTitle(t: string | undefined): string {
+  if (t === 'PERSON_ALERT') return 'Person alert';
+  if (t === 'WRISTWATCH_ALERT') return 'Wristwatch / smartwatch alert';
+  if (t === 'EARBUDS_ALERT') return 'Earbuds / handsfree alert';
+  return 'Capture alert';
+}
+
+/** Label of the first detail cell in the alert dialog. */
+function alertBadgeLabel(t: string): string {
+  if (t === 'PERSON_ALERT') return 'Reason';
+  if (t === 'WRISTWATCH_ALERT' || t === 'EARBUDS_ALERT') return 'Seen';
+  return 'Capture probability';
+}
 
 const REASON_LABEL: Record<string, string> = {
   capture: 'Screen capture',
@@ -36,8 +68,17 @@ const REASON_LABEL: Record<string, string> = {
   camera_blocked: 'Camera blocked',
 };
 
-/** Short label for an alert: "97%" for a capture, the reason for a person alert. */
+/**
+ * Short label for an alert: "97%" for a capture, the reason for a person alert,
+ * "Watch 87%" / "Earbuds 2 · 91%" for an item alert (payload conf + count from the PC).
+ */
 function alertBadge(ev: ScreenGuardEvent): string {
+  if (ev.eventType === 'WRISTWATCH_ALERT' || ev.eventType === 'EARBUDS_ALERT') {
+    const name = ev.eventType === 'WRISTWATCH_ALERT' ? 'Watch' : 'Earbuds';
+    const conf = typeof ev.payload?.conf === 'number' ? ev.payload.conf : null;
+    const count = typeof ev.payload?.count === 'number' && ev.payload.count > 1 ? ` ${ev.payload.count}` : '';
+    return `${name}${count}${conf != null ? ` · ${Math.round(conf * 100)}%` : ''}`;
+  }
   if (ev.eventType === 'PERSON_ALERT') {
     const reason = typeof ev.payload?.reason === 'string' ? ev.payload.reason : 'multiple_persons';
     const faces = typeof ev.payload?.face_count === 'number' ? ` (${ev.payload.face_count})` : '';
@@ -381,13 +422,15 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
 }
 
 function ScreenGuardInner() {
-  const { filter, setFilter, extra, setExtra } = useUrlActivityFilter<{ employeeId: string; view: string }>(
-    { employeeId: {}, view: {} },
-    { employeeId: '', view: 'alerts' },
+  const { filter, setFilter, extra, setExtra } = useUrlActivityFilter<{ employeeId: string; view: string; kind: string }>(
+    { employeeId: {}, view: {}, kind: {} },
+    { employeeId: '', view: 'alerts', kind: '' },
     'today',
   );
   const view: View =
     extra.view === 'presence' || extra.view === 'all' || extra.view === 'locks' ? extra.view : 'alerts';
+  const kind = ALERT_KINDS.find(([k]) => k === extra.kind) ?? ALERT_KINDS[0];
+  const listType = view === 'alerts' ? kind[2] : VIEW_TYPES[view];
   const [open, setOpen] = useState<ScreenGuardEvent | null>(null);
 
   const employeesQuery = useQuery({
@@ -411,9 +454,9 @@ function ScreenGuardInner() {
   });
 
   const events = useInfiniteQuery({
-    queryKey: ['screen-guard', 'events', base, view],
+    queryKey: ['screen-guard', 'events', base, view, listType],
     queryFn: ({ pageParam }) =>
-      screenGuardApi.list({ ...base, type: VIEW_TYPES[view], cursor: pageParam || undefined, limit: 40 }),
+      screenGuardApi.list({ ...base, type: listType, cursor: pageParam || undefined, limit: 40 }),
     initialPageParam: '',
     getNextPageParam: (last) => (last.hasMore && last.nextCursor ? last.nextCursor : undefined),
     placeholderData: keepPreviousData,
@@ -448,8 +491,9 @@ function ScreenGuardInner() {
             <div>
               <h3 className="font-display font-semibold text-foreground">Screen Capture Guard</h3>
               <p className="text-xs text-muted-foreground">
-                The shift webcam watches for a phone aimed at the screen and tracks whether the enrolled employee is in
-                front of the PC. Analysed on each PC; alerts arrive here with a snapshot.
+                The shift webcam watches for a phone aimed at the screen, a wristwatch / smartwatch or earbuds /
+                handsfree on the employee, and tracks whether the enrolled employee is in front of the PC. Analysed on
+                each PC; alerts arrive here with a camera photo and a screenshot.
               </p>
             </div>
           </div>
@@ -486,7 +530,7 @@ function ScreenGuardInner() {
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
           <Tile
             icon={Smartphone}
-            label="Capture alerts"
+            label="Alerts"
             value={String(s?.alerts ?? 0)}
             hint={s?.lastAlertAt ? `last ${fmtTime(s.lastAlertAt)}` : 'none in range'}
           />
@@ -503,7 +547,7 @@ function ScreenGuardInner() {
         <div className="flex gap-2">
           {(
             [
-              ['alerts', 'Capture alerts'],
+              ['alerts', 'Alerts'],
               ['locks', 'Blocked screens'],
               ['presence', 'Presence timeline'],
               ['all', 'All events'],
@@ -522,6 +566,23 @@ function ScreenGuardInner() {
           ))}
         </div>
 
+        {view === 'alerts' && (
+          <div className="flex flex-wrap gap-1.5">
+            {ALERT_KINDS.map(([k, label]) => (
+              <button
+                key={k || 'all'}
+                type="button"
+                onClick={() => setExtra({ kind: k })}
+                className={`h-7 rounded-full px-3 text-xs border ${
+                  kind[0] === k ? 'bg-foreground text-background border-foreground' : 'border-border hover:bg-muted'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {view === 'locks' ? (
           <BlockedScreens base={base} />
         ) : events.isLoading ? (
@@ -535,7 +596,7 @@ function ScreenGuardInner() {
           </div>
         ) : rows.length === 0 ? (
           <p className="py-10 text-center text-sm text-muted-foreground">
-            {view === 'alerts' ? 'No capture alerts in this range.' : 'No events in this range.'}
+            {view === 'alerts' ? 'No alerts in this range.' : 'No events in this range.'}
           </p>
         ) : view === 'alerts' ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -550,9 +611,21 @@ function ScreenGuardInner() {
                 <div className="p-2 space-y-0.5">
                   <div className="flex items-center justify-between text-sm">
                     <span className="font-medium truncate">{ev.employeeName || ev.employeeId}</span>
-                    <span className="text-red-600 dark:text-red-400 font-semibold">{alertBadge(ev)}</span>
+                    <span
+                      className={`font-semibold ${
+                        ev.eventType === 'WRISTWATCH_ALERT'
+                          ? 'text-cyan-700 dark:text-cyan-400'
+                          : ev.eventType === 'EARBUDS_ALERT'
+                            ? 'text-fuchsia-700 dark:text-fuchsia-400'
+                            : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {alertBadge(ev)}
+                    </span>
                   </div>
-                  <div className="text-xs text-muted-foreground">{fmtTime(ev.occurredAt)}</div>
+                  <div className="text-xs text-muted-foreground">
+                    {EVENT_LABEL[ev.eventType]?.label ?? ev.eventType} · {fmtTime(ev.occurredAt)}
+                  </div>
                   <div className="text-xs text-muted-foreground">
                     {ev.personId || 'Not identified'} · in front {hms(ev.frontS)}
                   </div>
@@ -585,7 +658,7 @@ function ScreenGuardInner() {
                       <td className="px-3 py-2">{ev.employeeName || ev.employeeId}</td>
                       <td className="px-3 py-2">
                         <span className={`rounded px-2 py-0.5 text-xs font-medium ${meta.className}`}>{meta.label}</span>
-                        {(ev.eventType === 'PERSON_ALERT' || (ev.eventType === 'CAPTURE_ALERT' && ev.captureProb != null)) && (
+                        {isAlertEvent(ev.eventType) && (ev.eventType !== 'CAPTURE_ALERT' || ev.captureProb != null) && (
                           <span className="ml-2 text-xs text-muted-foreground">{alertBadge(ev)}</span>
                         )}
                       </td>
@@ -616,7 +689,7 @@ function ScreenGuardInner() {
         <DialogContent className="max-w-4xl">
           <DialogHeader>
             <DialogTitle>
-              {open?.eventType === 'PERSON_ALERT' ? 'Person alert' : 'Capture alert'} — {open?.employeeName || open?.employeeId} ·{' '}
+              {alertTitle(open?.eventType)} — {open?.employeeName || open?.employeeId} ·{' '}
               {open ? fmtTime(open.occurredAt) : ''}
             </DialogTitle>
           </DialogHeader>
@@ -627,7 +700,7 @@ function ScreenGuardInner() {
             <div className="grid grid-cols-2 gap-2 text-sm md:grid-cols-4">
               <div>
                 <div className="text-xs text-muted-foreground">
-                  {open.eventType === 'PERSON_ALERT' ? 'Reason' : 'Capture probability'}
+                  {alertBadgeLabel(open.eventType)}
                 </div>
                 {alertBadge(open)}
               </div>

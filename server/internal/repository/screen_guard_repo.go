@@ -183,13 +183,14 @@ func (r *ScreenGuardRepo) Summary(ctx context.Context, f ScreenGuardListFilter) 
 			SELECT DISTINCT ON (session_id) session_id, present_total_s, absent_total_s
 			FROM ev ORDER BY session_id, occurred_at DESC, present_total_s DESC
 		)
+		-- Alerts / last alert: every alert type (the web tile lists all four); max probability stays phone-only.
 		SELECT
-			(SELECT COUNT(*) FROM ev WHERE event_type = 'CAPTURE_ALERT'),
+			(SELECT COUNT(*) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT')),
 			(SELECT COUNT(*) FROM last_per_session),
 			(SELECT COUNT(DISTINCT employee_id) FROM ev),
 			COALESCE((SELECT SUM(present_total_s) FROM last_per_session), 0),
 			COALESCE((SELECT SUM(absent_total_s) FROM last_per_session), 0),
-			(SELECT MAX(occurred_at) FROM ev WHERE event_type = 'CAPTURE_ALERT'),
+			(SELECT MAX(occurred_at) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT')),
 			COALESCE((SELECT MAX(capture_prob) FROM ev WHERE event_type = 'CAPTURE_ALERT'), 0)`, args...).
 		Scan(&s.Alerts, &s.Sessions, &s.Employees, &s.PresentTotalS, &s.AbsentTotalS, &s.LastAlertAt, &s.MaxCaptureProb)
 	if err != nil {

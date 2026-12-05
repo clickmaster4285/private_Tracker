@@ -1,5 +1,4 @@
 @echo off
-setlocal
 cd /d "%~dp0"
-python run_live.py --config config.yaml --backend onnx %*
-endlocal
+python run_live.py --print-events
+pause

@@ -26,7 +26,18 @@ ARC_FACE_5PTS = np.array(
 )
 
 WORKER_DIR = Path(__file__).resolve().parent
-MODELS_DIR = WORKER_DIR / "models"
+SERVER_ROOT = WORKER_DIR.parent
+# Every model of the product lives flat in server/models (FACE_MODELS_DIR, relative to server/).
+MODELS_DIR = SERVER_ROOT / "models"
+
+
+def models_dir() -> Path:
+    """server/models, or FACE_MODELS_DIR (relative paths resolve against the server folder)."""
+    raw = (os.environ.get("FACE_MODELS_DIR") or "").strip()
+    if not raw:
+        return MODELS_DIR
+    p = Path(raw)
+    return p if p.is_absolute() else (SERVER_ROOT / p)
 DET_FILENAME = "det_10g.onnx"
 REC_FILENAME = "w600k_r50.onnx"
 MODEL_ID = "buffalo-l-w600k-r50"
@@ -150,9 +161,9 @@ def _candidate_paths(raw: str, filename: str) -> list[Path]:
         if p.is_absolute():
             add(p)
         else:
+            add((SERVER_ROOT / p))  # server/.env uses models/... (relative to server/)
             add((WORKER_DIR / p))
-            add((WORKER_DIR.parent / p))  # server/.env often uses face_worker/models/...
-            add(MODELS_DIR / p.name)
+            add(models_dir() / p.name)
     buffalo_dir = env("FACE_BUFFALO_DIR")
     if buffalo_dir:
         bd = Path(buffalo_dir)
@@ -161,6 +172,7 @@ def _candidate_paths(raw: str, filename: str) -> list[Path]:
             add(WORKER_DIR.parent / bd / filename)
         else:
             add(bd / filename)
+    add(models_dir() / filename)
     add(MODELS_DIR / filename)
     return out
 

@@ -26,14 +26,14 @@ type LiveStreamEnabler interface {
 
 // RuntimeSettingsService is the web-facing source of truth for fleet feature flags.
 type RuntimeSettingsService struct {
-	repo     *repository.RuntimeSettingsRepo
-	dlp      *DlpService
-	envLive  bool // LIVE_STREAM_ENABLED from env (hybrid floor)
-	envCam   bool // CAMERA_ATTENDANCE_GATE_ENABLED from env
-	envDlp   bool // unused on server; documented for symmetry
-	cache    atomic.Pointer[models.OrgRuntimeSettings]
-	stream   LiveStreamEnabler
-	mu       sync.Mutex
+	repo    *repository.RuntimeSettingsRepo
+	dlp     *DlpService
+	envLive bool // LIVE_STREAM_ENABLED from env (hybrid floor)
+	envCam  bool // CAMERA_ATTENDANCE_GATE_ENABLED from env
+	envDlp  bool // unused on server; documented for symmetry
+	cache   atomic.Pointer[models.OrgRuntimeSettings]
+	stream  LiveStreamEnabler
+	mu      sync.Mutex
 }
 
 func NewRuntimeSettingsService(
@@ -78,6 +78,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
 		DownloadBlock: false, UploadBlock: false, PortBlock: true,
+		ScreenGuardWatch: true, ScreenGuardEarbuds: true,
 	}
 }
 
@@ -118,37 +119,17 @@ var RuntimeDependsOn = map[string][]string{
 	"policyGate":        {"dlpEnabled"},
 	"cameraGate":        {"dlpEnabled"},
 	"screenGuard":       {"webcam"},
+	// ScreenGuard v3.1 wearables: the PC's ScreenGuard does the detection.
+	"screenguardWatch":   {"screenGuard"},
+	"screenguardEarbuds": {"screenGuard"},
 }
 
-func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRuntimeSettingsRequest, userID string) (*dto.RuntimeSettingsResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// noCascadeOff: dependents kept as they are when what they need is switched off.
+var noCascadeOff = map[string]bool{"screenguardWatch": true, "screenguardEarbuds": true}
 
-	patch := map[string]bool{}
-	put := func(key string, v *bool) {
-		if v != nil {
-			patch[key] = *v
-		}
-	}
-	put("usbBlock", req.UsbBlock)
-	put("fileTransferBlock", req.FileTransferBlock)
-	put("networkLockdown", req.NetworkLockdown)
-	put("appBlock", req.AppBlock)
-	put("faceVerify", req.FaceVerify)
-	put("screenGuard", req.ScreenGuard)
-	put("webcam", req.Webcam)
-	put("screenshots", req.Screenshots)
-	put("liveStream", req.LiveStream)
-	put("antivirus", req.Antivirus)
-	put("cameraGate", req.CameraGate)
-	put("loginReboot", req.LoginReboot)
-	put("logonHours", req.LogonHours)
-	put("policyGate", req.PolicyGate)
-	put("dlpEnabled", req.DlpEnabled)
-	put("downloadBlock", req.DownloadBlock)
-	put("uploadBlock", req.UploadBlock)
-	put("portBlock", req.PortBlock)
-
+// cascadeRuntimePatch applies RuntimeDependsOn to a switch patch: off cascades to dependents
+// (except noCascadeOff), on pulls in what the switch needs.
+func cascadeRuntimePatch(patch map[string]bool) {
 	// A switch turned OFF also turns off everything that needs it (DLP master off = every blocker
 	// off; webcam off = ScreenGuard off). An explicit "off" wins over an "on" in the same request.
 	for {
@@ -158,6 +139,12 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 				continue
 			}
 			for dependent, deps := range RuntimeDependsOn {
+				// Wearable switches are not cascaded off with ScreenGuard: the PC only runs them while
+				// ScreenGuard is on anyway, and keeping them stored means a ScreenGuard off/on does not
+				// silently leave watch / earbuds detection off.
+				if noCascadeOff[dependent] {
+					continue
+				}
 				for _, d := range deps {
 					if d == key {
 						if v, set := patch[dependent]; !set || v {
@@ -192,6 +179,40 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 			break
 		}
 	}
+}
+
+func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRuntimeSettingsRequest, userID string) (*dto.RuntimeSettingsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	patch := map[string]bool{}
+	put := func(key string, v *bool) {
+		if v != nil {
+			patch[key] = *v
+		}
+	}
+	put("usbBlock", req.UsbBlock)
+	put("fileTransferBlock", req.FileTransferBlock)
+	put("networkLockdown", req.NetworkLockdown)
+	put("appBlock", req.AppBlock)
+	put("faceVerify", req.FaceVerify)
+	put("screenGuard", req.ScreenGuard)
+	put("webcam", req.Webcam)
+	put("screenshots", req.Screenshots)
+	put("liveStream", req.LiveStream)
+	put("antivirus", req.Antivirus)
+	put("cameraGate", req.CameraGate)
+	put("loginReboot", req.LoginReboot)
+	put("logonHours", req.LogonHours)
+	put("policyGate", req.PolicyGate)
+	put("dlpEnabled", req.DlpEnabled)
+	put("downloadBlock", req.DownloadBlock)
+	put("uploadBlock", req.UploadBlock)
+	put("portBlock", req.PortBlock)
+	put("screenguardWatch", req.ScreenGuardWatch)
+	put("screenguardEarbuds", req.ScreenGuardEarbuds)
+
+	cascadeRuntimePatch(patch)
 
 	var by *string
 	if userID != "" {

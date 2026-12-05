@@ -522,7 +522,7 @@ func (h *FaceHandler) ModelManifest(c echo.Context) error {
 }
 
 // DownloadModelPackage handles DeviceAuth GET /face-models/packages/:packageId
-// Serves buffalo_l ONNX from face_worker/models. Clients cache under LocalAppData.
+// Serves buffalo_l ONNX from server/models (flat, FACE_MODELS_DIR). Clients cache under LocalAppData.
 func (h *FaceHandler) DownloadModelPackage(c echo.Context) error {
 	id := strings.TrimSpace(c.Param("packageId"))
 	var path, filename string
@@ -531,13 +531,13 @@ func (h *FaceHandler) DownloadModelPackage(c echo.Context) error {
 		path = h.resolveBuffaloDetPackage()
 		filename = "det_10g.onnx"
 		if path == "" {
-			return echo.NewHTTPError(http.StatusNotFound, "buffalo_l det_10g missing on API (face_worker/models or FACE_BUFFALO_DET_ONNX)")
+			return echo.NewHTTPError(http.StatusNotFound, "buffalo_l det_10g missing on API (server/models or FACE_BUFFALO_DET_ONNX)")
 		}
 	case "buffalo-l-rec", "w600k_r50", "w600k_r50.onnx", "buffalo-l":
 		path = h.resolveBuffaloRecPackage()
 		filename = "w600k_r50.onnx"
 		if path == "" {
-			return echo.NewHTTPError(http.StatusNotFound, "buffalo_l w600k_r50 missing on API (FACE_BUFFALO_REC_ONNX)")
+			return echo.NewHTTPError(http.StatusNotFound, "buffalo_l w600k_r50 missing on API (server/models or FACE_BUFFALO_REC_ONNX)")
 		}
 	default:
 		return echo.NewHTTPError(http.StatusNotFound, "unknown face model package")
@@ -567,16 +567,13 @@ func (h *FaceHandler) resolvePackageFile(explicit string, minSize int64, names .
 		candidates = append(candidates, p)
 	}
 	add(explicit)
-	if explicit != "" && !filepath.IsAbs(explicit) && !strings.HasPrefix(explicit, "face_worker"+string(filepath.Separator)) {
-		add(filepath.Join("face_worker", explicit))
-	}
 	dir := strings.TrimSpace(h.modelsDir)
 	if dir == "" {
-		dir = filepath.Join("face_worker", "models")
+		dir = "models"
 	}
 	for _, name := range names {
 		add(filepath.Join(dir, name))
-		add(filepath.Join("face_worker", "models", name))
+		add(filepath.Join("models", name)) // every model lives flat in server/models
 	}
 	if wd, err := os.Getwd(); err == nil {
 		n := len(candidates)

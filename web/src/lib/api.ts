@@ -2014,6 +2014,8 @@ export type ScreenGuardEventType =
   | 'PERSON_RETURN'
   | 'CAPTURE_ALERT'
   | 'PERSON_ALERT'
+  | 'WRISTWATCH_ALERT'
+  | 'EARBUDS_ALERT'
   | 'SESSION_END';
 
 export interface ScreenGuardEvent {
@@ -3332,6 +3334,10 @@ export interface RuntimeSettings {
   uploadBlock: boolean;
   /** Port Control (Device Specs → Ports) on the PCs. */
   portBlock: boolean;
+  /** ScreenGuard: alert when a wristwatch / smartwatch is seen on the employee (alert only). */
+  screenguardWatch: boolean;
+  /** ScreenGuard: alert when earbuds / a handsfree are seen on the employee (alert only). */
+  screenguardEarbuds: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

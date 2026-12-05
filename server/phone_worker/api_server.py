@@ -1,17 +1,30 @@
-"""Local loopback (127.0.0.1) FastAPI + WebSocket microservice for host-app integration."""
+"""Local loopback (127.0.0.1) FastAPI + WebSocket microservice for host-app integration (ScreenGuard v3.1)."""
+
+import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import asyncio
 from contextlib import asynccontextmanager
-import os
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from screenguard import ScreenGuardEngine, load_config
+from screenguard import ScreenGuardEngine, __version__, load_config
+
+
+class AlertConfigPatch(BaseModel):
+    watch_enabled: Optional[bool] = None
+    earbuds_enabled: Optional[bool] = None
+    wrist_zoom: Optional[bool] = None
+    mouse_veto: Optional[bool] = None
+    phone_threshold: Optional[float] = None
+    watch_conf: Optional[float] = None
+    earbuds_conf: Optional[float] = None
 
 
 class ServiceState:
@@ -23,13 +36,13 @@ class ServiceState:
         self.latest_jpeg: bytes = b""
         self.stop_flag = False
         self.engine = ScreenGuardEngine(config_path=config_path, on_event=self._on_event)
-        self.cam_thread: threading.Thread | None = None
+        self.cam_thread: Optional[threading.Thread] = None
 
     def _on_event(self, ev: Dict[str, Any]) -> None:
         with self.lock:
             self.event_queue.append(ev)
-            if len(self.event_queue) > 200:
-                self.event_queue = self.event_queue[-200:]
+            if len(self.event_queue) > 300:
+                self.event_queue = self.event_queue[-300:]
 
     def start_camera_worker(self) -> None:
         if not self.own_camera or self.cam_thread is not None:
@@ -68,7 +81,7 @@ class ServiceState:
 
 OWN_CAMERA = os.environ.get("SCREENGUARD_OWN_CAMERA", "0") == "1"
 CONFIG_PATH = os.environ.get("SCREENGUARD_CONFIG", "config.yaml")
-state: ServiceState | None = None
+state: Optional[ServiceState] = None
 
 
 @asynccontextmanager
@@ -82,7 +95,19 @@ async def lifespan(app: FastAPI):
         state.shutdown()
 
 
-app = FastAPI(title="ScreenGuard Local Integration API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="ScreenGuard AI v3.1 Integration API", version=__version__, lifespan=lifespan)
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    return JSONResponse({
+        "ok": state is not None,
+        "version": __version__,
+        "backend": state.engine.detector.backend if state else "onnx",
+        "stage1_model": state.engine.detector.stage1_path.name if state else None,
+        "device": state.engine.detector.device_label if state else None,
+        "classes": {0: "face", 1: "phone", 2: "wristwatch", 3: "earbuds"},
+    })
 
 
 @app.get("/status")
@@ -100,9 +125,18 @@ def reset_primary() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Primary face enrollment cleared; next foreground face locks as P01."})
 
 
+@app.post("/config/alerts")
+def update_alerts(patch: AlertConfigPatch) -> JSONResponse:
+    """Dynamically toggle watch/earbuds alerts, wrist-zoom, mouse-veto, or thresholds at runtime."""
+    assert state is not None
+    with state.lock:
+        updated = state.engine.update_alert_config(**patch.model_dump())
+    return JSONResponse({"ok": True, "config": updated})
+
+
 @app.post("/analyze_frame")
 async def analyze_frame(file: UploadFile = File(...)) -> JSONResponse:
-    """Receive a single BGR/JPEG frame from the host application when the host app owns the webcam."""
+    """Receive a single JPEG/PNG frame from the host application when the host app owns the webcam."""
     assert state is not None
     data = await file.read()
     arr = np.frombuffer(data, dtype=np.uint8)
@@ -119,6 +153,7 @@ async def analyze_frame(file: UploadFile = File(...)) -> JSONResponse:
 
 @app.get("/stream")
 async def mjpeg_stream():
+    """Live annotated MJPEG stream for embedding directly into a browser/Electron/desktop UI."""
     async def _gen():
         while state is not None and not state.stop_flag:
             with state.lock:
@@ -132,6 +167,7 @@ async def mjpeg_stream():
 
 @app.websocket("/ws/events")
 async def ws_events(websocket: WebSocket) -> None:
+    """Push real-time JSON events: PERSON_ENTER/ABSENT/RETURN, PHONE_CAPTURE_ALERT, WRISTWATCH_ALERT, EARBUDS_ALERT."""
     await websocket.accept()
     sent_count = 0
     try:

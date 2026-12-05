@@ -16,7 +16,7 @@ python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\act
 pip install -r requirements.txt
 ```
 
-Place InsightFace **buffalo_l** ONNX under `models/` (commercial license required for production):
+Place InsightFace **buffalo_l** ONNX under `server/models/` (one flat folder for every model; `FACE_MODELS_DIR`) (commercial license required for production):
 
 - `det_10g.onnx` — SCRFD detector
 - `w600k_r50.onnx` — recognition (512-D)
@@ -62,12 +62,12 @@ Health: `GET http://127.0.0.1:8010/healthz` → `buffalo: true|false`
 
 **Cutover:** AdaFace embeddings are incompatible. After deploying buffalo_l, reprocess every enrollment job (or HR re-enroll) so Postgres holds `model_id=buffalo-l-w600k-r50` vectors.
 
-## Models directory (`models/`)
+## Models directory (`server/models/`, `FACE_MODELS_DIR`)
 
 On startup the worker runs `ensure_models()`:
 
 1. If `det_10g.onnx` / `w600k_r50.onnx` are missing → download InsightFace **buffalo_l.zip**
-   (override with `FACE_BUFFALO_ZIP_URL`) and extract both ONNX files into `models/`
+   (override with `FACE_BUFFALO_ZIP_URL`) and extract both ONNX files into `server/models/`
 2. Optional single-file URLs (`FACE_BUFFALO_*_DOWNLOAD_URL`) are tried first
 3. **det_10g** is required to start; **w600k_r50** required for embeddings
 

@@ -7,9 +7,10 @@ namespace client.Services.ScreenGuard;
 /// <summary>
 /// Headless check of the ScreenGuard flow on still images (no camera, no server):
 ///   client.exe --screenguard-analyze &lt;modelsDir&gt; &lt;out.jsonl&gt; &lt;image&gt; [image …]
-/// Each image is one frame (0.5 s apart). Writes one JSON line per frame (status + every phone
-/// box with its Stage 2/3 outcome) and keeps the session folder (events, CSV, summary, alerts)
-/// next to the output file — used to compare with the Python handover.
+/// Each image is one frame (0.5 s apart). Writes one JSON line per frame (status + "detections":
+/// faces, phones with their mouse / Stage 2 / Stage 3 outcome, wristwatches, earbuds) and keeps the
+/// session folder (events incl. WRISTWATCH_ALERT / EARBUDS_ALERT, CSV, summary, alerts) next to the
+/// output file — used to compare with the Python v3.1 handover (ALPHA_SCREENGUARD_CLI_PARITY=1).
 /// </summary>
 public static class ScreenGuardCli
 {
@@ -73,6 +74,20 @@ public static class ScreenGuardCli
         // ALPHA_SCREENGUARD_CLI_FRAME_SEC) to measure how long alerts take; prints the time of every event.
         var realtime = Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_REALTIME") == "1";
         var opt = ScreenGuardOptions.FromConfig(cfg) with { AsyncCapture = realtime && Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_ASYNC") != "0" };
+        // ALPHA_SCREENGUARD_CLI_PARITY=1: exact screenguard_v3_handover config.yaml detection settings, no
+        // detection area (Python has none), CPU only — for a side-by-side check with detector.py. Set in
+        // code because the .env loaded above overwrites the process environment.
+        if (Environment.GetEnvironmentVariable("ALPHA_SCREENGUARD_CLI_PARITY") == "1")
+        {
+            Environment.SetEnvironmentVariable("ALPHA_SCREENGUARD_GPU", "false");
+            opt = opt with
+            {
+                Stage1MinConf = 0.10, FaceConf = 0.28, PhoneConf = 0.28, WatchConf = 0.20, EarbudsConf = 0.25,
+                PoseKptConf = 0.25, MouseVeto = true, MouseVetoConf = 0.25, WristZoom = true, WristZoomConf = 0.25,
+                Threshold = 0.50, MinDistanceCm = 0, MaxDistanceCm = 0, ShowPoseOverlay = true,
+                WatchEnabled = true, EarbudsEnabled = true, MotionThreshold = 0,
+            };
+        }
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var sessionDir = Path.Combine(Path.GetDirectoryName(outPath)!, "cs_session");
         if (Directory.Exists(sessionDir)) Directory.Delete(sessionDir, true);

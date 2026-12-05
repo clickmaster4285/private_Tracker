@@ -142,6 +142,15 @@ public static class RuntimeFeatureFlags
     public static bool ScreenGuard(AppConfig c) =>
         c.ScreenGuardEnabled && (Current?.ScreenGuard ?? true);
 
+    /// <summary>
+    /// ScreenGuard wristwatch / smartwatch alerts (web Runtime Policies "Detect wristwatch / smartwatch").
+    /// Not published yet (older server / first start) = on. Needs <see cref="ScreenGuard"/> too.
+    /// </summary>
+    public static bool ScreenGuardWatch(AppConfig c) => Current?.ScreenGuardWatch ?? true;
+
+    /// <summary>ScreenGuard earbuds / handsfree alerts (web "Detect earbuds / handsfree"). Absent = on.</summary>
+    public static bool ScreenGuardEarbuds(AppConfig c) => Current?.ScreenGuardEarbuds ?? true;
+
     public static bool LiveStream(AppConfig c) =>
         c.StreamEnabled && (Current?.LiveStream ?? true);
 
@@ -153,5 +162,7 @@ public static class RuntimeFeatureFlags
         public bool Screenshots { get; set; } = true;
         public bool LiveStream { get; set; } = true;
         public bool PolicyGate { get; set; } = true;
+        public bool? ScreenGuardWatch { get; set; }
+        public bool? ScreenGuardEarbuds { get; set; }
     }
 }

@@ -1,15 +1,14 @@
-# Core runtime (works immediately with bundled .pt + YuNet/SFace .onnx)
+# ScreenGuard AI v3.1 — Pure ONNX Runtime Dependencies (NO PyTorch or Ultralytics required!)
 numpy>=1.26.0
 opencv-python>=4.9.0
 pyyaml>=6.0
-torch>=2.1.0
-torchvision>=0.16.0
-ultralytics>=8.3.0
 
-# Optional: Local loopback REST/WebSocket microservice (api_server.py)
+# Choose ONE ONNX Runtime package:
+#   - On CPU-only PCs:          pip install onnxruntime>=1.17.0
+#   - On NVIDIA CUDA GPUs:      pip install onnxruntime-gpu>=1.17.0
+onnxruntime>=1.17.0
+
+# Optional: Local loopback REST + WebSocket microservice (api_server.py)
 fastapi>=0.110.0
 uvicorn[standard]>=0.27.0
-
-# Optional: ONNX export & ONNX Runtime inference (export_onnx.py / backend="onnx")
-# onnx>=1.15.0
-# onnxruntime-gpu>=1.17.0   # Use onnxruntime>=1.17.0 on CPU-only PCs
+python-multipart>=0.0.9

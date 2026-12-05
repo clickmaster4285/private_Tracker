@@ -76,6 +76,9 @@ internal static class ClientFlagsStore
         public bool DlpEnabled { get; set; } = true;
         public bool? DownloadBlock { get; set; }
         public bool? UploadBlock { get; set; }
+        // Read by the tracker (RuntimeFeatureFlags): null = not published yet → detection on.
+        public bool? ScreenGuardWatch { get; set; }
+        public bool? ScreenGuardEarbuds { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -96,6 +99,8 @@ internal static class ClientFlagsStore
             DlpEnabled = f.DlpEnabled,
             DownloadBlock = f.DownloadBlock,
             UploadBlock = f.UploadBlock,
+            ScreenGuardWatch = f.ScreenGuardWatch,
+            ScreenGuardEarbuds = f.ScreenGuardEarbuds,
         };
 
         public ClientFlags ToFlags() => new()
@@ -117,6 +122,8 @@ internal static class ClientFlagsStore
             DlpEnabled = DlpEnabled,
             DownloadBlock = DownloadBlock,
             UploadBlock = UploadBlock,
+            ScreenGuardWatch = ScreenGuardWatch,
+            ScreenGuardEarbuds = ScreenGuardEarbuds,
         };
     }
 }
