@@ -49,3 +49,5 @@ vendor/
 
 # ── Python virtual environments ──────────
 /.venv/
+/models/
+*.onnx
