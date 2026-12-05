@@ -3,6 +3,20 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **Fix: an employee whose Windows account was created again could never sign in
+>   (server).** Lab PC TEST after **Forget PC** + assigning again: the PC re-created account `Amir`
+>   with a NEW SID (…-1009, profile `C:\Users\Amir.Test`), but EMP-10002's tracker sign-in from
+>   12-04 was still bound to the old account (…-1004). `POST /auth/employee-login` returned 409
+>   "already signed in from Windows account 'Test\Amir'" every 30 s, so the tracker ran but never
+>   signed in: no webcam, no screenshots, no face models ("camera or face models not available"),
+>   and the web has had no "Remove current device" since 12-04. Now the PC's assignment on the web is
+>   the authority: when `machine_assignments` maps the employee to the requesting SID on a PC with
+>   that hostname, `DeviceRepo.ReleaseStaleWindowsBinding` revokes the other-SID bindings in the same
+>   statement and the login goes on (server log line `employee-login: … released N old sign-in(s)`).
+>   No matching assignment → the old 409 stays. Verified: rolled-back SQL (assigned SID → release 1;
+>   unassigned SID → 0, refused), `go test` handlers + repository; live on TEST 09:54:30 — signed in,
+>   webcam opened 09:54:33, first screenshot on the server 09:54:54. Restart API.
+>
 > - 2026-12-05: **Face Gate is on by default (server + web).** Migration **105**
 >   `machines.face_gate` DEFAULT TRUE (was FALSE since 094): every PC that registers — new install,
 >   or again after **Forget PC** (which also deletes that PC's assignments, shift assignments and
