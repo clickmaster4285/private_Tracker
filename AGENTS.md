@@ -3,6 +3,23 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **`app_blocked` alerts only when the employee opens something (DlpService).** Lab DB:
+>   2,410 `app_blocked` alerts in 3 days, none a person: `AppBlockAlertWorker` turned EVERY AppLocker
+>   8004/8022/8007 event into an alert. Top sources: the tracker's own `powershell` probes
+>   (`HardwareDeviceWatcherService` 30 s, `PortDeviceCollector` 60 s, `ProcessCollector`) = 966,
+>   337 with no name ("an app", field names not read), Defender `DefenderSessionHelper`, Intel
+>   `igfxEM`, `SecurityHealthHost`, `rundll32`, `SearchProtocolHost` (Windows Search indexer),
+>   `mobsync`, `wlrmdr`, Run-key / Active Setup programs at sign-in. New `AppBlockLauncher` looks at
+>   the process that asked for the start (AppLocker `TargetProcessId`): product (or a child of it) →
+>   no alert; service (session 0) or Windows-folder host (svchost, taskhostw, SecurityHealthSystray…)
+>   → no alert; Explorer < 120 s old (sign-in start-up) → no alert; Explorer / Start / Search / an app
+>   the user runs → alert. Store apps (8022) are activated by Windows' broker, so they always alert
+>   (once per app per 10 min); name read from `Fqbn`. Launcher gone → judged by folder (Windows /
+>   `ProgramData\Microsoft` = no alert). Events with no file / package name are dropped. Tests
+>   `AppBlockLauncherTests`. Not fixed here: those tracker PowerShell probes still fail under lockdown
+>   (AppLocker allows powershell for SYSTEM only), so peripherals / port scan get no data. Rebuild
+>   Windows Setup.
+>
 > - 2026-12-05: **All models in one flat `server/models/` + ScreenGuard v3.1: phone, wristwatch, earbuds
 >   (+ mouse veto) (server + web + DlpService + client).** Office policy: no phone, watch / smartwatch or
 >   earbuds / handsfree at the PC. **Models:** every model now lives flat in `server/models/` — face
