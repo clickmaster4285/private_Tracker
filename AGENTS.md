@@ -3,6 +3,54 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **Shift-end sign-out loop fixed + extra time adds up per shift + PC reserved while
+>   in shift + shift notice cards (0.0.23, server + web + DlpService + client).** **Root cause (PC
+>   TEST, Face Gate on, EMP-10002 signed out and straight back in, over and over):**
+>   `ShiftEndEnforcer` signed out (Lock + `ExitWindowsEx`) on ONE 5 s check that said "outside
+>   shift" — an admin deleting then re-adding extra time, or editing shift assignments, briefly
+>   closed the shift; and `FaceGate.OpenProfile` opened the recognised employee's profile with no
+>   shift check, so the gate signed them right back in. **Fixes:** (1) **ShiftEndEnforcer** asks
+>   for a fresh shift (pipe `RequestPolicyPull` + tracker pull, again half-way) and waits up to
+>   45 s: a copy saying OPEN cancels at once, "closed" is believed only at the deadline (offline →
+>   cached copy trusted); card "Checking for extra time…", then a 5 s countdown card, one last
+>   look (open → "Extra time received — your shift now ends at HH:mm"), then sign-out. Signed in
+>   outside the shift: card at the start of the 60 s grace, countdown in the last 5 s.
+>   (2) **Face Gate** refuses before opening a profile: `pc_in_use` ("This PC is in use by X until
+>   HH:mm"), `no_shift`, `outside_shift` ("Your shift starts today/tomorrow/<weekday> at HH:mm") —
+>   shown on the gate screen for 6 s. Uses the service `ShiftStore` only when fetched < 30 min ago
+>   (else allow, as before — the store is not refreshed while logon hours are off / paused);
+>   skipped for an employee whose restrictions were removed (TrackingStop); refusal logs +
+>   shift re-download at most once a minute per employee. **Cumulative extra time (migration
+>   106):** `shift_extensions.before_shift_id / after_shift_id` (FK shifts, ON DELETE SET NULL).
+>   A grant is attached when given: today → the block of touching shifts containing now, else the
+>   latest ended block, else the next one (after = its last-ending shift, before = its
+>   first-starting); inside an overnight shift that began yesterday → that shift (grant moved to
+>   yesterday's work date); other dates → the day's first/last shift. `GET /schedules/me` BAKES the
+>   minutes into the dated `shifts[]` (SUM per shift and side, cap 720, window < 24 h; fields
+>   `extraBeforeMinutes` / `extraAfterMinutes`; `date` = local date of the extended START) and
+>   `extensions` is now always `[]`. Owner example: A 09–10 +10 +10 → 10:20; add B 10–11 → one
+>   window to 11:00 (A's +20 absorbed); +30 now → attached to B → 11:30. Clients no longer drop a
+>   dated window by holiday (the server already does; `date` may be the day before). Extension list
+>   adds `beforeShiftName` / `afterShiftName`; Employees badge = SUM (was MAX). ⚠️ Existing
+>   overlapping grants now ADD UP (was max per day). ⚠️ PCs older than 0.0.19 (weeklyPattern +
+>   extensions only) get NO extra time from this server — update them to 0.0.23. **PC reserved:**
+>   `ShiftReservation` (DlpService): an employee SIGNED IN and inside their (extended) shift keeps
+>   the PC; another employee is refused at the Face Gate, and with the gate off
+>   `SessionSwitchWorker` signs the LATER sign-in out (first-seen order; sessions already being
+>   signed out are ignored; admins / gate account / unrestricted employees never). Signed out early
+>   → the next employee may sign in at once. `LogonHoursPlan.OpenNow` = merged-window state.
+>   **Shift notice cards (tracker, `ShiftNoticeService` + `Services/ShiftNotice/*`):** small
+>   topmost cards that never take focus (bottom-right, max 3): ends in 15 / 5 / 1 min, "+N minutes
+>   extra time given — now ends at HH:mm", "Shift X (HH:mm–HH:mm) assigned to you today/tomorrow",
+>   "your shift was changed", sign-out countdown. **Web:** "Shifts — <name>" dialog has no PC field;
+>   `POST /shift-assignments` without `machineId` stores the shift on EVERY PC the employee is
+>   assigned to (409 when none; a replacement only on PCs shared with the replaced employee);
+>   rows that differ only by PC show once. Give Extra Time explains that grants add up and shows
+>   today's total per shift. Verified: `go build`/`go vet`/`go test ./internal/...`, `npx tsc
+>   --noEmit`, `dotnet build` DlpService + client 0 errors, `dotnet test client.Tests` 454/454.
+>   Not yet seen on a real PC (cards, countdown, gate refusal) — Installer-Parity. **Deploy:**
+>   restart API (**106**); rebuild Windows Setup (**0.0.23**).
+>
 > - 2026-12-05: **Fix: an employee whose Windows account was created again could never sign in
 >   (server).** Lab PC TEST after **Forget PC** + assigning again: the PC re-created account `Amir`
 >   with a NEW SID (…-1009, profile `C:\Users\Amir.Test`), but EMP-10002's tracker sign-in from

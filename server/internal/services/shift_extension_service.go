@@ -50,6 +50,24 @@ func (s *TimeAttendanceService) CreateShiftExtension(ctx context.Context, in dto
 		return nil, err
 	}
 	rec.CreatedBy = createdBy
+	before, after, moveTo, err := s.resolveExtensionAttachment(ctx, rec.EmployeeID, rec.StartDate, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if moveTo != nil {
+		// Granted today while the employee is inside an overnight shift that started yesterday:
+		// the minutes belong to that shift, whose work date is yesterday.
+		if rec.EndDate.Equal(rec.StartDate) {
+			rec.EndDate = *moveTo
+		}
+		rec.StartDate = *moveTo
+	}
+	if before > 0 && rec.BeforeMinutes > 0 {
+		rec.BeforeShiftID = &before
+	}
+	if after > 0 && rec.AfterMinutes > 0 {
+		rec.AfterShiftID = &after
+	}
 	created, err := s.repo.CreateShiftExtension(ctx, *rec)
 	if err != nil {
 		return nil, err
@@ -107,47 +125,69 @@ func validateShiftExtension(in dto.ShiftExtensionInput) (*repository.ShiftExtens
 	}, nil
 }
 
-// scheduleExtensionDays expands the employee's grants into one entry per work date in the
-// window the PC plans for (yesterday … +8 days, shift timezone). Overlapping grants on the
-// same date take the larger value on each side.
-func (s *TimeAttendanceService) scheduleExtensionDays(ctx context.Context, employeeID string, location *time.Location) ([]dto.ShiftExtensionDay, error) {
-	now := time.Now().In(location)
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	from, to := today.AddDate(0, 0, -1), today.AddDate(0, 0, 8)
-	rows, err := s.repo.ListShiftExtensions(ctx, employeeID, from, to)
-	if err != nil {
-		return nil, err
+// resolveExtensionAttachment finds the shifts a grant starting on startDate belongs to (see
+// extensionAttachment): the employee's ACTIVE shifts that date (main + extra, minus replaced,
+// none on a holiday), in the schedule's timezone. 0 = none.
+//
+// When startDate is today and the employee is right now inside an overnight shift that started
+// YESTERDAY (and no shift of today contains now), the grant belongs to that running shift:
+// moveTo = yesterday's date (UTC calendar date) so the minutes are baked on its work date.
+func (s *TimeAttendanceService) resolveExtensionAttachment(ctx context.Context, employeeID string, startDate, now time.Time) (int, int, *time.Time, error) {
+	sched, err := s.loadSchedule(ctx, employeeID)
+	if err != nil || sched == nil {
+		return 0, 0, nil, err
 	}
-	return expandShiftExtensions(rows, from, to), nil
-}
-
-func expandShiftExtensions(rows []repository.ShiftExtensionRecord, from, to time.Time) []dto.ShiftExtensionDay {
-	byDate := map[string]*dto.ShiftExtensionDay{}
-	order := make([]string, 0)
-	for _, r := range rows {
-		start := dateOnly(r.StartDate)
-		end := dateOnly(r.EndDate)
-		for d := maxTime(start, from); !d.After(minTime(end, to)); d = d.AddDate(0, 0, 1) {
-			key := d.Format("2006-01-02")
-			day, ok := byDate[key]
-			if !ok {
-				day = &dto.ShiftExtensionDay{Date: key}
-				byDate[key] = day
-				order = append(order, key)
-			}
-			if r.BeforeMinutes > day.BeforeMinutes {
-				day.BeforeMinutes = r.BeforeMinutes
-			}
-			if r.AfterMinutes > day.AfterMinutes {
-				day.AfterMinutes = r.AfterMinutes
+	loc, err := time.LoadLocation(sched.Timezone)
+	if err != nil {
+		loc = time.UTC
+	}
+	activeOn := func(date time.Time) ([]dayShift, error) {
+		dayStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, loc)
+		assigns, err := s.repo.ListShiftAssignmentsTouching(ctx, employeeID, dayStart.AddDate(0, 0, -1), dayStart.AddDate(0, 0, 1))
+		if err != nil {
+			return nil, err
+		}
+		dayUTC := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, time.UTC)
+		holidays, err := s.repo.ListHolidays(ctx, dayUTC, dayUTC)
+		if err != nil {
+			return nil, err
+		}
+		active := make([]dayShift, 0, 3)
+		for _, ds := range buildDayShifts(employeeID, dayStart, loc, sched, assigns, len(holidays) > 0) {
+			if ds.Active {
+				active = append(active, ds)
 			}
 		}
+		return active, nil
 	}
-	out := make([]dto.ShiftExtensionDay, 0, len(order))
-	for _, k := range order {
-		out = append(out, *byDate[k])
+	active, err := activeOn(startDate)
+	if err != nil {
+		return 0, 0, nil, err
 	}
-	return out
+	local := now.In(loc)
+	isToday := local.Year() == startDate.Year() && local.Month() == startDate.Month() && local.Day() == startDate.Day()
+	if isToday && !anyContains(active, now) {
+		yesterday := dateOnly(startDate).AddDate(0, 0, -1)
+		prev, err := activeOn(yesterday)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		if anyContains(prev, now) {
+			before, after := extensionAttachment(prev, now, true)
+			return before, after, &yesterday, nil
+		}
+	}
+	before, after := extensionAttachment(active, now, isToday)
+	return before, after, nil, nil
+}
+
+func anyContains(shifts []dayShift, now time.Time) bool {
+	for _, ds := range shifts {
+		if !now.Before(ds.Start) && now.Before(ds.End) {
+			return true
+		}
+	}
+	return false
 }
 
 func dateOnly(t time.Time) time.Time {
@@ -165,5 +205,8 @@ func shiftExtensionResponse(r repository.ShiftExtensionRecord) dto.ShiftExtensio
 		Reason:        r.Reason,
 		CreatedBy:     r.CreatedBy,
 		CreatedAt:     r.CreatedAt,
+
+		BeforeShiftName: r.BeforeShiftName,
+		AfterShiftName:  r.AfterShiftName,
 	}
 }

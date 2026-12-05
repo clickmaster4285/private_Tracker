@@ -30,6 +30,10 @@ type ShiftExtensionResponse struct {
 	Reason        string    `json:"reason"`
 	CreatedBy     string    `json:"createdBy"`
 	CreatedAt     time.Time `json:"createdAt"`
+	// The shift the minutes were given to ("" = older grant / no shift that day → the day's
+	// first (before) / last (after) shift).
+	BeforeShiftName string `json:"beforeShiftName"`
+	AfterShiftName  string `json:"afterShiftName"`
 }
 
 type ShiftExtensionListResponse struct {

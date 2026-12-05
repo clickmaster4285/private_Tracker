@@ -22,8 +22,12 @@ public static class ShiftUnlockGate
         schedule != null && (schedule.WeeklyPattern.Count > 0 || schedule.Dated != null);
 
     /// <summary>One shift on one work date from the server's <c>shifts</c> list (several per day
-    /// when the employee has extra / replacement shifts). End &lt;= Start = ends the next day.</summary>
-    public sealed record DatedWindow(string Date, string Start, string End);
+    /// when the employee has extra / replacement shifts). End &lt;= Start = ends the next day.
+    /// Newer servers bake the admin's extra time into Start/End and report it in
+    /// <paramref name="ExtraBeforeMinutes"/> / <paramref name="ExtraAfterMinutes"/> (display only).</summary>
+    public sealed record DatedWindow(
+        string Date, string Start, string End,
+        string Name = "", int ShiftId = 0, int ExtraBeforeMinutes = 0, int ExtraAfterMinutes = 0);
 
     /// <summary>Extra time an admin gave for one work date ("Give extra time").</summary>
     public sealed record Extra(int BeforeMinutes, int AfterMinutes);
@@ -129,7 +133,8 @@ public static class ShiftUnlockGate
         var raw = new List<(string Date, DateTime S, DateTime E)>();
         foreach (var w in schedule.Dated ?? [])
         {
-            if (schedule.HolidayDates.Contains(w.Date)) continue;
+            // No holiday filter here: the server already leaves holiday work dates out, and Date is the
+            // local date of the window START (extra time before the start may move it to the day before).
             if (!DateTime.TryParseExact(w.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
                 || !TimeSpan.TryParse(w.Start, CultureInfo.InvariantCulture, out var s)
                 || !TimeSpan.TryParse(w.End, CultureInfo.InvariantCulture, out var e))
@@ -184,8 +189,10 @@ public static class ShiftUnlockGate
             if (date.Length > 10) date = date[..10];
             var start = Str("start");
             var end = Str("end");
+            int Int(string n) => x.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i) ? i : 0;
             if (date.Length == 10 && start.Length > 0 && end.Length > 0)
-                result.Add(new DatedWindow(date, start, end));
+                result.Add(new DatedWindow(date, start, end,
+                    Str("name"), Int("shiftId"), Math.Max(0, Int("extraBeforeMinutes")), Math.Max(0, Int("extraAfterMinutes"))));
         }
         return result;
     }

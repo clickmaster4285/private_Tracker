@@ -37,10 +37,6 @@ func (s *TimeAttendanceService) GetSchedule(ctx context.Context, employeeID stri
 	if err != nil {
 		return nil, err
 	}
-	extensions, err := s.scheduleExtensionDays(ctx, employeeID, location)
-	if err != nil {
-		return nil, err
-	}
 	dated, err := s.datedShifts(ctx, employeeID, schedule, location)
 	if err != nil {
 		return nil, err
@@ -48,7 +44,9 @@ func (s *TimeAttendanceService) GetSchedule(ctx context.Context, employeeID stri
 	return &dto.ScheduleResponse{
 		DatedShifts:   true,
 		Shifts:        dated,
-		Extensions:    extensions,
+		// Extra time is already inside Shifts (baked per shift, cumulative). Always empty here so
+		// a PC that also applies "extensions" never adds the minutes twice.
+		Extensions:    []dto.ShiftExtensionDay{},
 		ID:            strconv.Itoa(schedule.ShiftID),
 		Timezone:      schedule.Timezone,
 		GraceMinutes:  schedule.GraceMinutes,

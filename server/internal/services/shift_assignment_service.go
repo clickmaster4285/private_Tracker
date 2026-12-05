@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -129,7 +130,22 @@ func buildDayShifts(employeeID string, dayStart time.Time, loc *time.Location,
 		if c := coveredBy(a.ShiftID, a.MachineUUID); c != nil {
 			ds.Active, ds.ReplacedByID, ds.ReplacedByName = false, c.EmployeeID, c.EmployeeName
 		}
-		out = append(out, ds)
+		// The same extra shift is stored once per PC of the employee (POST without machineId);
+		// on one date it is ONE shift — keep the first copy, active wins over replaced.
+		dup := false
+		for i := range out {
+			o := &out[i]
+			if o.Kind == ds.Kind && o.ShiftID == ds.ShiftID && o.ReplacesID == ds.ReplacesID && o.Start.Equal(ds.Start) {
+				dup = true
+				if !o.Active && ds.Active {
+					*o = ds
+				}
+				break
+			}
+		}
+		if !dup {
+			out = append(out, ds)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 	return out
@@ -175,17 +191,28 @@ func (s *TimeAttendanceService) datedShifts(ctx context.Context, employeeID stri
 	for _, h := range holidays {
 		isHoliday[h.Date.Format("2006-01-02")] = true
 	}
+	// Extra time is baked into the windows (see shift_extension_bake.go).
+	grants, err := s.repo.ListShiftExtensions(ctx, employeeID,
+		time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, time.UTC),
+		time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		return nil, err
+	}
 	out := make([]dto.DatedShift, 0)
 	for d := from; !d.After(to); d = d.AddDate(0, 0, 1) {
 		key := d.Format("2006-01-02")
+		active := make([]dayShift, 0, 3)
 		for _, ds := range buildDayShifts(employeeID, d, loc, sched, assigns, isHoliday[key]) {
-			if !ds.Active {
-				continue
+			if ds.Active {
+				active = append(active, ds)
 			}
-			start, end := ds.Start.In(loc), ds.End.In(loc)
+		}
+		for _, b := range bakeShiftExtensions(time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC), active, grants) {
+			start, end := b.Start.In(loc), b.End.In(loc)
 			out = append(out, dto.DatedShift{
 				Date: start.Format("2006-01-02"), Start: start.Format("15:04"), End: end.Format("15:04"),
-				ShiftID: ds.ShiftID, Name: ds.Name, Kind: ds.Kind, ReplacesEmployeeID: ds.ReplacesID,
+				ShiftID: b.ShiftID, Name: b.Name, Kind: b.Kind, ReplacesEmployeeID: b.ReplacesID,
+				ExtraBeforeMinutes: b.ExtraBefore, ExtraAfterMinutes: b.ExtraAfter,
 			})
 		}
 	}
@@ -365,12 +392,17 @@ func timesOverlap(aStart, aEnd, bStart, bEnd string) bool {
 }
 
 // CreateShiftAssignment checks every rule, stores the extra shift and pokes the PCs.
+//
+// machineId is optional: empty = the shift applies on EVERY PC the employee is assigned to (an
+// employee always works on their own PC(s)); a replacement then uses the employee's PCs the
+// replaced employee is also assigned to. Every PC is checked first, then one row per PC is
+// stored, and the first row is returned.
 func (s *TimeAttendanceService) CreateShiftAssignment(ctx context.Context, in dto.ShiftAssignmentInput, createdBy string) (*dto.ShiftAssignmentResponse, error) {
 	emp := strings.TrimSpace(in.EmployeeID)
 	machine := strings.TrimSpace(in.MachineID)
 	replaces := strings.TrimSpace(in.ReplacesEmployeeID)
-	if emp == "" || machine == "" || in.ShiftID <= 0 {
-		return nil, fmt.Errorf("employeeId, shiftId and machineId are required")
+	if emp == "" || in.ShiftID <= 0 {
+		return nil, fmt.Errorf("employeeId and shiftId are required")
 	}
 	if replaces == emp {
 		return nil, fmt.Errorf("an employee cannot replace themselves")
@@ -403,67 +435,47 @@ func (s *TimeAttendanceService) CreateShiftAssignment(ctx context.Context, in dt
 		return nil, fmt.Errorf("shift not found")
 	}
 
-	// Rule: the employee (and the replaced employee) must be assigned to this PC.
-	people, err := s.repo.EmployeesOnMachine(ctx, machine)
-	if err != nil {
-		return nil, err
-	}
-	var me, them *repository.MachinePerson
-	for i := range people {
-		switch people[i].EmployeeID {
-		case emp:
-			me = &people[i]
-		case replaces:
-			them = &people[i]
+	// Which PCs.
+	pcs := []repository.EmployeePC{{MachineUUID: machine}}
+	if machine == "" {
+		all, err := s.repo.MachinesOfEmployee(ctx, emp)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if me == nil {
-		return nil, conflictf("This employee is not assigned to that PC. Assign them to the PC first (Device Specs → PCs), or pick one of their PCs.")
-	}
-	onPC, err := s.repo.ListShiftAssignmentsOnMachine(ctx, machine, start, end)
-	if err != nil {
-		return nil, err
-	}
-
-	// Rule: a replacement covers a shift the replaced employee really has on this same PC.
-	if replaces != "" {
-		if them == nil {
-			return nil, conflictf("The employee being replaced is not assigned to this PC — a replacement must be on the same PC.")
+		if len(all) == 0 {
+			return nil, conflictf("This employee is not assigned to any PC yet. Assign them to a PC first (Device Specs → PCs).")
 		}
-		has := them.MainShiftID == in.ShiftID
-		for _, a := range onPC {
-			if a.EmployeeID == replaces && a.ShiftID == in.ShiftID {
-				has = true
+		pcs = all
+		if replaces != "" {
+			shared := make([]repository.EmployeePC, 0, len(all))
+			for _, pc := range all {
+				people, err := s.repo.EmployeesOnMachine(ctx, pc.MachineUUID)
+				if err != nil {
+					return nil, err
+				}
+				for _, p := range people {
+					if p.EmployeeID == replaces {
+						shared = append(shared, pc)
+						break
+					}
+				}
 			}
-			if a.ReplacesEmployeeID == replaces && a.ShiftID == in.ShiftID && a.EmployeeID != emp {
-				return nil, conflictf("%s is already being replaced on the %s shift by %s on those dates.", them.Name, shift.Name, a.EmployeeName)
+			if len(shared) == 0 {
+				return nil, conflictf("The employee being replaced does not use any of this employee's PCs — a replacement must be on the same PC.")
 			}
-		}
-		if !has {
-			return nil, conflictf("%s does not have the %s shift on this PC, so it cannot be covered.", them.Name, shift.Name)
+			pcs = shared
 		}
 	}
 
-	// Rule: the same shift is never held by two employees on the same PC on the same dates.
-	if me.MainShiftID == in.ShiftID {
-		return nil, conflictf("%s is already this employee's main shift.", shift.Name)
-	}
-	for _, p := range people {
-		if p.EmployeeID != emp && p.EmployeeID != replaces && p.MainShiftID == in.ShiftID {
-			return nil, conflictf("%s already has the %s shift on this PC. To cover for %s, choose \"Replacing %s\".", p.Name, shift.Name, p.Name, p.Name)
+	// Rules per PC (all PCs are checked before anything is stored).
+	for _, pc := range pcs {
+		if err := s.checkShiftAssignmentOnPC(ctx, emp, replaces, in.ShiftID, shift, pc.MachineUUID, start, end); err != nil {
+			var c *ShiftAssignmentConflict
+			if len(pcs) > 1 && pc.Name != "" && errors.As(err, &c) {
+				return nil, conflictf("PC %s: %s", pc.Name, c.Msg)
+			}
+			return nil, err
 		}
-	}
-	for _, a := range onPC {
-		if a.ShiftID != in.ShiftID || !datesOverlap(start, end, a.StartDate, a.EndDate) {
-			continue
-		}
-		if a.EmployeeID == emp {
-			return nil, conflictf("This employee already has the %s shift on this PC on those dates.", shift.Name)
-		}
-		if a.EmployeeID == replaces || (replaces != "" && a.ReplacesEmployeeID == replaces) {
-			continue
-		}
-		return nil, conflictf("%s already has the %s shift on this PC on those dates.", a.EmployeeName, shift.Name)
 	}
 
 	// Rule: one employee's shifts never overlap in time.
@@ -491,20 +503,95 @@ func (s *TimeAttendanceService) CreateShiftAssignment(ctx context.Context, in dt
 		}
 	}
 
-	id, err := s.repo.CreateShiftAssignment(ctx, repository.NewShiftAssignment{
-		EmployeeID: emp, ShiftID: in.ShiftID, MachineUUID: machine, StartDate: start, EndDate: end,
-		ReplacesEmployeeID: replaces, Reason: strings.TrimSpace(in.Reason), CreatedBy: createdBy,
-	})
-	if err != nil {
-		return nil, err
+	ids := make([]string, 0, len(pcs))
+	for _, pc := range pcs {
+		id, err := s.repo.CreateShiftAssignment(ctx, repository.NewShiftAssignment{
+			EmployeeID: emp, ShiftID: in.ShiftID, MachineUUID: pc.MachineUUID, StartDate: start, EndDate: end,
+			ReplacesEmployeeID: replaces, Reason: strings.TrimSpace(in.Reason), CreatedBy: createdBy,
+		})
+		if err != nil {
+			for _, done := range ids { // best effort: never leave half of a multi-PC grant behind
+				_, _ = s.repo.DeleteShiftAssignment(ctx, done)
+			}
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
 	s.notifyChanged()
-	rec, err := s.repo.GetShiftAssignment(ctx, id)
+	rec, err := s.repo.GetShiftAssignment(ctx, ids[0])
 	if err != nil || rec == nil {
-		return &dto.ShiftAssignmentResponse{ID: id}, err
+		return &dto.ShiftAssignmentResponse{ID: ids[0]}, err
 	}
 	resp := shiftAssignmentResponse(*rec, emp)
 	return &resp, nil
+}
+
+// checkShiftAssignmentOnPC applies the per-PC rules of an extra shift on one PC.
+func (s *TimeAttendanceService) checkShiftAssignmentOnPC(ctx context.Context, emp, replaces string, shiftID int,
+	shift *repository.ShiftRef, machine string, start time.Time, end *time.Time) error {
+	// Rule: the employee (and the replaced employee) must be assigned to this PC.
+	people, err := s.repo.EmployeesOnMachine(ctx, machine)
+	if err != nil {
+		return err
+	}
+	var me, them *repository.MachinePerson
+	for i := range people {
+		switch people[i].EmployeeID {
+		case emp:
+			me = &people[i]
+		case replaces:
+			them = &people[i]
+		}
+	}
+	if me == nil {
+		return conflictf("This employee is not assigned to that PC. Assign them to the PC first (Device Specs → PCs), or pick one of their PCs.")
+	}
+	onPC, err := s.repo.ListShiftAssignmentsOnMachine(ctx, machine, start, end)
+	if err != nil {
+		return err
+	}
+
+	// Rule: a replacement covers a shift the replaced employee really has on this same PC.
+	if replaces != "" {
+		if them == nil {
+			return conflictf("The employee being replaced is not assigned to this PC — a replacement must be on the same PC.")
+		}
+		has := them.MainShiftID == shiftID
+		for _, a := range onPC {
+			if a.EmployeeID == replaces && a.ShiftID == shiftID {
+				has = true
+			}
+			if a.ReplacesEmployeeID == replaces && a.ShiftID == shiftID && a.EmployeeID != emp {
+				return conflictf("%s is already being replaced on the %s shift by %s on those dates.", them.Name, shift.Name, a.EmployeeName)
+			}
+		}
+		if !has {
+			return conflictf("%s does not have the %s shift on this PC, so it cannot be covered.", them.Name, shift.Name)
+		}
+	}
+
+	// Rule: the same shift is never held by two employees on the same PC on the same dates.
+	if me.MainShiftID == shiftID {
+		return conflictf("%s is already this employee's main shift.", shift.Name)
+	}
+	for _, p := range people {
+		if p.EmployeeID != emp && p.EmployeeID != replaces && p.MainShiftID == shiftID {
+			return conflictf("%s already has the %s shift on this PC. To cover for %s, choose \"Replacing %s\".", p.Name, shift.Name, p.Name, p.Name)
+		}
+	}
+	for _, a := range onPC {
+		if a.ShiftID != shiftID || !datesOverlap(start, end, a.StartDate, a.EndDate) {
+			continue
+		}
+		if a.EmployeeID == emp {
+			return conflictf("This employee already has the %s shift on this PC on those dates.", shift.Name)
+		}
+		if a.EmployeeID == replaces || (replaces != "" && a.ReplacesEmployeeID == replaces) {
+			continue
+		}
+		return conflictf("%s already has the %s shift on this PC on those dates.", a.EmployeeName, shift.Name)
+	}
+	return nil
 }
 
 func (s *TimeAttendanceService) DeleteShiftAssignment(ctx context.Context, id string) (bool, error) {

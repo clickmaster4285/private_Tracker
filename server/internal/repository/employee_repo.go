@@ -106,14 +106,14 @@ func (r *EmployeeRepo) List(ctx context.Context, params EmployeeListParams) (*Em
 		                AND p.status = 'active') AS face_enrolled,
 		       -- "Give extra time" granted for TODAY (in the employee's shift timezone):
 		       -- one indexed probe per row (idx_shift_extensions_employee_dates).
-		       COALESCE((SELECT MAX(x.before_minutes) FROM shift_extensions x
+		       LEAST(COALESCE((SELECT SUM(x.before_minutes) FROM shift_extensions x
 		                 WHERE x.employee_id = e.employee_id AND x.deleted_at IS NULL
 		                   AND (NOW() AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::DATE
-		                       BETWEEN x.start_date AND x.end_date), 0) AS extra_before_today,
-		       COALESCE((SELECT MAX(x.after_minutes) FROM shift_extensions x
+		                       BETWEEN x.start_date AND x.end_date), 0), 720)::INT AS extra_before_today,
+		       LEAST(COALESCE((SELECT SUM(x.after_minutes) FROM shift_extensions x
 		                 WHERE x.employee_id = e.employee_id AND x.deleted_at IS NULL
 		                   AND (NOW() AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::DATE
-		                       BETWEEN x.start_date AND x.end_date), 0) AS extra_after_today
+		                       BETWEEN x.start_date AND x.end_date), 0), 720)::INT AS extra_after_today
 		FROM employees e
 		LEFT JOIN departments d ON e.department_id = d.id
 		LEFT JOIN shifts s ON s.id = e.shift_id AND s.deleted_at IS NULL

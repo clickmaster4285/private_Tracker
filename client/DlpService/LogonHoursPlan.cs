@@ -43,26 +43,9 @@ internal static class LogonHoursPlan
     public static byte[] Compute(DateTimeOffset nowUtc, Shift shift, int earlyMinutes = 0)
     {
         var zone = ResolveZone(shift.Timezone);
-        var early = TimeSpan.FromMinutes(Math.Clamp(earlyMinutes, 0, 240));
         var mask = new byte[Bytes];
         var hour0 = new DateTimeOffset(nowUtc.UtcDateTime.Date.AddHours(nowUtc.UtcDateTime.Hour), TimeSpan.Zero);
-
-        // Every shift window that can touch the next 168 h (one day of slack each side).
-        var windows = new List<(DateTimeOffset Start, DateTimeOffset End)>();
-        var firstLocal = TimeZoneInfo.ConvertTime(hour0, zone).Date.AddDays(-1);
-        if (shift.Dated != null)
-        {
-            foreach (var (s, e) in DatedWindows(shift, zone))
-                windows.Add((s - early, e));
-        }
-        else
-        {
-            for (var d = 0; d <= 9; d++)
-            {
-                if (TryWindow(firstLocal.AddDays(d), shift, zone, out var s, out var e))
-                    windows.Add((s - early, e));
-            }
-        }
+        var windows = Windows(hour0, shift, zone, earlyMinutes);
 
         for (var h = 0; h < 168; h++)
         {
@@ -82,6 +65,78 @@ internal static class LogonHoursPlan
         return mask;
     }
 
+    /// <summary>Is the shift open right now, and until when / from when.</summary>
+    /// <param name="Open">Now is inside a (merged) shift window.</param>
+    /// <param name="Until">End of the merged window containing now (null when closed).</param>
+    /// <param name="NextStart">Start of the next window (null when open, or no window ahead).</param>
+    /// <param name="Zone">The shift's timezone (for showing times to people).</param>
+    public sealed record OpenState(bool Open, DateTimeOffset? Until, DateTimeOffset? NextStart, TimeZoneInfo Zone);
+
+    /// <summary>
+    /// Pure: same windows as <see cref="Compute"/> (dated or weekly, extra time and holidays
+    /// applied) at minute precision. Touching / overlapping windows are merged, so back-to-back
+    /// shifts (09–10 + 10–11) are one window that ends at 11:00.
+    /// </summary>
+    public static OpenState OpenNow(DateTimeOffset nowUtc, Shift shift, int earlyMinutes = 0)
+    {
+        var zone = ResolveZone(shift.Timezone);
+        var merged = Merge(Windows(nowUtc, shift, zone, earlyMinutes));
+        foreach (var (s, e) in merged)
+        {
+            if (s <= nowUtc && e > nowUtc) return new OpenState(true, e, null, zone);
+        }
+        DateTimeOffset? next = null;
+        foreach (var (s, _) in merged)
+        {
+            if (s > nowUtc && (next == null || s < next)) next = s;
+        }
+        return new OpenState(false, null, next, zone);
+    }
+
+    /// <summary>Sorted, with touching / overlapping windows joined.</summary>
+    internal static List<(DateTimeOffset Start, DateTimeOffset End)> Merge(
+        IEnumerable<(DateTimeOffset Start, DateTimeOffset End)> windows)
+    {
+        var result = new List<(DateTimeOffset Start, DateTimeOffset End)>();
+        foreach (var w in windows.Where(w => w.End > w.Start).OrderBy(w => w.Start))
+        {
+            if (result.Count > 0 && w.Start <= result[^1].End)
+            {
+                var last = result[^1];
+                if (w.End > last.End) result[^1] = (last.Start, w.End);
+            }
+            else
+            {
+                result.Add(w);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Every shift window that can touch the next 168 h after <paramref name="fromUtc"/>
+    /// (one day of slack each side), the early minutes already subtracted.</summary>
+    private static List<(DateTimeOffset Start, DateTimeOffset End)> Windows(
+        DateTimeOffset fromUtc, Shift shift, TimeZoneInfo zone, int earlyMinutes)
+    {
+        var early = TimeSpan.FromMinutes(Math.Clamp(earlyMinutes, 0, 240));
+        var windows = new List<(DateTimeOffset Start, DateTimeOffset End)>();
+        if (shift.Dated != null)
+        {
+            foreach (var (s, e) in DatedWindows(shift, zone))
+                windows.Add((s - early, e));
+        }
+        else
+        {
+            var firstLocal = TimeZoneInfo.ConvertTime(fromUtc, zone).Date.AddDays(-1);
+            for (var d = 0; d <= 9; d++)
+            {
+                if (TryWindow(firstLocal.AddDays(d), shift, zone, out var s, out var e))
+                    windows.Add((s - early, e));
+            }
+        }
+        return windows;
+    }
+
     /// <summary>Is <paramref name="utc"/> inside an allowed hour of <paramref name="mask"/>?</summary>
     public static bool IsAllowed(byte[] mask, DateTimeOffset utc)
     {
@@ -96,7 +151,8 @@ internal static class LogonHoursPlan
         var raw = new List<(string Date, DateTime S, DateTime E)>();
         foreach (var (date, st, en) in shift.Dated ?? [])
         {
-            if (shift.HolidayDates.Contains(date)) continue;
+            // No holiday filter here: the server already leaves holiday work dates out, and Date is the
+            // local date of the window START (extra time before the start may move it to the day before).
             if (!DateTime.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
                 || !TimeSpan.TryParse(st, CultureInfo.InvariantCulture, out var s)
                 || !TimeSpan.TryParse(en, CultureInfo.InvariantCulture, out var e))

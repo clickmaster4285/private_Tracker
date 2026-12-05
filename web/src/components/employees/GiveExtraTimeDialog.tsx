@@ -24,8 +24,9 @@ function todayIso(): string {
 
 function describe(x: ShiftExtension): string {
   const parts: string[] = [];
-  if (x.beforeMinutes > 0) parts.push(`${x.beforeMinutes} min before start`);
-  if (x.afterMinutes > 0) parts.push(`${x.afterMinutes} min after end`);
+  const of = (name?: string) => (name ? ` of ${name}` : '');
+  if (x.beforeMinutes > 0) parts.push(`+${x.beforeMinutes} min before the start${of(x.beforeShiftName)}`);
+  if (x.afterMinutes > 0) parts.push(`+${x.afterMinutes} min after the end${of(x.afterShiftName)}`);
   const dates = x.startDate === x.endDate ? x.startDate : `${x.startDate} → ${x.endDate}`;
   return `${parts.join(' + ')} · ${dates}`;
 }
@@ -34,6 +35,9 @@ function describe(x: ShiftExtension): string {
  * "Give extra time": extra minutes before the shift start and/or after the shift end for one
  * employee, for one day or a date range. The shift itself is unchanged. The PC gets it within
  * seconds and opens the Windows account earlier / signs the employee out later.
+ *
+ * Grants ADD UP (+10 then +10 = +20 minutes). The server attaches each grant to the shift the
+ * employee is in now (or has just finished) at the moment it is given; the list shows which.
  */
 export function GiveExtraTimeDialog({
   employee,
@@ -71,6 +75,34 @@ export function GiveExtraTimeDialog({
     enabled: open && !!employeeId,
   });
   const grants = data?.data ?? [];
+
+  // Today's totals per shift: grants add up, but each belongs to the shift it was given to.
+  const today = todayIso();
+  const todayTotals = useMemo(() => {
+    const parts = new Map<string, { before: number; after: number }>();
+    const add = (name: string | undefined, side: 'before' | 'after', n: number) => {
+      if (n <= 0) return;
+      const key = name || '';
+      const cur = parts.get(key) ?? { before: 0, after: 0 };
+      cur[side] += n;
+      parts.set(key, cur);
+    };
+    for (const x of grants) {
+      if (x.startDate <= today && today <= x.endDate) {
+        add(x.beforeShiftName, 'before', x.beforeMinutes);
+        add(x.afterShiftName, 'after', x.afterMinutes);
+      }
+    }
+    return [...parts.entries()].map(([name, t]) =>
+      [
+        name ? `${name}:` : null,
+        t.before > 0 ? `+${t.before} min before start` : null,
+        t.after > 0 ? `+${t.after} min after end` : null,
+      ]
+        .filter(Boolean)
+        .join(' '),
+    );
+  }, [grants, today]);
 
   const effectiveMinutes = useMemo(() => {
     if (custom.trim() !== '') {
@@ -124,8 +156,18 @@ export function GiveExtraTimeDialog({
 
         <p className="text-sm text-muted-foreground">
           Lets this employee use the PC a few minutes before their shift starts and/or after it
-          ends. Their shift is not changed, and other employees are not affected.
+          ends. Their shift is not changed. While they are signed in during this extra time, the
+          PC stays reserved for them.
         </p>
+        <ul className="list-disc pl-5 text-xs text-muted-foreground space-y-0.5">
+          <li>
+            Extra time <b>adds up</b>: +10 min and then +10 min again = +20 min.
+          </li>
+          <li>
+            It goes to the shift the employee is in <b>now</b> (or has just finished). If they later
+            get another shift right after it, new extra time goes to that later shift.
+          </li>
+        </ul>
 
         <div className="space-y-4">
           <div className="space-y-2">
@@ -229,7 +271,17 @@ export function GiveExtraTimeDialog({
         </div>
 
         <div className="border-t pt-3 space-y-2">
-          <p className="text-sm font-medium">Current and upcoming extra time</p>
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <p className="text-sm font-medium">Current and upcoming extra time</p>
+            <p className="text-xs text-muted-foreground">
+              Today&apos;s total:{' '}
+              {todayTotals.length === 0 ? (
+                'none'
+              ) : (
+                <b className="text-foreground">{todayTotals.join(' · ')}</b>
+              )}
+            </p>
+          </div>
           {isLoading ? (
             <div className="flex justify-center py-3">
               <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />

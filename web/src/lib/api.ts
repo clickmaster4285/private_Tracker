@@ -1649,6 +1649,10 @@ export interface ShiftExtension {
   endDate: string;   // YYYY-MM-DD
   beforeMinutes: number;
   afterMinutes: number;
+  /** Shift the "before" minutes were attached to at grant time ("" = none / earliest shift that day). */
+  beforeShiftName?: string;
+  /** Shift the "after" minutes were attached to at grant time ("" = none / latest shift that day). */
+  afterShiftName?: string;
   reason: string;
   createdBy: string;
   createdAt: string;
@@ -1689,7 +1693,8 @@ export interface ShiftAssignment {
 export interface ShiftAssignmentInput {
   employeeId: string;
   shiftId: number;
-  machineId: string;
+  /** Optional: empty = the server applies the shift on EVERY PC the employee is assigned to. */
+  machineId?: string;
   startDate: string;
   endDate?: string;
   replacesEmployeeId?: string;

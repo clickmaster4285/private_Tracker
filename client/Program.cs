@@ -788,6 +788,8 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Sc
 
 // Shift PCs: sign the employee out of Windows the moment their shift ends. See ShiftEndEnforcer.
 builder.Services.AddHostedService<client.Services.ShiftEndEnforcer>();
+// Shift cards on the desktop: ends in 15/5/1 min, extra time given, new shift assigned. See ShiftNoticeService.
+builder.Services.AddHostedService<client.Services.ShiftNoticeService>();
 
 // ────────────────────────────────────────────────────────────────────────────
 // Time & Attendance (Phase 1, A.8): AttendanceAggregator rolls up today's

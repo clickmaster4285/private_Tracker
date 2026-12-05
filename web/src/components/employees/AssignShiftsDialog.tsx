@@ -25,18 +25,34 @@ function todayIso(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/** One assignment as shown in the list: rows that differ only by PC are merged. */
+type AssignmentGroup = { key: string; ids: string[]; first: ShiftAssignment };
+
+function groupByPc(rows: ShiftAssignment[]): AssignmentGroup[] {
+  const map = new Map<string, AssignmentGroup>();
+  for (const r of rows) {
+    const key = [r.employeeId, r.shiftId, r.startDate, r.endDate ?? '', r.replacesEmployeeId ?? ''].join('|');
+    const g = map.get(key);
+    if (g) g.ids.push(r.id);
+    else map.set(key, { key, ids: [r.id], first: r });
+  }
+  return [...map.values()];
+}
+
 function dates(a: ShiftAssignment): string {
   if (!a.endDate) return `from ${a.startDate} (ongoing)`;
   return a.startDate === a.endDate ? a.startDate : `${a.startDate} → ${a.endDate}`;
 }
 
 /**
- * Extra shifts for one employee (on top of their main shift), each on one of their PCs, from a
- * date to an optional end date, on the shift's working days. Optionally the employee REPLACES
- * someone assigned to the same PC: that person is then off that shift on those dates, and
- * attendance shows who covered for whom. Rules are checked by the server (409 with a message):
- * the employee and the replaced employee must be on that PC, shifts of one employee never
- * overlap, and the same shift is never held by two employees on one PC.
+ * Extra shifts for one employee (on top of their main shift), from a date to an optional end
+ * date, on the shift's working days. There is no PC field: an employee always works on their own
+ * PC(s), so the server applies the shift on EVERY PC the employee is assigned to (one row per PC;
+ * the list shows them once). Optionally the employee REPLACES someone who shares one of their PCs:
+ * that person is then off that shift on those dates, and attendance shows who covered for whom.
+ * Rules are checked by the server (409 with a message): the employee must be on a PC, the replaced
+ * employee must share it, shifts of one employee never overlap, and the same shift is never held
+ * by two employees on one PC.
  */
 export function AssignShiftsDialog({
   employee,
@@ -51,7 +67,6 @@ export function AssignShiftsDialog({
   const employeeId = employee?.employeeId ?? '';
 
   const [shiftId, setShiftId] = useState('');
-  const [machineId, setMachineId] = useState('');
   const [startDate, setStartDate] = useState(todayIso());
   const [endDate, setEndDate] = useState('');
   const [replacing, setReplacing] = useState(false);
@@ -61,7 +76,6 @@ export function AssignShiftsDialog({
   useEffect(() => {
     if (!open) return;
     setShiftId('');
-    setMachineId('');
     setStartDate(todayIso());
     setEndDate('');
     setReplacing(false);
@@ -87,7 +101,7 @@ export function AssignShiftsDialog({
   });
 
   const live = (s: string) => s !== 'removed' && s !== 'removing' && s !== 'failed';
-  // Only PCs this employee is assigned to (rule: a shift is always on one of their PCs).
+  // PCs this employee is assigned to — the shift applies on all of them.
   const myPcs = useMemo(
     () =>
       (machinesData?.machines ?? []).filter((m) =>
@@ -95,21 +109,37 @@ export function AssignShiftsDialog({
       ),
     [machinesData, employeeId],
   );
-  const pc = myPcs.find((m) => m.id === machineId);
-  // Replacement candidates: other employees on the SAME PC.
-  const colleagues = (pc?.assignments ?? []).filter((a) => a.employeeId !== employeeId && live(a.status));
+  // Replacement candidates: other employees sharing ANY of this employee's PCs (deduplicated).
+  const colleagues = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const m of myPcs) {
+      for (const a of m.assignments) {
+        if (a.employeeId === employeeId || !live(a.status) || seen.has(a.employeeId)) continue;
+        seen.set(a.employeeId, a.employeeName || a.employeeId);
+      }
+    }
+    return [...seen.entries()].map(([id, name]) => ({ employeeId: id, employeeName: name }));
+  }, [myPcs, employeeId]);
+  // A replacement is stored only on the PCs the replaced employee also uses (server rule).
+  const targetPcs = useMemo(
+    () =>
+      replacing && replacesId
+        ? myPcs.filter((m) => m.assignments.some((a) => a.employeeId === replacesId && live(a.status)))
+        : myPcs,
+    [myPcs, replacing, replacesId],
+  );
+  const pcNames = targetPcs.map((m) => m.hostname || m.machineId).join(', ');
   const shifts = (shiftsData?.shifts ?? []).filter((s) => s.id !== data?.mainShift?.shiftId);
 
   const datesValid = !!startDate && (!endDate || endDate >= startDate);
   const canSave =
-    !!employeeId && !!shiftId && !!machineId && datesValid && (!replacing || !!replacesId);
+    !!employeeId && !!shiftId && myPcs.length > 0 && datesValid && (!replacing || !!replacesId);
 
   const createMutation = useMutation({
     mutationFn: () =>
       shiftAssignmentsApi.create({
         employeeId,
         shiftId: Number(shiftId),
-        machineId,
         startDate,
         endDate: endDate || undefined,
         replacesEmployeeId: replacing ? replacesId : undefined,
@@ -127,8 +157,11 @@ export function AssignShiftsDialog({
     onError: (err: Error) => toast.error(err.message || 'Failed to assign the shift'),
   });
 
+  // Deletes every row of a group (the same shift on each of the employee's PCs).
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => shiftAssignmentsApi.delete(id),
+    mutationFn: async (ids: string[]) => {
+      for (const id of ids) await shiftAssignmentsApi.delete(id);
+    },
     onSuccess: () => {
       toast.success('Shift removed');
       queryClient.invalidateQueries({ queryKey: listKey });
@@ -138,8 +171,8 @@ export function AssignShiftsDialog({
   });
 
   const rows = data?.data ?? [];
-  const mine = rows.filter((r) => !r.covering);
-  const coveredForMe = rows.filter((r) => r.covering);
+  const mine = groupByPc(rows.filter((r) => !r.covering));
+  const coveredForMe = groupByPc(rows.filter((r) => r.covering));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -165,49 +198,30 @@ export function AssignShiftsDialog({
 
         <div className="space-y-3">
           <p className="text-sm font-medium">Add a shift</p>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <Label>Shift</Label>
-              <Select value={shiftId} onValueChange={setShiftId}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Pick a shift" />
-                </SelectTrigger>
-                <SelectContent>
-                  {shifts.map((s) => (
-                    <SelectItem key={s.id} value={String(s.id)}>
-                      {s.name} ({s.startTime}–{s.endTime})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1.5">
-              <Label>PC</Label>
-              <Select
-                value={machineId}
-                onValueChange={(v) => {
-                  setMachineId(v);
-                  setReplacesId('');
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder={myPcs.length ? 'Pick a PC' : 'Not assigned to any PC'} />
-                </SelectTrigger>
-                <SelectContent>
-                  {myPcs.map((m) => (
-                    <SelectItem key={m.id} value={m.id}>
-                      {m.hostname || m.machineId}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+          <div className="space-y-1.5">
+            <Label>Shift</Label>
+            <Select value={shiftId} onValueChange={setShiftId}>
+              <SelectTrigger>
+                <SelectValue placeholder="Pick a shift" />
+              </SelectTrigger>
+              <SelectContent>
+                {shifts.map((s) => (
+                  <SelectItem key={s.id} value={String(s.id)}>
+                    {s.name} ({s.startTime}–{s.endTime})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
-          {myPcs.length === 0 && (
-            <p className="text-xs text-muted-foreground">
-              Assign this employee to a PC first (Device Specs → PCs). A shift is always on one of their PCs.
+          {machinesData && myPcs.length === 0 ? (
+            <p className="text-xs text-destructive">
+              This employee is not assigned to any PC yet. Assign them to a PC first (Device Specs → PCs).
             </p>
-          )}
+          ) : myPcs.length > 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Applies on {replacing && replacesId ? (targetPcs.length === 1 ? 'the shared PC' : 'the shared PCs') : myPcs.length === 1 ? 'their PC' : 'all their PCs'}: {pcNames}
+            </p>
+          ) : null}
 
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -231,13 +245,20 @@ export function AssignShiftsDialog({
 
           <div className="space-y-2 rounded-md border px-3 py-2">
             <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={replacing} onCheckedChange={(v) => setReplacing(v === true)} disabled={!machineId} />
-              Replacing another employee on this PC (optional)
+              <Checkbox
+                checked={replacing}
+                onCheckedChange={(v) => {
+                  setReplacing(v === true);
+                  if (v !== true) setReplacesId('');
+                }}
+                disabled={myPcs.length === 0}
+              />
+              Replacing another employee on their PC (optional)
             </label>
             {replacing && (
               <Select value={replacesId} onValueChange={setReplacesId}>
                 <SelectTrigger>
-                  <SelectValue placeholder={colleagues.length ? 'Who is being replaced?' : 'Nobody else on this PC'} />
+                  <SelectValue placeholder={colleagues.length ? 'Who is being replaced?' : 'Nobody else on their PCs'} />
                 </SelectTrigger>
                 <SelectContent>
                   {colleagues.map((a) => (
@@ -280,11 +301,11 @@ export function AssignShiftsDialog({
             <p className="text-sm text-muted-foreground">None.</p>
           ) : (
             <ul className="space-y-1.5">
-              {mine.map((a) => (
-                <li key={a.id} className="flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-sm">
+              {mine.map(({ key, ids, first: a }) => (
+                <li key={key} className="flex items-start justify-between gap-2 rounded-md border px-3 py-2 text-sm">
                   <div className="min-w-0">
                     <p>
-                      <b>{a.shiftName}</b> {a.startTime}–{a.endTime} · PC {a.machineName} · {dates(a)}
+                      <b>{a.shiftName}</b> {a.startTime}–{a.endTime} · {dates(a)}
                     </p>
                     {a.replacesEmployeeId && (
                       <p className="flex items-center gap-1 text-xs text-amber-600">
@@ -300,7 +321,7 @@ export function AssignShiftsDialog({
                     className="h-7 w-7 shrink-0"
                     aria-label="Remove shift"
                     disabled={deleteMutation.isPending}
-                    onClick={() => deleteMutation.mutate(a.id)}
+                    onClick={() => deleteMutation.mutate(ids)}
                   >
                     <Trash2 className="w-4 h-4 text-muted-foreground" />
                   </Button>
@@ -312,10 +333,10 @@ export function AssignShiftsDialog({
             <>
               <p className="pt-2 text-sm font-medium">Covered by others (this employee is off)</p>
               <ul className="space-y-1.5">
-                {coveredForMe.map((a) => (
-                  <li key={a.id} className="rounded-md border border-dashed px-3 py-2 text-sm">
-                    <b>{a.shiftName}</b> {a.startTime}–{a.endTime} · covered by {a.employeeName || a.employeeId} ·
-                    PC {a.machineName} · {dates(a)}
+                {coveredForMe.map(({ key, first: a }) => (
+                  <li key={key} className="rounded-md border border-dashed px-3 py-2 text-sm">
+                    <b>{a.shiftName}</b> {a.startTime}–{a.endTime} · covered by {a.employeeName || a.employeeId} ·{' '}
+                    {dates(a)}
                   </li>
                 ))}
               </ul>

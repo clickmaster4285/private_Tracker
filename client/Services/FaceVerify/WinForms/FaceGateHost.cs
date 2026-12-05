@@ -257,17 +257,50 @@ internal sealed class FaceGateForm : Form
         SetStatus($"Welcome, {name}! Opening your profile…");
         var (ok, body) = DlpPipeClient.SendAsync(new { op = "GateMatched", employeeId },
             connectTimeoutMs: 3_000, responseTimeoutMs: 10_000).GetAwaiter().GetResult();
-        if (ok && body.Contains("\"ok\":true"))
+        var (accepted, message) = ParseGateReply(ok ? body : "");
+        if (accepted)
         {
             BeginInvokeSafe(() => _title.Text = $"Welcome, {name}");
             _stop = true; // the service signs this gate session out in a moment
             return true;
+        }
+        if (message.Length > 0)
+        {
+            // Refused for a reason the employee should read (PC in use by another shift,
+            // outside the shift, no shift): show it for a few seconds, then scan again.
+            BeginInvokeSafe(() => _title.Text = $"Not now, {name}");
+            SetStatus(message);
+            Thread.Sleep(6000);
+            BeginInvokeSafe(() => _title.Text = "Look at the camera to sign in");
+            SetStatus("Look at the camera.");
+            return false;
         }
         SetStatus(ok
             ? $"Recognised {name}, but the profile could not be opened. Trying again…"
             : $"Recognised {name}, but the Alpha service is not running, so no profile can open. Administrator: Ctrl + Shift + F12.");
         Thread.Sleep(2000);
         return false;
+    }
+
+    /// <summary>Pipe reply of GateMatched → (ok, message shown to the employee or "").</summary>
+    private static (bool Ok, string Message) ParseGateReply(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return (false, "");
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return (false, "");
+            var accepted = root.TryGetProperty("ok", out var o) && o.ValueKind == JsonValueKind.True;
+            var message = root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                ? (m.GetString() ?? "").Trim()
+                : "";
+            return (accepted, message);
+        }
+        catch (JsonException)
+        {
+            return (false, "");
+        }
     }
 
     private static string Describe(FaceMatchResult r) => r.Detail switch
