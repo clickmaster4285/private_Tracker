@@ -67,6 +67,26 @@ internal static class FaceGate
     private static DateTimeOffset _authorizedAt;
     private static DateTimeOffset _adminWindowUntil; // Ctrl+Shift+F12: normal sign-in for admins
     private static string _lastStatus = "";
+    // Never sign the gate out more often than this to "apply" its settings (no sign-out loop).
+    private static readonly TimeSpan GateRestartMinGap = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan ProfileRepairEvery = TimeSpan.FromSeconds(30);
+    private static DateTimeOffset _lastGateRestart = DateTimeOffset.MinValue;
+    private static DateTimeOffset _lastTempProfileLog = DateTimeOffset.MinValue;
+    private static DateTimeOffset _lastProfileRepair = DateTimeOffset.MinValue;
+
+    /// <summary>Repair the Windows profile entries of the gate + this PC's employee accounts (not signed in).</summary>
+    private static void RepairBrokenProfiles(IEnumerable<string> users, HashSet<string> signedIn, ILogger log)
+    {
+        foreach (var user in users.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (signedIn.Contains(user)) continue;
+            string sid;
+            try { sid = new NTAccount(Environment.MachineName, user).Translate(typeof(SecurityIdentifier)).Value; }
+            catch { continue; } // account does not exist (yet)
+            foreach (var done in ProfileRepair.Repair(sid))
+                log.LogWarning("Windows profile of {User}: {Action}", user, done);
+        }
+    }
 
     internal static string DataDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -170,13 +190,44 @@ internal static class FaceGate
 
         // 3. Gate session: lock it down; make sure the camera screen is running.
         var gateSession = sessions.FirstOrDefault(s => IsGate(s.User));
-        if (gateSession != null)
+        if (gateSession == null)
+        {
+            // Signed out: a profile Windows can no longer load (folder deleted by hand, ".bak" entry)
+            // would give the gate / an employee a TEMPORARY profile on every sign-in. Fix it now.
+            if (now - _lastProfileRepair > ProfileRepairEvery)
+            {
+                _lastProfileRepair = now;
+                RepairBrokenProfiles(employeeUsers.Append(GateUser), signedIn, log);
+            }
+        }
+        else
         {
             var sid = GateSid();
-            if (sid != null && ConfigureGateProfile(sid))
+            if (sid != null && ProfileRepair.IsTemporary(sid))
+            {
+                // Windows could not load the gate's own profile and gave it a temporary one: every
+                // setting written now is thrown away at sign-out, so "sign out to apply" would loop
+                // forever (one C:\Users\TEMP.* folder per round). Sign out at most once in a while;
+                // the repair above runs while it is signed out and the next sign-in gets a fresh profile.
+                if (now - _lastTempProfileLog > TimeSpan.FromMinutes(10))
+                {
+                    _lastTempProfileLog = now;
+                    log.LogError("Face Gate: {User} is signed in with a TEMPORARY profile (its profile folder is missing) — repairing", GateUser);
+                }
+                if (ProfileRepair.RemoveDeadBackup(sid) is { } dead)
+                    log.LogWarning("Face Gate: removed {User}'s profile entry for the missing folder {Path} — the next sign-in creates a fresh profile",
+                        GateUser, dead);
+                if (now - _lastGateRestart > GateRestartMinGap)
+                {
+                    _lastGateRestart = now;
+                    SessionGuardEnforcer.LogoffSession(gateSession.Id);
+                }
+            }
+            else if (sid != null && ConfigureGateProfile(sid) && now - _lastGateRestart > GateRestartMinGap)
             {
                 // Shell / restrictions only apply from the next gate sign-in.
-                log.LogInformation("Face Gate: gate profile locked down — restarting the gate session");
+                _lastGateRestart = now;
+                log.LogWarning("Face Gate: gate profile locked down — restarting the gate session");
                 SessionGuardEnforcer.LogoffSession(gateSession.Id);
             }
             else if (gateSession.Id == active && !GateAppRunning(gateSession.Id))

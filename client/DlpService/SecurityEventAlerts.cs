@@ -84,10 +84,13 @@ public sealed class UsbPlugAlertWorker : BackgroundService
 }
 
 /// <summary>
-/// Every app launch AppLocker refuses ("blocked by your organization") → one alert per attempt.
-/// Reads the AppLocker event logs (EXE 8004, packaged/Store apps 8022, scripts/MSI 8007) every
-/// 2 s from where it left off. The same file refused again within 10 s (Windows often logs one
-/// double-click twice) counts once.
+/// An app the EMPLOYEE tried to open and AppLocker refused ("blocked by your organization") →
+/// one alert per attempt. Reads the AppLocker event logs (EXE 8004, packaged/Store apps 8022,
+/// scripts/MSI 8007) every 2 s from where it left off. AppLocker also logs every helper Windows,
+/// services and our own tracker start in the background; those are dropped by looking at the
+/// process that asked for the start (<see cref="AppBlockLauncher"/>). The same file refused
+/// again within 10 s (Windows often logs one double-click twice) counts once; a Store app once
+/// per 10 min.
 /// </summary>
 public sealed class AppBlockAlertWorker : BackgroundService
 {
@@ -129,20 +132,53 @@ public sealed class AppBlockAlertWorker : BackgroundService
             using (e)
             {
                 if (e.RecordId is { } rid && rid > from) _last[log] = from = rid;
-                var file = Prop(e, "FullFilePath") ?? Prop(e, "FilePath") ?? Prop(e, "PackageName") ?? "";
+                var packaged = eventId == 8022;
+                var script = eventId == 8007;
+                var file = Prop(e, "FullFilePath") ?? Prop(e, "FilePath")
+                           ?? Prop(e, "PackageName") ?? Prop(e, "Package") ?? "";
+                if (file.Length == 0 && packaged)
+                    file = AppBlockLauncher.PackageNameFromFqbn(Prop(e, "Fqbn"));
+                if (file.Length == 0)
+                    file = AppBlockLauncher.TargetFromDescription(SafeDescription(e));
                 if (IsPowerShellNoise(file)) continue;
+                // Nothing names the blocked program: an alert saying "an app" helps nobody.
+                if (file.Length == 0)
+                {
+                    _log.LogDebug("AppLocker {Id} block without a file / package name — skipped", eventId);
+                    continue;
+                }
+
                 var user = Prop(e, "TargetUser") ?? "";
+                // Only a person opening something is an alert. Windows helpers, services and our
+                // own tracker probes (PowerShell) are refused by AppLocker too, but nobody "tried".
+                var pid = int.TryParse(Prop(e, "TargetProcessId"), out var tp) && tp > 4 ? tp : e.ProcessId ?? 0;
+                var launcher = script ? AppBlockLauncher.InspectScriptHost(pid) : AppBlockLauncher.Inspect(pid);
+                var origin = AppBlockLauncher.Decide(launcher, packaged, file, user);
+                if (origin != BlockOrigin.User)
+                {
+                    _log.LogDebug("AppLocker block not alerted ({Origin}, launcher {Launcher}): {File}",
+                        origin, launcher.Alive ? launcher.Path : "gone", file);
+                    continue;
+                }
+
                 var key = file + "|" + user;
                 var now = DateTime.UtcNow;
-                if (_recent.TryGetValue(key, out var t) && now - t < TimeSpan.FromSeconds(10)) continue;
+                // Store apps are re-activated by Windows' broker; one alert per app per 10 min.
+                var window = packaged ? TimeSpan.FromMinutes(10) : TimeSpan.FromSeconds(10);
+                if (_recent.TryGetValue(key, out var t) && now - t < window) continue;
                 _recent[key] = now;
-                if (_recent.Count > 500) _recent.Clear();
-                var app = string.IsNullOrEmpty(file) ? "an app" : Path.GetFileName(file.TrimEnd('\\'));
-                _log.LogWarning("App blocked by AppLocker: {File}", file);
+                if (_recent.Count > 500)
+                    foreach (var k in _recent.Where(kv => now - kv.Value > TimeSpan.FromMinutes(10)).Select(kv => kv.Key).ToList())
+                        _recent.Remove(k);
+                var app = packaged ? file : Path.GetFileName(file.TrimEnd('\\'));
+                _log.LogWarning("App blocked by AppLocker (opened by the user, launcher {Launcher}): {File}",
+                    launcher.Alive ? launcher.Name : "gone", file);
                 // Restrictions removed on the web for the employee at the screen: no monitoring.
                 if (TrackingStop.Active) continue;
                 MachineAccountWorker.RaiseSecurityAlert("app_blocked", "medium",
-                    $"Tried to open {app} — blocked (not on the App Allow List). Path: {file}");
+                    packaged
+                        ? $"Tried to open the app {app} — blocked (not on the App Allow List)."
+                        : $"Tried to open {app} — blocked (not on the App Allow List). Path: {file}");
             }
         }
     }
@@ -159,7 +195,14 @@ public sealed class AppBlockAlertWorker : BackgroundService
         return name.StartsWith("__PSScriptPolicyTest_", StringComparison.OrdinalIgnoreCase)
                || file.EndsWith(".psd1", StringComparison.OrdinalIgnoreCase)
                || file.EndsWith(".psm1", StringComparison.OrdinalIgnoreCase)
-               || file.EndsWith(".ps1xml", StringComparison.OrdinalIgnoreCase);
+               || file.EndsWith(".ps1xml", StringComparison.OrdinalIgnoreCase)
+               || file.EndsWith(".cdxml", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? SafeDescription(EventRecord e)
+    {
+        try { return e.FormatDescription(); }
+        catch { return null; }
     }
 
     /// <summary>A named field of the event's EventData (via the XML — names differ per event).</summary>

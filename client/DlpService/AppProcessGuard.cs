@@ -410,7 +410,7 @@ internal static class AppProcessGuard
         return path.Contains("\\WindowsApps\\", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsProductProcessName(string processName)
+    internal static bool IsProductProcessName(string processName)
     {
         if (processName.Equals(ServiceIdentity.ExecutableName, StringComparison.OrdinalIgnoreCase))
             return true;
@@ -424,7 +424,7 @@ internal static class AppProcessGuard
     }
 
     /// <summary>Start menu, Explorer, and Search. A shell under one of these was opened by hand.</summary>
-    private static bool IsManualShellParent(string processName)
+    internal static bool IsManualShellParent(string processName)
     {
         return processName.Equals("explorer", StringComparison.OrdinalIgnoreCase)
             || processName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
@@ -440,7 +440,7 @@ internal static class AppProcessGuard
     /// True when this process was started by the tracker or the service
     /// (parent, or a parent further up, is the product).
     /// </summary>
-    private static bool IsOwnedByProduct(int pid)
+    internal static bool IsOwnedByProduct(int pid)
     {
         var current = pid;
         var seen = new HashSet<int>();
@@ -478,7 +478,7 @@ internal static class AppProcessGuard
         }
     }
 
-    private static int ParentPid(int pid)
+    internal static int ParentPid(int pid)
     {
         var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
         if (handle == IntPtr.Zero)
@@ -530,7 +530,7 @@ internal static class AppProcessGuard
         catch { return -1; }
     }
 
-    private static string? TryGetProcessImagePath(int pid)
+    internal static string? TryGetProcessImagePath(int pid)
     {
         var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
         if (handle == IntPtr.Zero)
