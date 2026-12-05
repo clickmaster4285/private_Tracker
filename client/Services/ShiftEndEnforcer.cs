@@ -83,6 +83,17 @@ public sealed class ShiftEndEnforcer : BackgroundService
         {
             try
             {
+                // Restrictions removed on the web for this Windows account: no end-of-shift sign-out.
+                // Once they are back the normal rule applies again (with the fresh-shift grace below).
+                if (client.Core.TrackingStop.Stopped)
+                {
+                    wasInShift = false;
+                    outsideSince = null;
+                    started = DateTimeOffset.UtcNow;
+                    await Task.Delay(Poll, ct);
+                    continue;
+                }
+
                 var emp = await _store.GetEmployeeInfoAsync(ct);
                 if (emp != null && !string.IsNullOrWhiteSpace(emp.EmployeeId))
                 {

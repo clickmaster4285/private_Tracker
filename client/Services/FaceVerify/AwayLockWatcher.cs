@@ -119,7 +119,8 @@ public sealed class AwayLockWatcher : BackgroundService
                 var limit = AwaySeconds();
                 if (limit == 0 || !RuntimeFeatureFlags.FaceVerify(_config))
                 {
-                    WriteStatus(limit == 0 ? "off (0 seconds in the web)" : "off (face lock is off)");
+                    WriteStatus(client.Core.TrackingStop.Stopped ? "off (restrictions removed by an administrator)"
+                        : limit == 0 ? "off (0 seconds in the web)" : "off (face lock is off)");
                     Release(ref engine, ref writer); // away lock off → camera free
                     lastFace = DateTime.UtcNow;
                     await Delay(TimeSpan.FromSeconds(3), ct);
@@ -420,6 +421,8 @@ public sealed class AwayLockWatcher : BackgroundService
     /// <summary>Any security alert → the DLP service, which posts it with the PC's own token.</summary>
     internal static async Task ReportAlertAsync(string type, string severity, string employeeId, string detail, ILogger? logger = null)
     {
+        // Restrictions removed on the web for this Windows account: no alerts from this session.
+        if (client.Core.TrackingStop.Stopped) return;
         try
         {
             var (ok, body) = await DlpPipeClient.SendAsync(

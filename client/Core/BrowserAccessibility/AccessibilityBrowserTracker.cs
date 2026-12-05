@@ -89,6 +89,8 @@ public sealed class AccessibilityBrowserTracker : BackgroundService
     private IReadOnlyDictionary<int, int> _lastPollPidCounts = new Dictionary<int, int>();
     private readonly SemaphoreSlim _gate = new(1, 1);
     private volatile bool _stopping;
+    // Restrictions removed on the web for this Windows account (TrackingStop): journeys closed, paused.
+    private bool _pausedForTrackingStop;
 
     private string? _employeeId;
     private string? _employeeName;
@@ -141,6 +143,20 @@ public sealed class AccessibilityBrowserTracker : BackgroundService
                     await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
                     continue;
                 }
+
+                // Restrictions removed on the web for this Windows account: record nothing — close the
+                // open browser journeys once, then wait until they are back.
+                if (TrackingStop.Stopped)
+                {
+                    if (!_pausedForTrackingStop)
+                    {
+                        await CloseAllAsync(DateTime.UtcNow, stoppingToken);
+                        _pausedForTrackingStop = true;
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken);
+                    continue;
+                }
+                _pausedForTrackingStop = false;
 
                 await PollOnceAsync(stoppingToken);
             }
@@ -910,7 +926,7 @@ public sealed class AccessibilityBrowserTracker : BackgroundService
     {
         try
         {
-            if (_stopping) return;
+            if (_stopping || TrackingStop.Stopped) return;
 
             // Skip temp/partial files (Chrome uses .crdownload, browsers use .part).
             var ext = Path.GetExtension(e.FullPath);

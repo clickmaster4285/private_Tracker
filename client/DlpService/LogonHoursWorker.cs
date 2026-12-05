@@ -85,9 +85,18 @@ internal sealed class LogonHoursWorker : BackgroundService
 
         var now = DateTimeOffset.UtcNow;
         var notes = new List<string>();
-        foreach (var (user, profileDir) in EnumerateProfiles())
+        foreach (var (user, profileDir, sid) in EnumerateProfiles())
         {
             if (IsExempt(user) || IsLocalAdministrator(user)) continue;
+
+            // Restrictions removed on the web for this employee on this PC: the account gets its
+            // prior sign-in hours back (any time). The shift's hours return on the next pass after
+            // the restrictions are re-added (or their time ended).
+            if (TrackingStop.IsStoppedAccount(sid, user))
+            {
+                if (LogonHoursEnforcer.Restore(user)) notes.Add($"{user}:restored(tracking_stopped)");
+                continue;
+            }
 
             var login = ReadTrackerLogin(profileDir);
             if (login == null)
@@ -315,9 +324,9 @@ internal sealed class LogonHoursWorker : BackgroundService
 
     // ── accounts ────────────────────────────────────────────────────────────
 
-    private static IEnumerable<(string User, string ProfileDir)> EnumerateProfiles()
+    private static IEnumerable<(string User, string ProfileDir, string Sid)> EnumerateProfiles()
     {
-        var list = new List<(string, string)>();
+        var list = new List<(string, string, string)>();
         if (!OperatingSystem.IsWindows()) return list;
         try
         {
@@ -335,7 +344,7 @@ internal sealed class LogonHoursWorker : BackgroundService
                     var slash = account.IndexOf('\\');
                     // Local accounts only — logon hours of a domain account are the DC's business.
                     if (slash < 0 || !account[..slash].Equals(machine, StringComparison.OrdinalIgnoreCase)) continue;
-                    list.Add((account[(slash + 1)..], dir));
+                    list.Add((account[(slash + 1)..], dir, sid));
                 }
                 catch { /* deleted account / orphaned profile */ }
             }

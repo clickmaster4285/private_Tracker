@@ -68,6 +68,12 @@ public sealed class DlpConfig
     /// </summary>
     public bool StartupBlock { get; private set; } = true;
     /// <summary>
+    /// Desktop wallpaper set on the web (Runtime Policies → Desktop wallpaper), forced on every
+    /// account. Per-PC emergency switch only (ALPHA_DLP_WALLPAPER): false = this PC removes the web
+    /// wallpaper. Not paused by anything else and not taken from the server's clientFlags.
+    /// </summary>
+    public bool WallpaperEnforce { get; private set; } = true;
+    /// <summary>
     /// Shift-account PCs: hide "Switch user" and sign out another user's session left
     /// disconnected longer than <see cref="SingleSessionGraceSec"/> while someone works.
     /// </summary>
@@ -198,6 +204,7 @@ public sealed class DlpConfig
             DeleteBlock = GetBool("ALPHA_DLP_DELETE_BLOCK", true),
             FileTransferBlock = GetBool("ALPHA_DLP_FILE_TRANSFER_BLOCK", true),
             StartupBlock = GetBool("ALPHA_DLP_STARTUP_BLOCK", true),
+            WallpaperEnforce = GetBool("ALPHA_DLP_WALLPAPER", true),
             SingleSession = GetBool("ALPHA_DLP_SINGLE_SESSION", true),
             SingleSessionGraceSec = Math.Clamp(GetInt("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", 120), 30, 3600),
             HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false),
@@ -292,6 +299,7 @@ public sealed class DlpConfig
         DeleteBlock = GetBool("ALPHA_DLP_DELETE_BLOCK", true);
         FileTransferBlock = GetBool("ALPHA_DLP_FILE_TRANSFER_BLOCK", true);
         StartupBlock = GetBool("ALPHA_DLP_STARTUP_BLOCK", true);
+        WallpaperEnforce = GetBool("ALPHA_DLP_WALLPAPER", true);
         SingleSession = GetBool("ALPHA_DLP_SINGLE_SESSION", true);
         SingleSessionGraceSec = Math.Clamp(GetInt("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", 120), 30, 3600);
         HideSwitchUser = GetBool("ALPHA_DLP_HIDE_SWITCH_USER", false);

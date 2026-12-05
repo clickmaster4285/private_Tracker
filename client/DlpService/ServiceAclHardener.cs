@@ -25,10 +25,12 @@ internal static class ServiceAclHardener
 
     /// <summary>
     /// After a verified removal code: SY + BA full so the service can stop and
-    /// the Inno uninstaller can sc delete.
+    /// the Inno uninstaller can sc delete. AU keeps query status (LC) like
+    /// <see cref="LockedSddl"/>: the tracker reads the service's process id to
+    /// trust its pipe answers (GetTrackingStop).
     /// </summary>
     public const string OpenSddl =
-        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)";
+        "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;LC;;;AU)";
 
     private const uint SC_MANAGER_CONNECT = 0x0001;
     private const uint WRITE_DAC = 0x00040000;

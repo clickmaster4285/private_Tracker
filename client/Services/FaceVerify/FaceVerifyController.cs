@@ -84,6 +84,8 @@ public sealed class FaceVerifyController : IDisposable
     {
         if (_running) return;
         _running = true;
+        // Restrictions removed on the web for this Windows account → close (no verification).
+        _ = Task.Run(WatchTrackingStopAsync);
         try
         {
             StatusTitle = "alpha-ai-tracker-face-verification";
@@ -653,6 +655,41 @@ public sealed class FaceVerifyController : IDisposable
         || string.Equals(poseId, "front_return", StringComparison.OrdinalIgnoreCase);
 
     private void RaiseChanged() => Changed?.Invoke();
+
+    /// <summary>
+    /// The web removed the restrictions for this Windows account (client.Core.TrackingStop): close without a
+    /// verification — never MarkSuccess. The face lock comes back once they are re-added.
+    /// </summary>
+    public void ReleaseForTrackingStop()
+    {
+        if (_allowClose) return;
+        StatusTitle = "Restrictions removed";
+        StatusDetail = "An administrator removed the restrictions for you on this PC.";
+        _allowClose = true;
+        try { _cts.Cancel(); } catch { /* already closing */ }
+        RaiseChanged();
+        Completed?.Invoke();
+    }
+
+    private async Task WatchTrackingStopAsync()
+    {
+        try
+        {
+            while (!_allowClose && !_cts.IsCancellationRequested)
+            {
+                if (client.Core.TrackingStop.Stopped)
+                {
+                    ReleaseForTrackingStop();
+                    return;
+                }
+                await Task.Delay(1000, _cts.Token).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            /* closing */
+        }
+    }
 
     /// <summary>
     /// Soft-lock path: download missing ONNX packages with progress + ETA, then continue verify.

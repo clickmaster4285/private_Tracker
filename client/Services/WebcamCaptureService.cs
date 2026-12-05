@@ -282,6 +282,14 @@ public sealed class WebcamCaptureService : BackgroundService
                 return;
             }
 
+            // Restrictions removed on the web for this Windows account: camera off at once (the outer
+            // loop waits until they are back — RuntimeFeatureFlags.Webcam).
+            if (client.Core.TrackingStop.Stopped)
+            {
+                CloseCamera("tracking_stopped");
+                return;
+            }
+
             // Periodic shift & session re-check
             if (Environment.TickCount64 >= nextShiftCheckAt)
             {

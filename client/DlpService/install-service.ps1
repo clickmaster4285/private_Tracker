@@ -135,6 +135,7 @@ $defaults = [ordered]@{
     "ALPHA_DLP_DELETE_BLOCK"       = (Read-EnvKey $clientEnvPath "ALPHA_DLP_DELETE_BLOCK" "true")
     "ALPHA_DLP_FILE_TRANSFER_BLOCK" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_FILE_TRANSFER_BLOCK" "true")
     "ALPHA_DLP_STARTUP_BLOCK"      = (Read-EnvKey $clientEnvPath "ALPHA_DLP_STARTUP_BLOCK" "true")
+    "ALPHA_DLP_WALLPAPER"          = (Read-EnvKey $clientEnvPath "ALPHA_DLP_WALLPAPER" "true")
     "ALPHA_DLP_LOGIN_REBOOT"       = (Read-EnvKey $clientEnvPath "ALPHA_DLP_LOGIN_REBOOT" "true")
     "ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC" = (Read-EnvKey $clientEnvPath "ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC" "5")
     "ALPHA_DLP_POLICY_POLL_SEC"    = (Read-EnvKey $clientEnvPath "ALPHA_DLP_POLICY_POLL_SEC" "300")
@@ -204,9 +205,9 @@ sc.exe failureflag $ServiceName 1 | Out-Null
 Start-Service -Name $ServiceName
 Start-Sleep -Seconds 2
 
-$lockedSddl = 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;BA)'
+$lockedSddl = 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWLOCRRC;;;BA)(A;;LC;;;AU)'
 sc.exe sdset $ServiceName $lockedSddl | Out-Null
-Write-Host "Applied locked service DACL (SY full, BA query-only) for $ServiceName"
+Write-Host "Applied locked service DACL (SY full, BA query-only, AU query status) for $ServiceName"
 
 $svc = Get-Service -Name $ServiceName
 Write-Host "Service status: $($svc.Status)"

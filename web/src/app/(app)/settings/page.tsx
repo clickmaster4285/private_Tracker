@@ -11,7 +11,7 @@ const settingsCards = [
   { title: 'Role Management', description: 'View and manage user roles in your organization.', icon: Shield, color: 'hsl(210, 80%, 55%)', bg: 'hsl(210, 80%, 95%)' },
   { title: 'Productivity Settings', description: 'Configure settings to optimize productivity tracking for your team.', icon: BarChart3, color: 'hsl(38, 70%, 55%)', bg: 'hsl(38, 70%, 95%)' },
   { title: 'Shift Settings', description: "Set and adjust work shifts as per your organization's needs.", icon: Clock, color: 'hsl(152, 60%, 45%)', bg: 'hsl(152, 60%, 95%)' },
-  { title: 'Runtime Policies', description: 'Turn USB, network, face, ScreenGuard, screenshots and more on/off for the fleet at runtime.', icon: SettingsIcon, color: 'hsl(152, 60%, 45%)', bg: 'hsl(152, 60%, 95%)', path: '/settings/tracking' },
+  { title: 'Runtime Policies', description: 'Turn USB, network, face, ScreenGuard, screenshots and more on/off for the fleet at runtime, and set the desktop wallpaper.', icon: SettingsIcon, color: 'hsl(152, 60%, 45%)', bg: 'hsl(152, 60%, 95%)', path: '/settings/tracking' },
   { title: 'Active Sessions', description: 'See who is signed in to this dashboard right now and log any browser out instantly.', icon: MonitorSmartphone, color: 'hsl(0, 72%, 55%)', bg: 'hsl(0, 72%, 95%)', path: '/settings/sessions' },
   { title: 'Storage Integrations', description: `Integrate your Storage applications with ${APP_SHORT_NAME}.`, icon: HardDrive, color: 'hsl(210, 80%, 55%)', bg: 'hsl(210, 80%, 95%)' },
   { title: 'Integrations', description: `Integrate your project management applications with ${APP_SHORT_NAME}.`, icon: Link, color: 'hsl(262, 80%, 50%)', bg: 'hsl(262, 80%, 95%)' },

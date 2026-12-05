@@ -23,9 +23,10 @@ func (h *RuntimeSettingsHandler) Get(c echo.Context) error {
 	if !ok || userID == "" {
 		return c.JSON(http.StatusUnauthorized, dto.APIError{Code: http.StatusUnauthorized, Message: "Not authenticated"})
 	}
-	if _, allowed, _, err := h.access.Check(c.Request().Context(), userID, services.RuntimeSettingsPermission); err != nil {
+	// Check returns (user, isSystemAdmin, hasKey, err): a role holding settings/tracking is allowed too.
+	if _, isAdmin, has, err := h.access.Check(c.Request().Context(), userID, services.RuntimeSettingsPermission); err != nil {
 		return c.JSON(http.StatusInternalServerError, dto.APIError{Code: http.StatusInternalServerError, Message: "Access check failed"})
-	} else if !allowed {
+	} else if !isAdmin && !has {
 		return c.JSON(http.StatusForbidden, dto.APIError{Code: http.StatusForbidden, Message: "Missing settings/tracking permission"})
 	}
 	resp, err := h.svc.Get(c.Request().Context())
@@ -40,9 +41,10 @@ func (h *RuntimeSettingsHandler) Update(c echo.Context) error {
 	if !ok || userID == "" {
 		return c.JSON(http.StatusUnauthorized, dto.APIError{Code: http.StatusUnauthorized, Message: "Not authenticated"})
 	}
-	if _, allowed, _, err := h.access.Check(c.Request().Context(), userID, services.RuntimeSettingsPermission); err != nil {
+	// Check returns (user, isSystemAdmin, hasKey, err): a role holding settings/tracking is allowed too.
+	if _, isAdmin, has, err := h.access.Check(c.Request().Context(), userID, services.RuntimeSettingsPermission); err != nil {
 		return c.JSON(http.StatusInternalServerError, dto.APIError{Code: http.StatusInternalServerError, Message: "Access check failed"})
-	} else if !allowed {
+	} else if !isAdmin && !has {
 		return c.JSON(http.StatusForbidden, dto.APIError{Code: http.StatusForbidden, Message: "Missing settings/tracking permission"})
 	}
 	var req dto.UpdateRuntimeSettingsRequest

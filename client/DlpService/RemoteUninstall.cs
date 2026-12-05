@@ -37,7 +37,7 @@ internal static class RemoteUninstall
     {
         if (!OperatingSystem.IsWindows()) return "Remote uninstall is Windows-only";
         var (Note, logPath) = Begin(cfg, log, "started from the web — clearing every policy", "uninstall");
-        ClearPolicies(log, Note);
+        ClearPolicies(log, Note, includeWallpaper: true);
 
         var appDir = Directory.GetParent(AppContext.BaseDirectory.TrimEnd('\\'))?.FullName ?? "";
         var uninstaller = string.IsNullOrEmpty(appDir) ? null :
@@ -82,7 +82,7 @@ internal static class RemoteUninstall
     {
         if (!OperatingSystem.IsWindows()) return;
         var (note, _) = Begin(cfg, log, $"started on the PC by administrator {who} — clearing every policy", "admin_uninstall");
-        ClearPolicies(log, note);
+        ClearPolicies(log, note, includeWallpaper: true);
         // No helper runs afterwards on this path: drop the guard's Defender exclusions now
         // (the antivirus guard is idle while Active, so it cannot add them back).
         try { note("defender_exclusions: " + RemoveProductExclusions()); }
@@ -106,7 +106,10 @@ internal static class RemoteUninstall
     }
 
     /// <summary>Undo every blocker this service applied (both uninstall paths).</summary>
-    private static void ClearPolicies(ILogger log, Action<string> Note)
+    /// <param name="includeWallpaper">true only for uninstall (the web wallpaper ends with the tracker).
+    /// Deliberately no default: anything that reuses this for a pause must pass false — the wallpaper is
+    /// never paused, and clearing it for uninstall stops it for the rest of this process.</param>
+    private static void ClearPolicies(ILogger log, Action<string> Note, bool includeWallpaper)
     {
         void Step(string name, Func<string> action)
         {
@@ -126,6 +129,13 @@ internal static class RemoteUninstall
         Step("delete_block", () => { var r = DeleteBlockAclEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("file_transfer", () => { var r = FileTransferEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("startup_apps", () => { var r = StartupAppEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        if (includeWallpaper)
+            Step("wallpaper", () =>
+            {
+                var r = WallpaperEnforcer.Clear("uninstall", log);
+                WallpaperEnforcer.LaunchSessionRefresh(log); // the signed-in desktop gets its own wallpaper back now
+                return $"changed={r.Changed} {r.Detail}";
+            });
         Step("switch_user", () => { var r = SessionGuardEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("logon_hours", () => { var r = LogonHoursEnforcer.RestoreAll(); return $"changed={r.Changed} {r.Detail}"; });
         Step("face_gate", () => { FaceGate.Apply(false, [], log); return FaceGate.Status; });
@@ -188,6 +198,26 @@ internal static class RemoteUninstall
         // is not left behind (a cut-off clear once left a PC with no internet at all).
         sb.AppendLine("try { Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow -ErrorAction Stop; L 'firewall outbound: allow' } catch { L ('firewall outbound: ' + $_.Exception.Message) }");
         sb.AppendLine("try { Get-NetFirewallRule -DisplayName 'AlphaAI*','Block QUIC' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; L 'leftover AlphaAI firewall rules removed' } catch {}");
+        // Safety net (signed-in accounts only): web wallpaper policy values left behind if the service
+        // could not finish — Windows' own wallpaper settings come back for that account.
+        sb.AppendLine($"$wp = {Q(DlpDataPaths.WallpaperRoot.TrimEnd('\\') + "\\")}");
+        sb.AppendLine("try {");
+        sb.AppendLine(@"  $def = Join-Path $env:WINDIR 'Web\Wallpaper\Windows\img0.jpg'; if (-not (Test-Path -LiteralPath $def)) { $def = '' }");
+        sb.AppendLine(@"  Get-ChildItem -LiteralPath 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-(5-21|12-1)(-\d+){4}$' } | ForEach-Object {");
+        sb.AppendLine(@"    $h = 'Registry::HKEY_USERS\' + $_.PSChildName");
+        sb.AppendLine(@"    $p = (Get-ItemProperty -LiteralPath ($h + '\Software\Microsoft\Windows\CurrentVersion\Policies\System') -Name Wallpaper -ErrorAction SilentlyContinue).Wallpaper");
+        sb.AppendLine(@"    if ($p -and $p.StartsWith($wp, [StringComparison]::OrdinalIgnoreCase)) {");
+        sb.AppendLine(@"      Remove-ItemProperty -LiteralPath ($h + '\Software\Microsoft\Windows\CurrentVersion\Policies\System') -Name Wallpaper,WallpaperStyle -ErrorAction SilentlyContinue");
+        sb.AppendLine(@"      Remove-ItemProperty -LiteralPath ($h + '\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop') -Name NoChangingWallPaper -ErrorAction SilentlyContinue");
+        sb.AppendLine(@"      L ('wallpaper policy removed for ' + $_.PSChildName)");
+        sb.AppendLine(@"    }");
+        sb.AppendLine(@"    $c = (Get-ItemProperty -LiteralPath ($h + '\Control Panel\Desktop') -Name Wallpaper -ErrorAction SilentlyContinue).Wallpaper");
+        sb.AppendLine(@"    if ($c -and $c.StartsWith($wp, [StringComparison]::OrdinalIgnoreCase)) {");
+        sb.AppendLine(@"      Set-ItemProperty -LiteralPath ($h + '\Control Panel\Desktop') -Name Wallpaper -Value $def -ErrorAction SilentlyContinue");
+        sb.AppendLine(@"      L ('desktop wallpaper reset for ' + $_.PSChildName)");
+        sb.AppendLine(@"    }");
+        sb.AppendLine(@"  }");
+        sb.AppendLine(@"} catch { L ('wallpaper safety net: ' + $_.Exception.Message) }");
         sb.AppendLine($"$data = {Q(dataDir)}");
         sb.AppendLine("try { Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction Stop; L 'ProgramData folder removed' } catch { L ('ProgramData: ' + $_.Exception.Message) }");
         sb.AppendLine("L 'done'");

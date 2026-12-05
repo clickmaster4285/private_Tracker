@@ -21,6 +21,7 @@ public sealed class PolicyPullWorker : BackgroundService
     private bool _loggedWaiting;
     /// <summary>Set when credentials appear mid-run; cleared after reboot is queued.</summary>
     private bool _pendingLoginReboot;
+    private bool _loginRebootHeldLogged;
 
     public PolicyPullWorker(
         DlpConfig cfg,
@@ -102,12 +103,26 @@ public sealed class PolicyPullWorker : BackgroundService
 
             try
             {
+                // Administrator at the screen, or restrictions removed on the web for the employee
+                // there (ConsolePause): no pre-kill and no post-login restart — held (still armed)
+                // until a standard user is at the screen.
+                string? heldFor = null;
                 if (_pendingLoginReboot)
+                {
+                    AdminConsole.Refresh();
+                    TrackingStop.Refresh();
+                    heldFor = ConsolePause.Reason;
+                    if (heldFor != null && !_loginRebootHeldLogged)
+                        _logger.LogWarning("Post-login hardening + reboot held ({Reason} at the screen)", heldFor);
+                    _loginRebootHeldLogged = heldFor != null;
+                }
+
+                if (_pendingLoginReboot && heldFor == null)
                     await PreKillOutsideBootstrapAsync(stoppingToken);
 
                 await PullOnceAsync(stoppingToken);
 
-                if (_pendingLoginReboot)
+                if (_pendingLoginReboot && heldFor == null)
                     await TryFinishLoginRebootAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

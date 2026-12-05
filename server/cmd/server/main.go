@@ -510,6 +510,29 @@ func main() {
 	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
 	machineHandler.SetAccessChecker(accessChecker)
 	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall) // "Remove tracker" (company admin)
+	// "Remove / Re-add restrictions" for one employee on one PC (company admin; migration 103).
+	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
+	// Background loop: a removal with an end time comes back on by itself (one SQL statement / 60 s).
+	machineHandler.StartTrackingStopSweep(sweepCtx, time.Minute)
+
+	// One desktop wallpaper for every PC (Settings → Runtime Policies; migration 104). The web
+	// uploads it (RBAC settings/tracking); PCs get {active, sha256, …} in /machines/self/sync and
+	// download the picture with their machine token. Every change wakes all PC long-polls.
+	wallpaperService := services.NewWallpaperService(repository.NewWallpaperRepo(pool), cfg.Wallpaper.MediaDir, cfg.Wallpaper.MaxUploadBytes)
+	if err := os.MkdirAll(wallpaperService.MediaDir(), 0o755); err != nil {
+		log.Printf("[server] WARNING: wallpaper dir %s: %v", wallpaperService.MediaDir(), err)
+	}
+	wallpaperService.SetNotifier(machineHandler.NotifyAll)
+	machineHandler.SetWallpaperService(wallpaperService)
+	wallpaperHandler := handlers.NewWallpaperHandler(wallpaperService, accessChecker,
+		cfg.Wallpaper.DownloadMaxConcurrent, cfg.Wallpaper.DownloadRetryAfterSec)
+	wallpaperAdmin := e.Group("/api/v1/settings/wallpaper", appMiddleware.JWTAuth(authService))
+	wallpaperAdmin.GET("", wallpaperHandler.Get)
+	wallpaperAdmin.POST("", wallpaperHandler.Upload)
+	wallpaperAdmin.PATCH("", wallpaperHandler.SetStyle)
+	wallpaperAdmin.DELETE("", wallpaperHandler.Remove)
+	wallpaperAdmin.GET("/image", wallpaperHandler.Image)
+	machineSelf.GET("/wallpaper/:sha", wallpaperHandler.MachineDownload)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

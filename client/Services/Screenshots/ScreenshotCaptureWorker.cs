@@ -76,7 +76,8 @@ public sealed class ScreenshotCaptureWorker : BackgroundService
         {
             try
             {
-                if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield)
+                if (client.Core.UpdatePriority.ShouldYield || client.Core.FaceVerifyYield.ShouldYield
+                    || client.Core.TrackingStop.Stopped) // restrictions removed on the web: no screenshots
                 {
                     await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken).ConfigureAwait(false);
                     continue;

@@ -113,10 +113,12 @@ internal static class ProductionFailClosed
             return true;
         }
 
-        // An administrator is at the screen: no restrictions for administrators (AdminConsole).
-        if (reason == "admin_console")
+        // An administrator is at the screen (AdminConsole), or the web removed the restrictions for the
+        // employee at the screen (TrackingStop — a server order delivered with the PC's machine token,
+        // kept only in the service's own state): no restrictions.
+        if (reason is "admin_console" or "tracking_stopped")
         {
-            detail = "admin_console";
+            detail = reason;
             return true;
         }
 

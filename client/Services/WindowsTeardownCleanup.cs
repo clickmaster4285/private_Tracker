@@ -424,6 +424,7 @@ internal static class WindowsTeardownCleanup
 
         TryClearFileTransferPoliciesDirect(steps);
         TryRestoreStartupAppsDirect(steps);
+        TryClearWallpaperDirect(steps);
     }
 
     /// <summary>
@@ -481,6 +482,129 @@ internal static class WindowsTeardownCleanup
         {
             steps.Add("startup apps restore error=" + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Web desktop wallpaper left behind (the DlpService normally restores it at teardown). For
+    /// every signed-in account whose policy wallpaper points into our wallpaper folder the policy
+    /// values are removed (Windows' own settings come back) and a Control Panel wallpaper still
+    /// pointing there is reset to the Windows default. HKLM NoChangingWallPaper only when the
+    /// service's marker says it was not there before; signed-out accounts are left to the service.
+    /// </summary>
+    private static void TryClearWallpaperDirect(List<string> steps)
+    {
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            AppInfo.DataFolderName, "wallpaper");
+        var prefix = root.TrimEnd('\\') + "\\";
+        var def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            "Web", "Wallpaper", "Windows", "img0.jpg");
+        if (!File.Exists(def)) def = "";
+        var loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var sid in Registry.Users.GetSubKeyNames())
+            {
+                if (!Regex.IsMatch(sid, @"^S-1-(5-21|12-1)(-\d+){4}$")) continue;
+                loaded.Add(sid);
+                try
+                {
+                    using var hive = Registry.Users.OpenSubKey(sid, writable: true);
+                    if (hive is null) continue;
+                    using (var sys = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\System", writable: true))
+                    {
+                        if (sys?.GetValue("Wallpaper") is string p && p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            sys.DeleteValue("Wallpaper", throwOnMissingValue: false);
+                            sys.DeleteValue("WallpaperStyle", throwOnMissingValue: false);
+                            using var ad = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop", writable: true);
+                            ad?.DeleteValue("NoChangingWallPaper", throwOnMissingValue: false);
+                            steps.Add("wallpaper policy removed for " + sid);
+                        }
+                    }
+                    using (var desk = hive.OpenSubKey(@"Control Panel\Desktop", writable: true))
+                    {
+                        if (desk?.GetValue("Wallpaper") is string c && c.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            desk.SetValue("Wallpaper", def, RegistryValueKind.String);
+                            steps.Add("desktop wallpaper reset for " + sid);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    steps.Add($"wallpaper {sid} error=" + ex.Message);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            steps.Add("wallpaper error=" + ex.Message);
+        }
+
+        // HKLM + signed-out accounts: from the service's marker (only when SYSTEM / Administrators own it).
+        var marker = Path.Combine(root, "marker.json");
+        if (!File.Exists(marker)) return;
+        try
+        {
+            var owner = new FileInfo(marker).GetAccessControl().GetOwner(typeof(SecurityIdentifier))?.Value;
+            if (owner is not ("S-1-5-18" or "S-1-5-32-544"))
+            {
+                steps.Add("wallpaper marker not trusted (owner " + owner + ")");
+                return;
+            }
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(marker));
+            if (!TryGetPropertyIgnoreCase(doc.RootElement, "Hives", out var hives)
+                || hives.ValueKind != System.Text.Json.JsonValueKind.Object)
+                return;
+            var left = 0;
+            foreach (var hive in hives.EnumerateObject())
+            {
+                if (!string.Equals(hive.Name, "HKLM", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!loaded.Contains(hive.Name)) left++;
+                    continue;
+                }
+                if (!TryGetPropertyIgnoreCase(hive.Value, "Items", out var items)
+                    || items.ValueKind != System.Text.Json.JsonValueKind.Array)
+                    continue;
+                foreach (var item in items.EnumerateArray())
+                {
+                    if (!TryGetPropertyIgnoreCase(item, "Name", out var name)
+                        || !string.Equals(name.GetString(), "NoChangingWallPaper", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var prior = TryGetPropertyIgnoreCase(item, "Prior", out var pr) && pr.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? pr.GetString()
+                        : null;
+                    using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                    using var ad = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop", writable: true);
+                    if (ad?.GetValue("NoChangingWallPaper") is not int cur || cur != 1) continue; // not ours (any more)
+                    if (prior is null)
+                        ad.DeleteValue("NoChangingWallPaper", throwOnMissingValue: false);
+                    else if (int.TryParse(prior, out var p))
+                        ad.SetValue("NoChangingWallPaper", p, RegistryValueKind.DWord);
+                    steps.Add("wallpaper: machine-wide 'prevent changing' restored");
+                }
+            }
+            if (left > 0)
+                steps.Add($"wallpaper: {left} signed-out account(s) left to the service");
+        }
+        catch (Exception ex)
+        {
+            steps.Add("wallpaper marker error=" + ex.Message);
+        }
+    }
+
+    private static bool TryGetPropertyIgnoreCase(System.Text.Json.JsonElement e, string name, out System.Text.Json.JsonElement value)
+    {
+        value = default;
+        if (e.ValueKind != System.Text.Json.JsonValueKind.Object) return false;
+        foreach (var p in e.EnumerateObject())
+        {
+            if (!string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+            value = p.Value;
+            return true;
+        }
+        return false;
     }
 
     /// <summary>

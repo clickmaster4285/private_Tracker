@@ -22,6 +22,7 @@ internal static class EnvBootstrap
         ("ALPHA_DLP_DELETE_BLOCK", "true"),
         ("ALPHA_DLP_FILE_TRANSFER_BLOCK", "true"),
         ("ALPHA_DLP_STARTUP_BLOCK", "true"),
+        ("ALPHA_DLP_WALLPAPER", "true"),
         ("ALPHA_DLP_SINGLE_SESSION", "true"),
         ("ALPHA_DLP_SINGLE_SESSION_GRACE_SEC", "120"),
         ("ALPHA_DLP_HIDE_SWITCH_USER", "false"),

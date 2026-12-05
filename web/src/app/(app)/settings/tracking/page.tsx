@@ -6,6 +6,7 @@ import { ArrowLeft, Info, Loader2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
+import { WallpaperCard } from '@/components/settings/WallpaperCard';
 import {
   runtimeSettingsApi,
   type RuntimeSettings,
@@ -296,8 +297,8 @@ export default function RuntimePoliciesPage() {
           </button>
           <h2 className="font-display font-bold text-xl text-foreground">Runtime Policies</h2>
           <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
-            Switch features on or off for every PC. A change is saved as soon as you flip a switch and
-            reaches signed-in PCs within seconds.
+            Switch features on or off for every PC and set one desktop wallpaper for all of them. A change
+            is saved as soon as you make it and reaches the PCs within seconds.
           </p>
         </div>
         {save.isPending && (
@@ -392,6 +393,9 @@ export default function RuntimePoliciesPage() {
           ))}
         </div>
       )}
+
+      {/* Own API (/settings/wallpaper): shown even when the switches above fail to load. */}
+      <WallpaperCard />
     </div>
   );
 }

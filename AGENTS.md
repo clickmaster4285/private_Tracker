@@ -3,6 +3,46 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-05: **Face Gate is on by default (server + web).** Migration **105**
+>   `machines.face_gate` DEFAULT TRUE (was FALSE since 094): every PC that registers — new install,
+>   or again after **Forget PC** (which also deletes that PC's assignments, shift assignments and
+>   command history) — opens straight to the camera screen. `Register` never sets `face_gate` and its
+>   `ON CONFLICT` keeps the stored value, so PCs already in the table keep the admin's choice; no
+>   existing row was flipped. The web PC page's Face Gate card says so. Note: until the no-camera
+>   unlock password (Task 6) ships, a Face Gate PC without a working camera opens only via the admin
+>   path (Ctrl+Shift+F12) — turn Face Gate off for such a PC. Applied 12-05 09:35 (API restarted);
+>   dry run (rolled back) confirmed a new PC registers with `face_gate=true`.
+>
+> - 2026-12-04: **"Remove restrictions" for ONE employee on ONE PC, for a time or until re-added (0.0.20,
+>   server + web + DlpService + client).** Web `/device-specs/pcs/[id]` → every employee row → **Remove
+>   restrictions** (Until I re-add them / 30 min / 1 / 2 / 4 / 8 / 24 h) or **Re-add restrictions**; a chip per
+>   employee on the `/device-specs/pcs` list opens the same dialog (`components/pcs/Restrictions.tsx`).
+>   Migration **103** `machine_assignments.tracking_stopped / _at / _by / _until`. JWT, company admin only:
+>   `PUT /api/v1/machines/:id/assignments/:employeeId/tracking {stopped, minutes?}` (15..1440; 400/403/404 with
+>   plain messages); a real change writes a `dlp_alerts` audit row (`tracking_stopped` "Restrictions removed
+>   (admin)" / `tracking_started` "Restrictions re-added", status resolved) and wakes the PC (`/self/wait`). A
+>   60 s sweep (`StartTrackingStopSweep`, one SQL statement) re-adds timed removals ("came back on
+>   automatically"); the PC also ends them locally at `stoppedUntil` (works offline). `GET /machines`
+>   assignments add `trackingStopped*` + `pcTrackingStopped`, machines `supportsTrackingStop` (client ≥ 0.0.20).
+>   Unassign resets it. **PC:** sync `accounts[]` carries `windowsSid` + `trackingStopped*`; DlpService
+>   `TrackingStop` keeps the list in `dlp\tracking_stop.json` (written only by the service: SYSTEM owner,
+>   protected ACL, atomic replace; a file not owned by SYSTEM/Administrators is deleted and ignored) and
+>   matches the console user by SID (name only for local accounts without a SID). `ConsolePause` = the one
+>   pause reason every check uses (`admin_console` wins over `tracking_stopped`): every blocker paused like
+>   an administrator at the screen, Defender baseline restored, that account's sign-in hours lifted,
+>   post-login reboot held, port guard / app-launch watcher idle, no USB / AppLocker alerts; re-add → forced
+>   quiet re-apply of every policy. pcStatus adds `restrictionsPaused` + `trackingStopped[]` (web shows
+>   "waiting for the PC" until the PC applied it). The tracker learns it ONLY over the pipe (`GetTrackingStop`,
+>   answered for the caller's own SID) and accepts the answer only when `GetNamedPipeServerProcessId` equals
+>   the service's SCM process id (users may create instances of the pipe) → no collection, screenshots,
+>   webcam, ScreenGuard, live view, face lock, policy screen, away lock, shift-end sign-out or alerts; re-add →
+>   shift pull, re-collect, policy screen + face check. Fail closed everywhere (no trusted answer for > 10 s →
+>   restricted). Needs `LC` for Authenticated Users on the service: installer + `ServiceAclHardener` already
+>   had it; `install-service.ps1` and `OpenSddl` now too. Tests: Go `machine_tracking_test.go`, client
+>   `TrackingStopTests` (51; 261/261 pass). ⚠️ Pre-existing, not fixed here: the DLP pipe lets users create
+>   pipe instances, so other pipe answers can be spoofed by a user process (follow-up). Restart API (**103**);
+>   rebuild Windows Setup (0.0.20).
+>
 > - 2026-12-04: **Port Control on/off moved to Runtime Policies + client `.env` trimmed to what the web
 >   does not own (server + web + DlpService + client/.env).** Root cause of "mouse blocked on the web,
 >   still works on the PC": the org bundle never sent `portBlock`, so each PC followed its local

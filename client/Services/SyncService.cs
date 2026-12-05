@@ -427,10 +427,13 @@ public class SyncService : BackgroundService
                 // exist, and app-status drains early in the pass (see BuildDrainPass).
                 try
                 {
-                    await _store.SetStatusAsync(
-                        "last_heartbeat_at",
-                        DateTime.UtcNow.ToString("O"),
-                        stoppingToken);
+                    // Not while the restrictions are removed on the web (nothing is recorded then);
+                    // the backlog and the session closes below still drain.
+                    if (!client.Core.TrackingStop.Stopped)
+                        await _store.SetStatusAsync(
+                            "last_heartbeat_at",
+                            DateTime.UtcNow.ToString("O"),
+                            stoppingToken);
                 }
                 catch (Exception ex)
                 {

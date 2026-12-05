@@ -48,6 +48,13 @@ public sealed class SessionEventRecorder : IEventRecorder
             _logger.LogWarning("RecordAsync called with empty eventType — ignored");
             return;
         }
+        // Restrictions removed on the web for this Windows account: nothing is recorded (this single
+        // funnel covers power / lock / idle / login events).
+        if (client.Core.TrackingStop.Stopped)
+        {
+            _logger.LogDebug("{Type} dropped: restrictions removed", eventType);
+            return;
+        }
 
         var ts = at ?? DateTime.UtcNow;
 

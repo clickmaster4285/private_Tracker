@@ -327,6 +327,7 @@ begin
   SetEnvKey(EnvPath, 'ALPHA_DLP_DELETE_BLOCK', '{#ALPHA_DLP_DELETE_BLOCK}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_FILE_TRANSFER_BLOCK', '{#ALPHA_DLP_FILE_TRANSFER_BLOCK}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_STARTUP_BLOCK', '{#ALPHA_DLP_STARTUP_BLOCK}');
+  SetEnvKey(EnvPath, 'ALPHA_DLP_WALLPAPER', '{#ALPHA_DLP_WALLPAPER}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_LOGIN_REBOOT', '{#ALPHA_DLP_LOGIN_REBOOT}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC', '{#ALPHA_DLP_LOGIN_REBOOT_DELAY_SEC}');
   SetEnvKey(EnvPath, 'ALPHA_DLP_POLICY_POLL_SEC', '{#ALPHA_DLP_POLICY_POLL_SEC}');
@@ -613,9 +614,25 @@ begin
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Safety net: never leave Windows Firewall on "block all outgoing" (Alpha's lockdown set it;
   // Windows' default is allow) and drop any leftover Alpha firewall rule.
-  Exec(ExpandConstant('{sys}\WindowsPowerShell1.0\powershell.exe'),
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -ExecutionPolicy Bypass -Command "Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow; ' +
     'Get-NetFirewallRule -DisplayName ''AlphaAI*'',''Block QUIC'' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Safety net: the web desktop wallpaper must not outlive the tracker. The service already put
+  // every account's own wallpaper back (--admin-uninstall); this only catches what it could not
+  // (signed-in accounts): policy values pointing into our wallpaper folder are removed.
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -ExecutionPolicy Bypass -Command "$wp = ''' + ExpandConstant('{commonappdata}') + '\{#APP_MUTEX}\wallpaper\''; ' +
+    '$def = Join-Path $env:WINDIR ''Web\Wallpaper\Windows\img0.jpg''; if (-not (Test-Path -LiteralPath $def)) { $def = '''' }; ' +
+    'Get-ChildItem -LiteralPath ''Registry::HKEY_USERS'' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match ''^S-1-(5-21|12-1)(-\d+){4}$'' } | ForEach-Object { ' +
+    '$h = ''Registry::HKEY_USERS\'' + $_.PSChildName; $s = $h + ''\Software\Microsoft\Windows\CurrentVersion\Policies''; ' +
+    '$p = (Get-ItemProperty -LiteralPath ($s + ''\System'') -Name Wallpaper -ErrorAction SilentlyContinue).Wallpaper; ' +
+    'if ($p -and $p.StartsWith($wp, [StringComparison]::OrdinalIgnoreCase)) { ' +
+    'Remove-ItemProperty -LiteralPath ($s + ''\System'') -Name Wallpaper,WallpaperStyle -ErrorAction SilentlyContinue; ' +
+    'Remove-ItemProperty -LiteralPath ($s + ''\ActiveDesktop'') -Name NoChangingWallPaper -ErrorAction SilentlyContinue }; ' +
+    '$c = (Get-ItemProperty -LiteralPath ($h + ''\Control Panel\Desktop'') -Name Wallpaper -ErrorAction SilentlyContinue).Wallpaper; ' +
+    'if ($c -and $c.StartsWith($wp, [StringComparison]::OrdinalIgnoreCase)) { ' +
+    'Set-ItemProperty -LiteralPath ($h + ''\Control Panel\Desktop'') -Name Wallpaper -Value $def -ErrorAction SilentlyContinue } }"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill', '/F /IM {#WINDOWS_SERVICE_EXE_NAME}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

@@ -2,6 +2,16 @@
 
 > **Last audited:** 2026-11-14 (auth cookies match main)
 > **Changelog:**
+> - 2026-12-05: **Face Gate on by default.** Migration **105** sets `machines.face_gate` DEFAULT TRUE.
+>   `Register` (INSERT … ON CONFLICT (machine_id)) never writes `face_gate`, so a newly registered PC
+>   (also after "Forget PC" = `DELETE FROM machines`) gets TRUE and an existing row keeps its value.
+>   Restart API (105).
+> - 2026-12-04: **Desktop wallpaper for every PC (0.0.20).** Migration **104** `org_wallpaper` (single
+>   row: sha256, rel_path, content_type, bytes, width, height, style, original_name, version, updated_*).
+>   JWT + RBAC `settings/tracking` `GET|POST|PATCH|DELETE /settings/wallpaper` + `GET /settings/wallpaper/image`;
+>   machine token `GET /machines/self/wallpaper/:sha256`; `POST /machines/self/sync` answers `wallpaper{}`;
+>   every change calls `NotifyAll()`. Also fixed `/settings/runtime` RBAC (a role holding
+>   `settings/tracking` got 403: the 2nd `AccessChecker.Check` value is *isSystemAdmin*). Restart API (104).
 > - 2026-11-14: **Auth cookies match `main`.** Dropped `COOKIE_SECURE` env and
 >   `ConfigureAuthCookies`; `auth_token` / `refresh_token` hardcode `Secure: false`.
 >   Restart API.
@@ -767,6 +777,36 @@ Preview-only — no frame storage in Postgres or on disk. Auth split follows the
 | GET | `/live-stream/watch` | Watch ticket (WS) | Admin subscriber signaling + WebRTC receive (may 307 if publisher elsewhere) |
 
 SFU: `internal/stream/sfu.go` (Pion) + `hub.go`. Cluster: `internal/redis/cluster.go` (presence TTL, tickets, `stream:pub:{emp}` → instance). Deploy shape: **one API process**; sticky LB not used.
+
+### Desktop wallpaper (one picture for every PC — migration 104)
+
+Set on the web at Settings → Runtime Policies (RBAC `settings/tracking`, checked server-side with
+`AccessChecker`). Never paused on the PC (admin at the screen, "Remove restrictions", "Pause
+lockdown" leave it on); only Remove, uninstall and teardown clear it.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/settings/wallpaper` | JWT + RBAC | Current picture + `appliedPcs` / `failedPcs` / `notSupportedPcs` / `onlinePcs` / `totalPcs` (SQL over `machines.pc_status->'wallpaper'`) + `fileMissing` |
+| POST | `/settings/wallpaper` | JWT + RBAC | Multipart `file` (JPG/PNG) + optional `style` → 200; 400 validation (plain-English message); 413 > `WALLPAPER_MAX_UPLOAD_BYTES` |
+| PATCH | `/settings/wallpaper` | JWT + RBAC | `{style}` (fill\|fit\|stretch\|center\|tile\|span) → 200; 404 when none is set |
+| DELETE | `/settings/wallpaper` | JWT + RBAC | Remove from every PC → `{active:false,…}` |
+| GET | `/settings/wallpaper/image?v=<sha>` | JWT + RBAC | The picture (preview); `ETag "<sha>"`, `Cache-Control: private, no-cache`, nosniff, Range/304 via `http.ServeContent` |
+| GET | `/machines/self/wallpaper/:sha256` | Machine token | The picture for the PC — only the **current** sha (else 404); 400 malformed sha; 429 + `Retry-After` when `WALLPAPER_DOWNLOAD_MAX_CONCURRENT` downloads run |
+
+- **Sync:** `POST /machines/self/sync` answers `wallpaper: {active:true, sha256, bytes, contentType, style, version}`
+  or `{active:false, version}`; the key is left out when it cannot be read (the PC keeps what it has).
+  The PC reports `pcStatus.wallpaper = {sha256, state, accounts, error}` (stored as-is in `pc_status`).
+- **Push:** upload / style / remove call `machineHandler.NotifyAll()` (wakes every `/machines/self/wait`).
+- **Upload checks** (`ValidateWallpaperImage`, the bytes only — never the file name or Content-Type):
+  JPEG/PNG magic → `image.DecodeConfig` → 640×480 … 16384 per side, ≤ 40 MP (PNG size read from IHDR
+  first) → structure walk to EOI / IEND with PNG CRCs (truncated files) → full `image.Decode` when its
+  memory estimate ≤ 256 MB (the API is a 32-bit build; a 40 MP progressive JPEG would need ~600 MB).
+- **Storage:** `WALLPAPER_MEDIA_DIR/<sha256>.jpg|.png`, written atomically (temp + rename); older
+  pictures are deleted on every change. A path is only ever built from `^[0-9a-f]{64}\.(jpg|png)$` and
+  must stay inside the folder. Env: `WALLPAPER_MEDIA_DIR` (media/wallpaper), `WALLPAPER_MAX_UPLOAD_BYTES`
+  (10 MiB), `WALLPAPER_DOWNLOAD_MAX_CONCURRENT` (25), `WALLPAPER_DOWNLOAD_RETRY_AFTER_SEC` (10).
+- Code: `services/wallpaper_service.go`, `repository/wallpaper_repo.go`, `handlers/wallpaper_handler.go`
+  (wired in `cmd/server/main.go` next to the machine routes).
 
 ### Missing Endpoints (sync-only tables with no standalone listing API)
 

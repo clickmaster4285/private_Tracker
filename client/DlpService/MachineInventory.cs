@@ -476,9 +476,16 @@ internal static class MachineInventory
             ["userAtScreenIsEmployee"] = active >= 0 && activeUser.Length > 0 && SessionUserIsAlphaManaged(active, managedMarker),
             ["trackers"] = trackers.Distinct().OrderBy(x => x).ToList(),
             ["updateInProgress"] = UpdatePaths.IsUpdateInProgress(),
+            // Desktop wallpaper from the web: {sha256, state, accounts, error} (no timestamps).
+            ["wallpaper"] = WallpaperEnforcer.StatusForWeb(),
             ["lastAutoLogin"] = MachineAccountWorker.LastAutoLogin,
             ["faceGate"] = FaceGate.Enabled ? FaceGate.Status : "",
             ["awayLock"] = AwayLockStatus(activeUser),
+            // Web "Remove restrictions": is the person at the screen unrestricted ("admin_console" |
+            // "tracking_stopped" | ""), and which employees' removal this PC applies right now (the
+            // web shows "restrictions off" only once the PC lists the employee here).
+            ["restrictionsPaused"] = ConsolePause.Reason ?? "",
+            ["trackingStopped"] = TrackingStop.InForceEmployeeIds(TrackingStop.Accounts, DateTimeOffset.UtcNow),
         };
     }
 

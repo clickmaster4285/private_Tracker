@@ -19,6 +19,11 @@ internal static class DlpSignals
     private static readonly SemaphoreSlim TrackerLaunch = new(0, 1);
     private static readonly SemaphoreSlim LogonHours = new(0, 1);
     private static readonly SemaphoreSlim CameraGate = new(0, 1);
+    private static readonly SemaphoreSlim ConsoleCheck = new(0, 1);
+
+    /// <summary>Re-check the console user / "Remove restrictions" list now (the web changed the list).</summary>
+    public static void RequestConsoleCheck() => Release(ConsoleCheck);
+    public static Task<bool> WaitConsoleCheckAsync(TimeSpan max, CancellationToken ct) => ConsoleCheck.WaitAsync(max, ct);
 
     /// <summary>Re-ask the server whether a camera has seen this PC's employee (detection push).</summary>
     public static void RequestCameraGate() => Release(CameraGate);
@@ -40,6 +45,12 @@ internal static class DlpSignals
 
     /// <summary>Wait up to <paramref name="max"/> or until an enforce pass is requested.</summary>
     public static Task<bool> WaitEnforceAsync(TimeSpan max, CancellationToken ct) => Enforce.WaitAsync(max, ct);
+
+    private static readonly SemaphoreSlim Wallpaper = new(0, 1);
+
+    /// <summary>The web wallpaper changed or finished downloading: apply (or restore) it on every account now.</summary>
+    public static void RequestWallpaper() => Release(Wallpaper);
+    public static Task<bool> WaitWallpaperAsync(TimeSpan max, CancellationToken ct) => Wallpaper.WaitAsync(max, ct);
 
     private static void Release(SemaphoreSlim s)
     {

@@ -44,6 +44,19 @@ internal static class DlpDataPaths
         }
     }
 
+    /// <summary>Desktop wallpaper set on the web (picture, state.json, marker.json); service-written only.</summary>
+    public static string WallpaperRoot
+    {
+        get
+        {
+            if (OperatingSystem.IsLinux())
+                return Path.Combine("/var/lib", PackageName, "wallpaper");
+
+            var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            return Path.Combine(programData, ServiceIdentity.DataFolderName, "wallpaper");
+        }
+    }
+
     /// <summary>Unix domain socket for tracker ↔ DLP daemon IPC.</summary>
     public static string UnixSocketPath =>
         Path.Combine(DlpRoot, "dlp.sock");

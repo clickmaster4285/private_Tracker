@@ -541,8 +541,13 @@ public sealed class ScreenGuardService : BackgroundService
         var state = ScreenGuardLock.Read();
         if (state is null) return;
 
-        // The warning must stay up: relaunch it if it was closed/killed or after a restart.
-        if (!ScreenGuardLock.IsWindowRunning()) ScreenGuardLock.LaunchWindow();
+        // The warning must stay up: relaunch it if it was closed/killed or after a restart. A killed
+        // warning left the taskbar hidden: show it (only if no other lock still holds it).
+        if (!ScreenGuardLock.IsWindowRunning())
+        {
+            client.Services.FaceVerify.TaskbarControl.RestoreIfOrphaned();
+            ScreenGuardLock.LaunchWindow();
+        }
 
         if (DateTime.UtcNow < _nextLockPollUtc || string.IsNullOrEmpty(state.EventId)) return;
         _nextLockPollUtc = DateTime.UtcNow.AddSeconds(5);

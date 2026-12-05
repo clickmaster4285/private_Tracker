@@ -142,6 +142,7 @@ public class DesktopEventService : BackgroundService
 
     private async Task OnNormalizedEventAsync(DesktopEvent evt)
     {
+        if (client.Core.TrackingStop.Stopped) return; // restrictions removed on the web: nothing recorded
         try
         {
             if (!_initialized)
