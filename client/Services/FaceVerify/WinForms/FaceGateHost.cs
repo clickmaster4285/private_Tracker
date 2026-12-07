@@ -41,10 +41,10 @@ internal sealed class FaceGateForm : Form
     private const double GateThreshold = 0.6;
     private const double GateMargin = 0.1;
 
-    private readonly PictureBox _preview;
-    private readonly Label _title;
-    private readonly Label _status;
-    private readonly Label _hint;
+    private const string SignInTitle = "LOOK AT THE CAMERA TO SIGN IN";
+    private const string SignInDetail = "Your face opens your own Windows profile. Only employees assigned to this PC can sign in here.";
+    private readonly CiisLockSurface _surface;
+    private Bitmap? _frame;
     private readonly string _facesPath;
     private DateTime _facesStamp;
     private Dictionary<string, string> _names = new(StringComparer.OrdinalIgnoreCase);
@@ -62,46 +62,31 @@ internal sealed class FaceGateForm : Form
         TopMost = true;
         ShowInTaskbar = false;
         KeyPreview = true;
-        BackColor = Color.FromArgb(15, 18, 25);
+        BackColor = Color.FromArgb(4, 14, 34);
         ForeColor = Color.White;
 
-        _title = new Label
+        // Same CIIS / Alpha Monitoring design as the face lock and the ScreenGuard warning.
+        _surface = new CiisLockSurface();
+        var v = _surface.View;
+        v.BannerTitle = SignInTitle;
+        v.BannerDetail = SignInDetail;
+        v.BannerWarning = false;
+        v.CameraBadge = "Starting the camera…";
+        v.CameraBadgeRed = false;
+        v.CenterTitle = "Starting the camera…";
+        v.CenterBody = "Face sign-in is getting ready.";
+        v.Status = new[]
         {
-            Dock = DockStyle.Top,
-            Height = 110,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Font = new Font("Segoe UI", 26f, FontStyle.Bold),
-            Text = "Look at the camera to sign in",
+            ("FACE SIGN-IN", "ACTIVE"),
+            ("THIS PC", "PROTECTED"),
+            ("AUTHORIZED", "EMPLOYEES ONLY"),
         };
-        _status = new Label
-        {
-            Dock = DockStyle.Bottom,
-            Height = 90,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Font = new Font("Segoe UI", 16f),
-            ForeColor = Color.FromArgb(190, 200, 215),
-            Text = "Starting the camera…",
-        };
-        _hint = new Label
-        {
-            Dock = DockStyle.Bottom,
-            Height = 30,
-            TextAlign = ContentAlignment.MiddleCenter,
-            Font = new Font("Segoe UI", 9f),
-            ForeColor = Color.FromArgb(90, 100, 115),
-            Text = "Administrator: Ctrl + Shift + F12",
-        };
-        _preview = new PictureBox
-        {
-            Dock = DockStyle.Fill,
-            SizeMode = PictureBoxSizeMode.Zoom,
-            BackColor = Color.Black,
-            Margin = new Padding(40),
-        };
-        Controls.Add(_preview);
-        Controls.Add(_hint);
-        Controls.Add(_status);
-        Controls.Add(_title);
+        v.InfoPrefix = "Only ";
+        v.InfoHighlight = "employees assigned to this PC";
+        v.InfoSuffix = " can sign in here.";
+        v.InfoLine2 = "Starting the camera…";
+        v.Hint = "Administrator: Ctrl + Shift + F12";
+        Controls.Add(_surface);
 
         KeyDown += OnKeyDown;
         Shown += (_, _) => new Thread(Loop) { IsBackground = true, Name = "face-gate" }.Start();
@@ -173,9 +158,11 @@ internal sealed class FaceGateForm : Form
                         var bmp = MatToBitmap(mat);
                         BeginInvokeSafe(() =>
                         {
-                            var old = _preview.Image;
-                            _preview.Image = bmp;
+                            var old = _frame;
+                            _frame = bmp;
+                            _surface.View.Camera = bmp;
                             old?.Dispose();
+                            _surface.InvalidateCamera();
                         });
                     }
                 }
@@ -260,7 +247,7 @@ internal sealed class FaceGateForm : Form
         var (accepted, message) = ParseGateReply(ok ? body : "");
         if (accepted)
         {
-            BeginInvokeSafe(() => _title.Text = $"Welcome, {name}");
+            SetBanner($"WELCOME, {name.ToUpperInvariant()}", "Opening your profile…", warning: false);
             _stop = true; // the service signs this gate session out in a moment
             return true;
         }
@@ -268,10 +255,10 @@ internal sealed class FaceGateForm : Form
         {
             // Refused for a reason the employee should read (PC in use by another shift,
             // outside the shift, no shift): show it for a few seconds, then scan again.
-            BeginInvokeSafe(() => _title.Text = $"Not now, {name}");
+            SetBanner($"NOT NOW, {name.ToUpperInvariant()}", message, warning: true);
             SetStatus(message);
             Thread.Sleep(6000);
-            BeginInvokeSafe(() => _title.Text = "Look at the camera to sign in");
+            SetBanner(SignInTitle, SignInDetail, warning: false);
             SetStatus("Look at the camera.");
             return false;
         }
@@ -330,7 +317,25 @@ internal sealed class FaceGateForm : Form
         });
     }
 
-    private void SetStatus(string text) => BeginInvokeSafe(() => _status.Text = text);
+    private void SetStatus(string text) => BeginInvokeSafe(() =>
+    {
+        var v = _surface.View;
+        v.InfoLine2 = text;
+        v.CameraBadge = text.Length <= 40 ? text : "Face sign-in";
+        v.CenterTitle = text.Length <= 40 ? text : "Please wait";
+        v.CenterBody = text.Length <= 40 ? "" : text;
+        _surface.Invalidate();
+    });
+
+    private void SetBanner(string title, string detail, bool warning) => BeginInvokeSafe(() =>
+    {
+        var v = _surface.View;
+        v.BannerTitle = title;
+        v.BannerDetail = detail;
+        v.BannerWarning = warning;
+        v.CameraBadgeRed = warning;
+        _surface.Invalidate();
+    });
 
     private void BeginInvokeSafe(Action a)
     {
@@ -347,6 +352,8 @@ internal sealed class FaceGateForm : Form
         {
             _stop = true;
             try { _engine?.Dispose(); } catch { /* ignore */ }
+            _surface.View.Camera = null;
+            _frame?.Dispose();
         }
         base.Dispose(disposing);
     }

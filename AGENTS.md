@@ -3,6 +3,56 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-07: **Pakistan Customs / CAU lock-screen design (client).** The face lock
+>   (`--face-verify`), the ScreenGuard warning (`--screenguard-lock`) and the AlphaGate sign-in screen
+>   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface
+>   (header "PAKISTAN CUSTOMS / GOVERNMENT OF PAKISTAN", "CAU — Powered by Alpha AI Monitoring", footer "Developed by
+>   Clickmasters"; fonts Montserrat Bold/ExtraBold + Inter Regular/Medium/SemiBold/Bold, SIL OFL, embedded from
+>   `Assets/lock/fonts` with one private font collection per file — Inter Regular and Bold share a family name),
+>   `Services/FaceVerify/WinForms/CiisLockScreen.cs` (`CiisLockSurface` + `CiisLockView`): header (CIIS
+>   logo, "GOVERNMENT OF PAKISTAN", tagline, Alpha Monitoring, live clock), red warning banner (last
+>   word yellow; blue for information reasons; ScreenGuard pulses it), Customs building left, camera
+>   box centre (live preview on the face lock, reason / admin-unlock text on ScreenGuard), shield +
+>   three status rows right, info bar with Faisal Masjid skyline bottom. Laid out as fractions of
+>   each monitor (base 1672×941, round shapes keep their aspect), so every screen is filled with no
+>   gaps; extra monitors get the same design (`LockScreenShield.CoverForm`, ScreenGuard per-screen
+>   forms). Artwork `client/Assets/lock/*.png` (logo with its blue removed) is embedded in
+>   `client.dll` (`client.lock.<file>`) — no installer change. Unlock-message (green) screen unchanged.
+>   Rebuild Windows Setup.
+>
+> - 2026-12-07: **PC Backup — every X days, incremental, every partition, to our own server (server + web +
+>   DlpService + installer).** Not Windows Backup / OneDrive. Engine = **restic 0.20.0** (BSD-2), shipped as
+>   `{app}\Service	ools
+estic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
+>   copied; AppLocker allows it for LocalSystem only). **PC (`BackupWorker`):** every 15 min checks
+>   `GET /machines/self/backup/config` (machine token); due = enabled and last success ≥ `intervalDays`
+>   (laptops wait for mains power; 2 h retry after a failure) or a web **Backup now** command. Runs
+>   `restic backup --use-fs-snapshot` (VSS: locked files readable) over every fixed NTFS/ReFS drive with
+>   `--iexclude-file` from the web list, BelowNormal priority, optional `--limit-upload`; reports
+>   running / ok / partial (exit 3 = some files unreadable) / failed to `POST /machines/self/backup/report`.
+>   Restic dedup = only new chunks upload after the first run, yet every snapshot restores as a full copy.
+>   **Restore to PC** (`backup_restore` command, params JSON in the command secret): file = `restic dump`,
+>   folder = `restic restore <snap>:<path>`; default target `C:\AlphaRestore\<time>\` (nothing
+>   overwritten), or "original", or a folder. **Server:** the API itself speaks the restic REST protocol
+>   (`/api/v1/backup/repo/*`, `backup_repo.go`) — Basic auth password = machine token, one repo per PC
+>   under `BACKUP_DIR/<machine uuid>`, **append-only for the PC** (DELETE only for `locks/`, no overwrite,
+>   content hash checked), `BACKUP_MAX_CONCURRENT` PCs at once (503 + Retry-After). Repo passwords are
+>   random per PC, sealed AES-GCM (`BACKUP_CREDENTIAL_KEY`, else CCTV key / JWT_SECRET — losing it makes
+>   backups unreadable). Nightly `forget --keep-last N --prune` with the server's own restic
+>   (`RESTIC_PATH`, `BACKUP_PRUNE_HOUR_UTC`). Migration **108** (`org_backup_settings`, `machine_backups`,
+>   `backup_snapshots`, command kinds `backup_now` / `backup_restore`) + **109** (replaces an early
+>   too-broad `Cache` exclude). JWT RBAC `backups` (Security & DLP): `GET|PUT /backups/settings`,
+>   `GET /backups`, `/:id/snapshots`, `/:id/snapshots/:snap/ls`, `…/download` (file, or folder as .zip via
+>   `restic dump --archive zip`), `POST /:id/backup-now`, `/:id/restore`. **Web** `/backups`: settings
+>   dialog (on/off — default OFF, every X days, keep last N, upload limit, excludes), tiles, URL filters,
+>   infinite scroll, snapshot list → file browser → Download / Restore to PC. Verified: `go test` incl.
+>   `TestResticRESTBackend` (real restic against the backend: init, 5.6 MB first run → 7 KB second run,
+>   PC `forget --prune` refused, dump through REST, server-side ls + prune); exclude patterns checked with
+>   restic on Windows; migration 108/109 dry-run; `dotnet build` DlpService 0/0; `npx tsc --noEmit`. NOT
+>   yet run on a real PC (VSS as SYSTEM, restore) — Installer-Parity. **Deploy:** install restic on the API
+>   host (`RESTIC_PATH`), set `BACKUP_DIR` on a big disk, restart API (**108/109**), grant "PC Backups" per
+>   role, rebuild Windows Setup, then switch backups on at `/backups`. First backup = whole used disk.
+>
 > - 2026-12-05: **`app_blocked` alerts only when the employee opens something (DlpService).** Lab DB:
 >   2,410 `app_blocked` alerts in 3 days, none a person: `AppBlockAlertWorker` turned EVERY AppLocker
 >   8004/8022/8007 event into an alert. Top sources: the tracker's own `powershell` probes

@@ -97,6 +97,7 @@ var rbacCatalog = []moduleSeed{
 			{Key: "shadow-it", Name: "Shadow IT", Route: "/shadow-it"},
 			{Key: "antivirus", Name: "Antivirus", Route: "/antivirus"},
 			{Key: "screen-guard", Name: "Screen Capture Guard", Route: "/screen-guard"},
+			{Key: "backups", Name: "PC Backups", Route: "/backups"},
 		},
 	},
 	{

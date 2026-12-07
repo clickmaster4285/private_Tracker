@@ -401,6 +401,9 @@ internal static class AppAllowEnforcer
             ServiceIdentity.DataFolderName,
             "updates",
             "*");
+        // PC Backup engine (BackupWorker): restic.exe shipped next to the service. SYSTEM-only, so a
+        // standard user cannot use it to read other profiles or another PC's repository.
+        yield return BackupWorker.ResticPath;
     }
 
     /// <summary>

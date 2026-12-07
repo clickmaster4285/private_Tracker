@@ -417,6 +417,11 @@ const navSections: NavSection[] = [
             path: "/screen-guard",
             module: "screen-guard",
           },
+          {
+            label: "PC Backups",
+            path: "/backups",
+            module: "backups",
+          },
         ],
       },
       {

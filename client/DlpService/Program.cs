@@ -76,6 +76,7 @@ builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
+builder.Services.AddHostedService<BackupWorker>();   // PC Backup: restic + VSS every X days (migration 108)
 // One desktop wallpaper for every account, set on the web (never paused; only Remove / uninstall clear it).
 builder.Services.AddHostedService<WallpaperWorker>();
 
