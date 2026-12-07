@@ -419,16 +419,17 @@ public sealed class ScreenCaptureService : BackgroundService
             // Update download does not pause the live picture (only soft-lock does — and the
             // restrictions removed on the web for this Windows account: no live view then).
             var trackingStopped = client.Core.TrackingStop.Stopped;
-            if (client.Core.FaceVerifyYield.ShouldYield || trackingStopped || !_streamActive)
+            // Live picture keeps running during the face soft-lock.
+            if (trackingStopped || !_streamActive)
             {
-                if (client.Core.FaceVerifyYield.ShouldYield || trackingStopped)
+                if (trackingStopped)
                     _streamActive = false;
                 adaptiveFps = fps;
                 interval = TimeSpan.FromMilliseconds(1000.0 / adaptiveFps);
                 try
                 {
                     Task.Delay(
-                            client.Core.FaceVerifyYield.ShouldYield ? 1000 : 200,
+                            200,
                             stoppingToken)
                         .GetAwaiter().GetResult();
                 }
