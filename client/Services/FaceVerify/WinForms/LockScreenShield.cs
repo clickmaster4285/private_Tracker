@@ -215,7 +215,7 @@ internal sealed class LockScreenShield : IDisposable
         guard.SetWindows(list.ToArray());
     }
 
-    /// <summary>Black window over one monitor.</summary>
+    /// <summary>Branded lock window over one extra monitor.</summary>
     private sealed class CoverForm : Form
     {
         public bool AllowClose;
@@ -225,9 +225,17 @@ internal sealed class LockScreenShield : IDisposable
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Bounds = bounds;
-            BackColor = Color.FromArgb(18, 18, 22);
+            BackColor = Color.FromArgb(4, 14, 34);
             ShowInTaskbar = false;
             TopMost = true;
+            // Same CIIS design as the main lock screen, edge to edge on this monitor.
+            var surface = new CiisLockSurface();
+            surface.View.BannerTitle = "SCREEN LOCKED";
+            surface.View.BannerDetail = "This PC is locked for security. Look at the camera on the main screen to continue.";
+            surface.View.CameraBadge = "";
+            surface.View.CenterTitle = "This screen is locked";
+            surface.View.CenterBody = "Face verification is running on the main screen.";
+            Controls.Add(surface);
         }
 
         /// <summary>The lock window keeps the keyboard focus when a cover appears.</summary>

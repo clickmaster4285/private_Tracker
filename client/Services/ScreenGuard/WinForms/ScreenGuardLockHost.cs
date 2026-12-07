@@ -2,6 +2,7 @@
 using System.Drawing;
 using System.Runtime.Versioning;
 using System.Windows.Forms;
+using client.Services.FaceVerify.WinForms;
 
 namespace client.Services.ScreenGuard.WinForms;
 
@@ -205,16 +206,7 @@ public static class ScreenGuardLockHost
     {
         private bool _allowClose;
         private bool _locked = true;
-        private Label? _title;
-        private Label? _adminLine;
-        private static readonly Color DarkRed = Color.FromArgb(96, 6, 14);
-        private static readonly Color BrightRed = Color.FromArgb(200, 22, 38);
-        private static readonly Color Amber = Color.FromArgb(255, 214, 92);
-        private static readonly Color PaleAmber = Color.FromArgb(255, 240, 190);
-
-        private static Color Mix(Color a, Color b, double t) => Color.FromArgb(
-            (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
-
+        private CiisLockSurface? _surface;
         public LockForm(Screen screen, bool primary, ScreenGuardLockState? state)
         {
             Text = "Alpha AI Tracker — Screen locked";
@@ -224,66 +216,46 @@ public static class ScreenGuardLockHost
             TopMost = true;
             ShowInTaskbar = false; // the taskbar is hidden while locked
             KeyPreview = true;
-            BackColor = DarkRed;
+            BackColor = Color.FromArgb(4, 14, 34);
             DoubleBuffered = true;
 
-            if (primary)
+            // CIIS / Alpha Monitoring design on every monitor, edge to edge.
+            var lockedAt = state?.LockedAt.ToLocalTime().DateTime ?? DateTime.Now;
+            // Title = what happened; why = why this screen opened and what the employee must do.
+            var (title, why, badge) = (state?.Reason ?? "capture") switch
             {
-                var panel = new TableLayoutPanel
-                {
-                    Dock = DockStyle.Fill,
-                    ColumnCount = 1,
-                    RowCount = 7,
-                    BackColor = Color.Transparent,
-                    Padding = new Padding(60),
-                };
-                panel.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-                for (var i = 0; i < 5; i++) panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                panel.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-
-                Label L(string text, float size, FontStyle style, Color color) => new()
-                {
-                    Text = text,
-                    AutoSize = false,
-                    Dock = DockStyle.Fill,
-                    Height = (int)(size * 2.6),
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    ForeColor = color,
-                    Font = new Font("Segoe UI", size, style),
-                };
-
-                var lockedAt = state?.LockedAt.ToLocalTime().DateTime ?? DateTime.Now;
-                panel.Controls.Add(new Label { Dock = DockStyle.Fill }, 0, 0);
-                // Title = what happened; why = why this screen opened and what the employee must do.
-                var (title, why) = (state?.Reason ?? "capture") switch
-                {
-                    "multiple_persons" => ("⚠  MORE THAN ONE PERSON DETECTED",
-                        "This screen opened because more than one person was in front of the camera. "
-                        + "Only you may sit at this PC."),
-                    "camera_blocked" => ("⚠  YOUR CAMERA IS COVERED",
-                        "This screen opened because the camera cannot see anything — it is covered by a hand, tape, "
-                        + "paper, a sticker or the privacy shutter. Uncover the camera: it must see you at all times "
-                        + "while you work at this PC."),
-                    "unknown_person" => ("⚠  UNAUTHORISED PERSON DETECTED",
-                        "This screen opened because the person in front of the camera is not the employee "
-                        + "signed in to this PC."),
-                    _ => ("⚠  SCREEN CAPTURE DETECTED",
-                        "This screen opened because a phone was pointed at the screen to photograph or record it. "
-                        + "This is not allowed."),
-                };
-                _title = L(title, 34, FontStyle.Bold, Color.White);
-                panel.Controls.Add(_title, 0, 1);
-                var whyLabel = L(why, 16, FontStyle.Regular, Color.FromArgb(255, 225, 225));
-                whyLabel.Height = 90; // up to three lines of the reason
-                panel.Controls.Add(whyLabel, 0, 2);
-                panel.Controls.Add(L("This PC is locked by the security policy and the incident has been reported to your administrator.", 16, FontStyle.Regular, Color.FromArgb(255, 225, 225)), 0, 3);
-                _adminLine = L("Only an administrator can unlock this PC.", 22, FontStyle.Bold, Amber);
-                panel.Controls.Add(_adminLine, 0, 4);
-                // Time in bold; no employee id on the screen (shoulder-surfing / photos of the lock screen).
-                panel.Controls.Add(L($"Locked at {lockedAt:HH:mm:ss}  ·  {lockedAt:dd MMM yyyy}", 20, FontStyle.Bold, Color.White), 0, 5);
-                panel.Controls.Add(new Label { Dock = DockStyle.Fill }, 0, 6);
-                Controls.Add(panel);
-            }
+                "multiple_persons" => ("MORE THAN ONE PERSON DETECTED",
+                    "This screen opened because more than one person was in front of the camera. "
+                    + "Only you may sit at this PC.", "Multiple Persons"),
+                "camera_blocked" => ("YOUR CAMERA IS COVERED",
+                    "The camera cannot see anything — it is covered by a hand, tape, paper, a sticker or the "
+                    + "privacy shutter. Uncover the camera: it must see you at all times while you work.", "Camera Covered"),
+                "unknown_person" => ("UNAUTHORISED PERSON DETECTED",
+                    "This screen opened because the person in front of the camera is not the employee "
+                    + "signed in to this PC.", "Face Not Recognized"),
+                _ => ("SCREEN CAPTURE DETECTED",
+                    "This screen opened because a phone was pointed at the screen to photograph or record it. "
+                    + "This is not allowed.", "Phone Detected"),
+            };
+            _surface = new CiisLockSurface();
+            var v = _surface.View;
+            v.BannerTitle = title;
+            v.BannerDetail = "This PC is locked by the security policy and the incident has been reported to your administrator.";
+            v.BannerWarning = true;
+            v.CameraBadge = badge;
+            v.CenterTitle = primary ? "PC LOCKED" : "This screen is locked";
+            v.CenterBody = why;
+            v.CenterAccent = "Only an administrator can unlock this PC.";
+            // Time in bold; no employee id on the screen (shoulder-surfing / photos of the lock screen).
+            v.CenterFooter = $"Locked at {lockedAt:HH:mm:ss}  ·  {lockedAt:dd MMM yyyy}";
+            v.Status = new[]
+            {
+                ("AI SURVEILLANCE", "ACTIVE"),
+                ("SCREEN LOCKED", "FOR SECURITY"),
+                ("ADMINISTRATOR", "UNLOCK REQUIRED"),
+            };
+            v.InfoLine2 = "This PC unlocks only when your administrator unlocks it from the web.";
+            Controls.Add(_surface);
 
             FormClosing += (_, e) =>
             {
@@ -302,13 +274,13 @@ public static class ScreenGuardLockHost
         /// Replace the warning with the admin's unlock message. Closes on OK, or by itself after 30 s
         /// (no note) / 10 min (with a note).
         /// </summary>
-        /// <summary>Breathing warning: background fades dark ↔ bright red, title white ↔ amber (phase 0..1).</summary>
+        /// <summary>Breathing warning: the red banner fades dark ↔ bright (phase 0..1).</summary>
         public void SetPulse(double phase)
         {
             if (!_locked || IsDisposed) return;
-            BackColor = Mix(DarkRed, BrightRed, phase);
-            if (_title is not null) _title.ForeColor = Mix(Color.White, Amber, phase);
-            if (_adminLine is not null) _adminLine.ForeColor = Mix(Amber, PaleAmber, phase);
+            if (_surface is null) return;
+            _surface.View.Pulse = phase;
+            _surface.InvalidateBanner();
         }
 
         public void ShowUnlockMessage(ScreenGuardUnlockMessage msg, Action onDone)
@@ -317,6 +289,8 @@ public static class ScreenGuardLockHost
             _allowClose = true;
             SuspendLayout();
             Controls.Clear();
+            _surface?.Dispose();
+            _surface = null;
             BackColor = Color.FromArgb(14, 92, 52);
             var hasNote = !string.IsNullOrWhiteSpace(msg.Note);
 

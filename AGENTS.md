@@ -3,9 +3,24 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-07: **CIIS / Alpha Monitoring lock-screen design (client).** The face lock
+>   (`--face-verify`), the ScreenGuard warning (`--screenguard-lock`) and the AlphaGate sign-in screen
+>   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface,
+>   `Services/FaceVerify/WinForms/CiisLockScreen.cs` (`CiisLockSurface` + `CiisLockView`): header (CIIS
+>   logo, "GOVERNMENT OF PAKISTAN", tagline, Alpha Monitoring, live clock), red warning banner (last
+>   word yellow; blue for information reasons; ScreenGuard pulses it), Customs building left, camera
+>   box centre (live preview on the face lock, reason / admin-unlock text on ScreenGuard), shield +
+>   three status rows right, info bar with Faisal Masjid skyline bottom. Laid out as fractions of
+>   each monitor (base 1672×941, round shapes keep their aspect), so every screen is filled with no
+>   gaps; extra monitors get the same design (`LockScreenShield.CoverForm`, ScreenGuard per-screen
+>   forms). Artwork `client/Assets/lock/*.png` (logo with its blue removed) is embedded in
+>   `client.dll` (`client.lock.<file>`) — no installer change. Unlock-message (green) screen unchanged.
+>   Rebuild Windows Setup.
+>
 > - 2026-12-07: **PC Backup — every X days, incremental, every partition, to our own server (server + web +
 >   DlpService + installer).** Not Windows Backup / OneDrive. Engine = **restic 0.20.0** (BSD-2), shipped as
->   `{app}\Service	oolsestic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
+>   `{app}\Service	ools
+estic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
 >   copied; AppLocker allows it for LocalSystem only). **PC (`BackupWorker`):** every 15 min checks
 >   `GET /machines/self/backup/config` (machine token); due = enabled and last success ≥ `intervalDays`
 >   (laptops wait for mains power; 2 h retry after a failure) or a web **Backup now** command. Runs
