@@ -3,9 +3,12 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
-> - 2026-12-07: **CIIS / Alpha Monitoring lock-screen design (client).** The face lock
+> - 2026-12-07: **Pakistan Customs / CAU lock-screen design (client).** The face lock
 >   (`--face-verify`), the ScreenGuard warning (`--screenguard-lock`) and the AlphaGate sign-in screen
->   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface,
+>   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface
+>   (header "PAKISTAN CUSTOMS / GOVERNMENT OF PAKISTAN", "CAU — Powered by Alpha AI Monitoring", footer "Developed by
+>   Clickmasters"; fonts Montserrat Bold/ExtraBold + Inter Regular/Medium/SemiBold/Bold, SIL OFL, embedded from
+>   `Assets/lock/fonts` with one private font collection per file — Inter Regular and Bold share a family name),
 >   `Services/FaceVerify/WinForms/CiisLockScreen.cs` (`CiisLockSurface` + `CiisLockView`): header (CIIS
 >   logo, "GOVERNMENT OF PAKISTAN", tagline, Alpha Monitoring, live clock), red warning banner (last
 >   word yellow; blue for information reasons; ScreenGuard pulses it), Customs building left, camera

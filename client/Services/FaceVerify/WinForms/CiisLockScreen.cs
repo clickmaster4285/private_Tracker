@@ -7,6 +7,94 @@ using System.Windows.Forms;
 
 namespace client.Services.FaceVerify.WinForms;
 
+/// <summary>Lock-screen typefaces (design spec: Montserrat for the brand + alert title, Inter for the rest).</summary>
+internal enum Ty
+{
+    /// <summary>Montserrat Bold 700 — "PAKISTAN CUSTOMS", "CAU".</summary>
+    MontBold,
+    /// <summary>Montserrat ExtraBold 800 — the alert title ("UNKNOWN PERSON DETECTED").</summary>
+    MontExtraBold,
+    /// <summary>Inter Regular 400 — security messages.</summary>
+    InterRegular,
+    /// <summary>Inter Medium 500 — camera information.</summary>
+    InterMedium,
+    /// <summary>Inter SemiBold 600 — section headings.</summary>
+    InterSemiBold,
+    /// <summary>Inter Bold 700 — digital clock.</summary>
+    InterBold,
+    /// <summary>Georgia Italic — the slogan.</summary>
+    SerifItalic,
+}
+
+/// <summary>
+/// Montserrat + Inter, embedded in client.dll (Assets/lock/fonts, SIL OFL 1.1) and loaded into a private
+/// font collection, so the lock screens look the same on every PC without installing fonts.
+/// Falls back to Segoe UI when a font cannot be loaded.
+/// </summary>
+[SupportedOSPlatform("windows")]
+internal static class CiisFonts
+{
+    // One collection PER FILE: Inter Regular and Inter Bold both call themselves "Inter", and in a
+    // shared collection GDI+ then picks either file for either weight (regular text came out bold).
+    private static readonly Dictionary<string, FontFamily?> Families = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<PrivateFontCollection> Keep = new();
+    private static readonly object Gate = new();
+
+    private static FontFamily? Family(string file)
+    {
+        lock (Gate)
+        {
+            if (Families.TryGetValue(file, out var cached)) return cached;
+            FontFamily? fam = null;
+            try
+            {
+                using var s = typeof(CiisFonts).Assembly.GetManifestResourceStream("client.lock.fonts." + file);
+                if (s is not null)
+                {
+                    var bytes = new byte[s.Length];
+                    s.ReadExactly(bytes);
+                    // GDI+ reads the font from this memory for as long as the process runs: never freed.
+                    var mem = System.Runtime.InteropServices.Marshal.AllocCoTaskMem(bytes.Length);
+                    System.Runtime.InteropServices.Marshal.Copy(bytes, 0, mem, bytes.Length);
+                    var pc = new PrivateFontCollection();
+                    pc.AddMemoryFont(mem, bytes.Length);
+                    Keep.Add(pc);
+                    fam = pc.Families.FirstOrDefault();
+                }
+            }
+            catch { /* that face falls back to Segoe UI */ }
+            Families[file] = fam;
+            return fam;
+        }
+    }
+
+    public static Font Create(Ty face, float px)
+    {
+        // style = the file's own style (Bold only for the files whose subfamily is "Bold"), so GDI+
+        // never synthesises a fake weight.
+        var (file, style, fallback, fallbackStyle) = face switch
+        {
+            Ty.MontBold => ("Montserrat-Bold.ttf", FontStyle.Bold, "Segoe UI", FontStyle.Bold),
+            Ty.MontExtraBold => ("Montserrat-ExtraBold.ttf", FontStyle.Regular, "Segoe UI Black", FontStyle.Regular),
+            Ty.InterMedium => ("Inter-Medium.ttf", FontStyle.Regular, "Segoe UI Semibold", FontStyle.Regular),
+            Ty.InterSemiBold => ("Inter-SemiBold.ttf", FontStyle.Regular, "Segoe UI Semibold", FontStyle.Regular),
+            Ty.InterBold => ("Inter-Bold.ttf", FontStyle.Bold, "Segoe UI", FontStyle.Bold),
+            Ty.SerifItalic => ("", FontStyle.Italic, "Georgia", FontStyle.Italic),
+            _ => ("Inter-Regular.ttf", FontStyle.Regular, "Segoe UI", FontStyle.Regular),
+        };
+        if (file.Length > 0 && Family(file) is { } fam && fam.IsStyleAvailable(style))
+            return new Font(fam, px, style, GraphicsUnit.Pixel);
+        try
+        {
+            return new Font(fallback, px, fallbackStyle, GraphicsUnit.Pixel);
+        }
+        catch
+        {
+            return new Font("Segoe UI", px, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+    }
+}
+
 /// <summary>
 /// What one CIIS lock screen shows. The face lock and the ScreenGuard warning fill it in; the
 /// <see cref="CiisLockSurface"/> paints the same branded layout for both, on every monitor.
@@ -142,8 +230,7 @@ internal sealed class CiisLockSurface : Control
         return new RectangleF(cx - w * Sf / 2, cy - h * Sf / 2, w * Sf, h * Sf);
     }
 
-    private Font F(float size, FontStyle style = FontStyle.Regular, string family = "Segoe UI") =>
-        new(family, Math.Max(6f, size * Sf), style, GraphicsUnit.Pixel);
+    private Font F(float size, Ty face) => CiisFonts.Create(face, Math.Max(6f, size * Sf));
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -197,16 +284,31 @@ internal sealed class CiisLockSurface : Control
             g.FillRectangle(hdr, R(0, 0, BaseW, 130));
         DrawImageFit(g, Logo.Value, RF(28, 10, 182, 110));
         using (var gp = new Pen(Gold, Math.Max(2f, 3 * Sf))) g.DrawLine(gp, 222 * Sx, 28 * Sy, 222 * Sx, 108 * Sy);
-        using (var f = F(46, FontStyle.Bold)) DrawText(g, "CIIS", f, Color.White, 252, 26);
-        using (var f = F(17)) DrawSpaced(g, "GOVERNMENT OF PAKISTAN", f, Color.FromArgb(220, 228, 240), 256, 82, 5.2f);
+        float titleRight;
+        using (var f = F(38, Ty.MontBold))
+        {
+            DrawText(g, "PAKISTAN CUSTOMS", f, Color.White, 248, 30);
+            titleRight = 248 + TextWidth(g, "PAKISTAN CUSTOMS", f) / Sx;
+        }
+        using (var f = F(15, Ty.InterMedium))
+        {
+            var govRight = DrawSpaced(g, "GOVERNMENT OF PAKISTAN", f, Color.FromArgb(220, 228, 240), 251, 82, 4.6f);
+            titleRight = Math.Max(titleRight, govRight);
+        }
 
-        using (var f = F(21, FontStyle.Italic, "Georgia"))
-            DrawCentered(g, "Secure Borders  Prosperous Pakistan", f, Color.FromArgb(235, 238, 245), RF(700, 40, 410, 36));
-        DrawSwoosh(g, RF(780, 78, 250, 18));
+        // Slogan sits close to the title (small left gap), never into the CAU block.
+        using (var f = F(19, Ty.SerifItalic))
+        {
+            const string slogan = "Secure Borders  Prosperous Pakistan";
+            var w = TextWidth(g, slogan, f) / Sx;
+            var x = Math.Min(titleRight + 34, 1066 - w);
+            DrawText(g, slogan, f, Color.FromArgb(235, 238, 245), x, 46);
+            DrawSwoosh(g, RF(x + w * 0.15f, 78, w * 0.7f, 16));
+        }
 
-        DrawEye(g, RS(1100, 44, 60, 42));
-        using (var f = F(25, FontStyle.Bold)) DrawText(g, "Alpha Monitoring", f, Color.White, 1168, 38);
-        using (var f = F(13, FontStyle.Bold)) DrawText(g, "AI Surveillance System", f, Color.FromArgb(205, 215, 232), 1170, 73);
+        DrawEye(g, RS(1080, 44, 58, 40));
+        using (var f = F(30, Ty.MontBold)) DrawText(g, "CAU", f, Color.White, 1148, 30);
+        using (var f = F(12, Ty.InterMedium)) DrawText(g, "Powered by Alpha AI Monitoring", f, Color.FromArgb(205, 215, 232), 1150, 74);
 
         using (var path = Round(RF(1380, 24, 268, 84), 12 * Sf))
         using (var fill = new SolidBrush(Color.FromArgb(120, 5, 18, 42)))
@@ -216,21 +318,25 @@ internal sealed class CiisLockSurface : Control
             g.DrawPath(pen, path);
         }
         using (var red = new SolidBrush(Color.FromArgb(235, 30, 40))) g.FillEllipse(red, RS(1409, 41, 18, 18));
-        using (var f = F(19, FontStyle.Bold)) DrawText(g, "LIVE SCREEN", f, Color.White, 1444, 37);
+        using (var f = F(19, Ty.InterSemiBold)) DrawText(g, "LIVE SCREEN", f, Color.White, 1444, 37);
         DrawClockIcon(g, RS(1408, 73, 20, 20));
 
         // Left panel: Pakistan Customs building + CIIS.
         if (Building.Value is { } b)
         {
-            var dst = RF(0, 262, 310, 400);
+            var dst = RF(0, 262, 310, 378);
             var sc = Math.Max(dst.Width / b.Width, dst.Height / b.Height);
             var srcW = dst.Width / sc;
             var srcH = dst.Height / sc;
             g.DrawImage(b, dst, new RectangleF((b.Width - srcW) / 2, (b.Height - srcH) / 2, srcW, srcH), GraphicsUnit.Pixel);
         }
-        using (var f = F(32, FontStyle.Bold)) DrawCentered(g, "CIIS", f, Color.White, RF(0, 646, 310, 44));
-        using (var f = F(13, FontStyle.Bold)) DrawCentered(g, "INTEGRITY  •  FACILITATION  •  SECURITY", f, Color.FromArgb(220, 228, 240), RF(0, 694, 310, 22));
-        DrawSwoosh(g, RF(40, 724, 230, 14));
+        using (var f = F(31, Ty.MontBold))
+        {
+            DrawCentered(g, "PAKISTAN", f, Color.White, RF(0, 624, 310, 38));
+            DrawCentered(g, "CUSTOMS", f, Color.White, RF(0, 660, 310, 38));
+        }
+        using (var f = F(12.5f, Ty.InterSemiBold)) DrawCentered(g, "INTEGRITY  •  FACILITATION  •  SECURITY", f, Color.FromArgb(220, 228, 240), RF(0, 704, 310, 22));
+        DrawSwoosh(g, RF(40, 732, 230, 14));
 
         // Right panel: shield with logo + status rows.
         var panel = RF(1370, 270, 286, 482);
@@ -248,7 +354,7 @@ internal sealed class CiisLockSurface : Control
         {
             var y = 523 + i * 80;
             DrawIconCircle(g, RS(1388, y, 60, 60), i);
-            using var f = F(15, FontStyle.Bold);
+            using var f = F(15, Ty.InterSemiBold);
             using (var dot = new SolidBrush(Green))
             {
                 g.FillEllipse(dot, RS(1465, y + 15, 9, 9));
@@ -277,7 +383,7 @@ internal sealed class CiisLockSurface : Control
             g.DrawPath(pen, path);
         }
         using (var y = new SolidBrush(Yellow)) g.FillEllipse(y, RS(78, 834, 50, 50));
-        using (var f = F(32, FontStyle.Bold, "Georgia")) DrawCentered(g, "i", f, Color.FromArgb(20, 24, 36), RS(78, 834, 50, 50));
+        using (var f = F(32, Ty.MontExtraBold)) DrawCentered(g, "i", f, Color.FromArgb(20, 24, 36), RS(78, 834, 50, 50));
         using (var gp = new Pen(Gold, Math.Max(2f, 2.5f * Sf)))
         {
             g.DrawLine(gp, 167 * Sx, 830 * Sy, 167 * Sx, 888 * Sy);
@@ -290,7 +396,7 @@ internal sealed class CiisLockSurface : Control
     private void PaintClock(Graphics g)
     {
         var now = DateTime.Now;
-        using var f = F(17, FontStyle.Bold);
+        using var f = F(15.5f, Ty.InterBold);
         DrawText(g, $"{now:MMM dd, yyyy}  |  {now:HH:mm:ss}", f, Color.White, 1444, 72);
     }
 
@@ -334,23 +440,21 @@ internal sealed class CiisLockSurface : Control
         Font tf;
         while (true)
         {
-            tf = F(size, FontStyle.Bold);
+            tf = F(size, Ty.MontExtraBold);
             if (g.MeasureString(title, tf, PointF.Empty, StringFormat.GenericTypographic).Width <= area.Width || size <= 22) break;
             tf.Dispose();
             size -= 2;
         }
         using (tf)
         {
-            var w1 = TextWidth(g, first, tf);
-            var w2 = TextWidth(g, last, tf);
-            var x = area.Left + Math.Max(0, (area.Width - w1 - w2) / 2);
             var y = area.Top + (area.Height - tf.GetHeight(g)) / 2;
-            using var white = new SolidBrush(Color.White);
-            using var yellow = new SolidBrush(View.BannerWarning ? Yellow : Color.FromArgb(120, 200, 255));
-            DrawRun(g, first, tf, white, x, y);
-            DrawRun(g, last, tf, yellow, x + w1, y);
+            var accent = View.BannerWarning ? Yellow : Color.FromArgb(120, 200, 255);
+            // Measure once off-screen to centre, then draw.
+            var full = g.MeasureString(title, tf, PointF.Empty, Typo).Width;
+            var x = area.Left + Math.Max(0, (area.Width - full) / 2);
+            DrawRuns(g, tf, x, y, (first, Color.White), (last, accent));
         }
-        using (var df = F(17)) DrawCentered(g, View.BannerDetail ?? "", df, Color.FromArgb(245, 240, 240), RF(480, 204, 1150, 36));
+        using (var df = F(17, Ty.InterRegular)) DrawCentered(g, View.BannerDetail ?? "", df, Color.FromArgb(245, 240, 240), RF(480, 204, 1150, 36));
     }
 
     private void PaintCenter(Graphics g)
@@ -375,7 +479,7 @@ internal sealed class CiisLockSurface : Control
                 g.DrawImage(refImg, rr);
                 using var rp = new Pen(Gold, Math.Max(1f, 2 * Sf));
                 g.DrawRectangle(rp, rr.X, rr.Y, rr.Width, rr.Height);
-                using var lf = F(12, FontStyle.Bold);
+                using var lf = F(12, Ty.InterMedium);
                 DrawText(g, "Reference", lf, Color.White, 1200, 592);
             }
             g.Restore(state);
@@ -386,22 +490,22 @@ internal sealed class CiisLockSurface : Control
             var y = 380f;
             if (!string.IsNullOrWhiteSpace(View.CenterTitle))
             {
-                using var f = F(34, FontStyle.Bold);
+                using var f = F(34, Ty.InterSemiBold);
                 DrawCentered(g, View.CenterTitle, f, Color.White, RF(365, y - 60, 941, 60));
             }
             if (!string.IsNullOrWhiteSpace(View.CenterBody))
             {
-                using var f = F(20);
+                using var f = F(20, Ty.InterRegular);
                 DrawCentered(g, View.CenterBody, f, Color.FromArgb(220, 228, 240), RF(385, y + 6, 901, 120), wrap: true);
             }
             if (!string.IsNullOrWhiteSpace(View.CenterAccent))
             {
-                using var f = F(26, FontStyle.Bold);
+                using var f = F(26, Ty.InterSemiBold);
                 DrawCentered(g, View.CenterAccent, f, Yellow, RF(365, y + 136, 941, 46));
             }
             if (!string.IsNullOrWhiteSpace(View.CenterFooter))
             {
-                using var f = F(20, FontStyle.Bold);
+                using var f = F(20, Ty.InterBold);
                 DrawCentered(g, View.CenterFooter, f, Color.White, RF(365, y + 192, 941, 40));
             }
         }
@@ -409,7 +513,7 @@ internal sealed class CiisLockSurface : Control
         using (var pen = new Pen(Color.FromArgb(200, 215, 235), Math.Max(2f, 3 * Sf))) g.DrawPath(pen, path);
 
         // Camera label (top-left) and badge (top-right).
-        using (var lf = F(17, FontStyle.Bold))
+        using (var lf = F(17, Ty.InterMedium))
         {
             var lw = g.MeasureString(View.CameraLabel, lf).Width / Sx + 62;
             var lr = RF(333, 277, lw, 40);
@@ -421,7 +525,7 @@ internal sealed class CiisLockSurface : Control
         }
         if (!string.IsNullOrWhiteSpace(View.CameraBadge))
         {
-            using var bf = F(16, FontStyle.Bold);
+            using var bf = F(16, Ty.InterMedium);
             var bw = Math.Min(560, g.MeasureString(View.CameraBadge, bf).Width / Sx + 54);
             var br = RF(1338 - bw, 277, bw, 40);
             using (var bp = Round(br, 6 * Sf))
@@ -434,34 +538,42 @@ internal sealed class CiisLockSurface : Control
 
     private void PaintInfo(Graphics g)
     {
-        using var f1 = F(23, FontStyle.Bold);
-        var x = 200f * Sx;
-        var y = 832f * Sy;
-        foreach (var (text, color) in new[] { (View.InfoPrefix, Color.White), (View.InfoHighlight, Yellow), (View.InfoSuffix, Color.White) })
-        {
-            if (string.IsNullOrEmpty(text)) continue;
-            using var b = new SolidBrush(color);
-            DrawRun(g, text, f1, b, x, y);
-            x += TextWidth(g, text, f1);
-        }
+        using var f1 = F(23, Ty.InterSemiBold);
+        DrawRuns(g, f1, 200f * Sx, 832f * Sy,
+            (View.InfoPrefix ?? "", Color.White), (View.InfoHighlight ?? "", Yellow), (View.InfoSuffix ?? "", Color.White));
         // Second line shrinks to fit (long messages such as the Face Gate's Shift countdown).
         var line2 = View.InfoLine2 ?? "";
         var line2Box = RF(200, 864, 955, 30);
         var size2 = 20f;
-        var f2 = F(size2);
+        var f2 = F(size2, Ty.InterRegular);
         while (size2 > 12 && TextWidth(g, line2, f2) > line2Box.Width)
         {
             f2.Dispose();
             size2 -= 1;
-            f2 = F(size2);
+            f2 = F(size2, Ty.InterRegular);
         }
         using (f2)
         using (var b = new SolidBrush(Color.FromArgb(225, 232, 242)))
         using (var sf = new StringFormat(StringFormat.GenericTypographic) { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             g.DrawString(line2, f2, b, line2Box, sf);
         if (!string.IsNullOrWhiteSpace(View.Hint))
-            using (var hf = F(12))
+            using (var hf = F(12, Ty.InterRegular))
                 DrawText(g, View.Hint, hf, Color.FromArgb(130, 150, 180), 40, 916);
+
+        // Company branding, centred under the info bar.
+        using (var bf = F(12.5f, Ty.InterRegular))
+        using (var bb = F(12.5f, Ty.InterSemiBold))
+        {
+            const string pre = "Developed by ";
+            const string name = "Clickmasters";
+            var w = TextWidth(g, pre, bf) + TextWidth(g, name, bb);
+            var bx = (Width - w) / 2;
+            var by = 916 * Sy;
+            using var grey = new SolidBrush(Color.FromArgb(150, 170, 200));
+            using var gold = new SolidBrush(Gold);
+            DrawRun(g, pre, bf, grey, bx, by);
+            DrawRun(g, name, bb, gold, bx + TextWidth(g, pre, bf), by);
+        }
 
         if (View.Progress is { } p)
         {
@@ -503,6 +615,48 @@ internal sealed class CiisLockSurface : Control
         return w + spaces * space;
     }
 
+    /// <summary>
+    /// Draws coloured runs of ONE line in one font. Each run's x comes from measuring the whole line
+    /// (MeasureCharacterRanges), so the spaces between runs are exactly the font's own spacing.
+    /// Returns the line width.
+    /// </summary>
+    private static float DrawRuns(Graphics g, Font f, float x, float y, params (string Text, Color Color)[] runs)
+    {
+        var full = string.Concat(runs.Select(r => r.Text));
+        if (full.Length == 0) return 0;
+        using var sf = new StringFormat(Typo);
+        var ranges = new List<CharacterRange>();
+        var pos = 0;
+        foreach (var r in runs)
+        {
+            var lead = r.Text.Length - r.Text.TrimStart().Length;
+            var core = r.Text.Trim().Length;
+            if (core > 0) ranges.Add(new CharacterRange(pos + lead, core));
+            pos += r.Text.Length;
+        }
+        sf.SetMeasurableCharacterRanges(ranges.Take(32).ToArray());
+        var layout = new RectangleF(x, y, 100_000, f.GetHeight(g) * 2);
+        var regions = g.MeasureCharacterRanges(full, f, layout, sf);
+        var bounds = regions.Select(r => r.GetBounds(g)).ToArray();
+        // The whole line is drawn once per colour, clipped to that run's words (cut half-way between
+        // runs), so every gap is the font's own spacing from a single layout.
+        var colored = runs.Where(r => r.Text.Trim().Length > 0).ToArray();
+        var right = x;
+        for (var i = 0; i < colored.Length && i < bounds.Length; i++)
+        {
+            var left = i == 0 ? x - 1000 : (bounds[i - 1].Right + bounds[i].Left) / 2;
+            var rightCut = i == bounds.Length - 1 ? bounds[i].Right + 1000 : (bounds[i].Right + bounds[i + 1].Left) / 2;
+            var state = g.Save();
+            g.SetClip(new RectangleF(left, y - layout.Height, rightCut - left, layout.Height * 3), CombineMode.Intersect);
+            using var b = new SolidBrush(colored[i].Color);
+            g.DrawString(full, f, b, x, y, Typo);
+            g.Restore(state);
+            right = Math.Max(right, bounds[i].Right);
+        }
+        foreach (var reg in regions) reg.Dispose();
+        return right - x;
+    }
+
     /// <summary>Draws a text run whose leading spaces push it right (GDI+ drops them).</summary>
     private static void DrawRun(Graphics g, string text, Font f, Brush b, float x, float y)
     {
@@ -533,7 +687,8 @@ internal sealed class CiisLockSurface : Control
         g.DrawString(text, f, b, r, sf);
     }
 
-    private void DrawSpaced(Graphics g, string text, Font f, Color c, float x, float y, float spacing)
+    /// <summary>Letter-spaced text; returns its right edge in design units.</summary>
+    private float DrawSpaced(Graphics g, string text, Font f, Color c, float x, float y, float spacing)
     {
         using var b = new SolidBrush(c);
         var px = x * Sx;
@@ -543,6 +698,7 @@ internal sealed class CiisLockSurface : Control
             g.DrawString(s, f, b, px, y * Sy, StringFormat.GenericTypographic);
             px += g.MeasureString(s == " " ? "n" : s, f, PointF.Empty, StringFormat.GenericTypographic).Width + spacing * Sf;
         }
+        return px / Sx;
     }
 
     private static void DrawImageFit(Graphics g, Image? img, RectangleF box)

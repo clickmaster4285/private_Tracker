@@ -41,6 +41,8 @@
     <EmbeddedResource Include="APP_IDENTIFIERS" LogicalName="client.APP_IDENTIFIERS" />
     <!-- Lock-screen artwork (face lock + ScreenGuard warning, WinForms): read with GetManifestResourceStream. -->
     <EmbeddedResource Include="Assets\lock\*.png" LogicalName="client.lock.%(Filename)%(Extension)" />
+    <!-- Montserrat + Inter (SIL OFL 1.1; licence texts ship with them) for the lock screens. -->
+    <EmbeddedResource Include="Assets\lock\fonts\*.*" LogicalName="client.lock.fonts.%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
