@@ -75,7 +75,9 @@ public sealed class LiveStreamClient : BackgroundService
             // A pending update does NOT stop the live stream (it is light next to the download);
             // only the install itself restarts the tracker. Soft-lock still parks it, and so do the
             // restrictions removed on the web for this Windows account (no live view then).
-            if (client.Core.FaceVerifyYield.ShouldYield || client.Core.TrackingStop.Stopped)
+            // Live stream always runs (also while the face soft-lock is open); only the admin's
+            // "restrictions removed" switch for this Windows account parks it.
+            if (client.Core.TrackingStop.Stopped)
             {
                 _capture.SetStreamActive(false);
                 try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }

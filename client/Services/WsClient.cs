@@ -67,12 +67,7 @@ public sealed class WsClient : BackgroundService
         {
             // Soft-lock: park reconnect mid-verify. A pending update keeps presence up so the
             // employee stays "Online" (and live stream reachable) until the install restarts us.
-            if (FaceVerifyYield.ShouldYield)
-            {
-                try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
-                catch (OperationCanceledException) { break; }
-                continue;
-            }
+            // Presence stays up during the face soft-lock so the live stream remains reachable.
 
             EmployeeInfo? employee = null;
             try
