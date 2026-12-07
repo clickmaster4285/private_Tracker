@@ -2999,6 +2999,97 @@ export const antivirusApi = {
       params: params as Record<string, string | number | undefined>,
     }),
 };
+
+// ──────────────────────────
+// PC Backups (migration 108) — restic + VSS on each PC, repositories on the server
+// ──────────────────────────
+export type BackupStatus = 'never' | 'running' | 'ok' | 'partial' | 'failed';
+
+export interface BackupSettings {
+  enabled: boolean;
+  intervalDays: number;
+  keepLast: number;
+  uploadKbps: number;
+  excludes: string[];
+  updatedAt: string;
+}
+
+export interface BackupMachine {
+  id: string;
+  hostname: string;
+  online: boolean;
+  clientVersion: string;
+  employees: string[];
+  lastStatus: BackupStatus;
+  lastBackupAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string;
+  lastSnapshotId: string;
+  totalBytes: number;
+  repoBytes: number;
+  snapshotCount: number;
+  overdue: boolean;
+  pendingCommand: '' | 'backup_now' | 'backup_restore';
+}
+
+export interface BackupListResponse {
+  data: BackupMachine[];
+  page: number;
+  perPage: number;
+  total: number;
+  totalPages: number;
+  summary: { total: number; ok: number; failed: number; never: number; overdue: number; repoBytes: number };
+  settings: BackupSettings;
+}
+
+export interface BackupSnapshot {
+  id: number;
+  snapshotId: string;
+  status: 'ok' | 'partial' | 'failed';
+  startedAt: string;
+  endedAt: string;
+  filesNew: number;
+  filesChanged: number;
+  filesTotal: number;
+  bytesAdded: number;
+  bytesTotal: number;
+  errors: number;
+  drives: string;
+  error: string;
+}
+
+export interface BackupEntry {
+  name: string;
+  type: 'file' | 'dir' | 'symlink';
+  path: string;
+  size: number;
+  mtime: string;
+}
+
+export const backupsApi = {
+  getSettings: () => request<BackupSettings>('/backups/settings'),
+  updateSettings: (body: Partial<Omit<BackupSettings, 'updatedAt'>>) =>
+    request<BackupSettings>('/backups/settings', { method: 'PUT', body }),
+  list: (params?: { search?: string; status?: string; page?: number; perPage?: number }) =>
+    request<BackupListResponse>('/backups', { params: params as Record<string, string | number | undefined> }),
+  snapshots: (machineId: string, params?: { page?: number; perPage?: number }) =>
+    request<{ data: BackupSnapshot[]; page: number; totalPages: number; total: number }>(
+      `/backups/${machineId}/snapshots`,
+      { params: params as Record<string, string | number | undefined> },
+    ),
+  browse: (machineId: string, snapshotId: string, path: string) =>
+    request<{ path: string; entries: BackupEntry[] }>(`/backups/${machineId}/snapshots/${snapshotId}/ls`, {
+      params: { path },
+    }),
+  /** Plain link (browser download, cookie auth): a file as-is, a folder as .zip. */
+  downloadUrl: (machineId: string, snapshotId: string, path: string, isDir: boolean) =>
+    `${API_BASE}/backups/${machineId}/snapshots/${snapshotId}/download?path=${encodeURIComponent(path)}${isDir ? '&dir=1' : ''}`,
+  backupNow: (machineId: string) =>
+    request<{ status: string }>(`/backups/${machineId}/backup-now`, { method: 'POST' }),
+  restore: (machineId: string, body: { snapshotId: string; path: string; type: 'file' | 'dir'; target: string }) =>
+    request<{ status: string }>(`/backups/${machineId}/restore`, { method: 'POST', body }),
+};
+
 export { ApiError };
 
 // ──────────────────────────

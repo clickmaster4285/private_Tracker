@@ -534,6 +534,31 @@ func main() {
 	wallpaperAdmin.GET("/image", wallpaperHandler.Image)
 	machineSelf.GET("/wallpaper/:sha", wallpaperHandler.MachineDownload)
 
+	// PC Backup (migration 108): restic REST backend per PC (Basic machine uuid / machine token),
+	// schedule + browse / download / restore from the web (RBAC "backups"), daily server-side prune.
+	backupHandler, err := handlers.NewBackupHandler(pool, machineHandler, accessChecker, handlers.BackupOptions{
+		Dir: cfg.Backup.Dir, ResticPath: cfg.Backup.ResticPath, CredentialKey: cfg.Backup.CredentialKey,
+		MaxConcurrent: cfg.Backup.MaxConcurrent, RetryAfterSec: cfg.Backup.RetryAfterSec,
+		PruneHourUTC: cfg.Backup.PruneHourUTC,
+	})
+	if err != nil {
+		log.Fatalf("[server] backup: %v", err)
+	}
+	e.Any("/api/v1/backup/repo", backupHandler.Repo) // exempt from the global 20M body limit (router.go)
+	e.Any("/api/v1/backup/repo/*", backupHandler.Repo)
+	machineSelf.GET("/backup/config", backupHandler.MachineConfig)
+	machineSelf.POST("/backup/report", backupHandler.MachineReport)
+	backupsAdmin := e.Group("/api/v1/backups", appMiddleware.JWTAuth(authService))
+	backupsAdmin.GET("/settings", backupHandler.GetSettings)
+	backupsAdmin.PUT("/settings", backupHandler.PutSettings)
+	backupsAdmin.GET("", backupHandler.List)
+	backupsAdmin.GET("/:id/snapshots", backupHandler.Snapshots)
+	backupsAdmin.GET("/:id/snapshots/:snap/ls", backupHandler.Browse)
+	backupsAdmin.GET("/:id/snapshots/:snap/download", backupHandler.Download)
+	backupsAdmin.POST("/:id/backup-now", backupHandler.BackupNow)
+	backupsAdmin.POST("/:id/restore", backupHandler.Restore)
+	backupHandler.StartPrune(sweepCtx)
+
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.
 	ruleSetHandler := handlers.NewRuleSetHandler(pool, dlpService)

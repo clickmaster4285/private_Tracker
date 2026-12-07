@@ -57,7 +57,7 @@ func Setup(
 	e.Use(middleware.Recover())
 
 	// Sync ingestion: body cap 20MB & transparent gzip decompression
-	e.Use(middleware.BodyLimit("20M"))
+	e.Use(BodyLimit())
 	e.Use(middleware.Decompress())
 
 	// CORS — allow frontend origin with credentials
@@ -537,4 +537,16 @@ func Setup(
 		protected.POST("/screen-guard/locks/unlock-all", screenGuardHandler.UnlockAll)
 		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)
 	}
+}
+
+// BodyLimit caps request bodies at 20 MB (sync batches). PC Backup packs (restic,
+// /api/v1/backup/repo/*) can be ~24 MB and the backup handler enforces its own per-file cap,
+// so that path skips this limit.
+func BodyLimit() echo.MiddlewareFunc {
+	return middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
+		Limit: "20M",
+		Skipper: func(c echo.Context) bool {
+			return strings.HasPrefix(c.Request().URL.Path, "/api/v1/backup/repo")
+		},
+	})
 }

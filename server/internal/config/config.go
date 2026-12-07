@@ -58,6 +58,9 @@ type Config struct {
 	// CCTV: server-side RTSP checks for sites → NVRs → cameras.
 	CCTV CCTVConfig
 
+	// Backup: per-PC restic repositories (migration 108).
+	Backup BackupConfig
+
 	// CameraAttendance: camera_worker detections → attendance + internet gate on the PC.
 	CameraAttendance CameraAttendanceConfig
 
@@ -121,6 +124,16 @@ type ScreenGuardConfig struct {
 
 // WallpaperConfig: the org desktop wallpaper is stored as MediaDir/<sha256>.jpg|.png and downloaded
 // by every PC (GET /api/v1/machines/self/wallpaper/:sha256, machine token).
+// BackupConfig: PC Backup (restic REST backend served by the API, migration 108).
+type BackupConfig struct {
+	Dir           string // BACKUP_DIR (media/backups) — one restic repository per PC under it
+	ResticPath    string // RESTIC_PATH ("restic" on PATH) — server-side browse / download / prune
+	MaxConcurrent int    // BACKUP_MAX_CONCURRENT (10) — PCs uploading at once; more → 503 + Retry-After
+	RetryAfterSec int    // BACKUP_RETRY_AFTER_SEC (300)
+	CredentialKey string // BACKUP_CREDENTIAL_KEY, else CCTV key / JWT_SECRET (seals repo passwords)
+	PruneHourUTC  int    // BACKUP_PRUNE_HOUR_UTC (2) — daily forget --prune; -1 = off
+}
+
 type WallpaperConfig struct {
 	MediaDir              string // WALLPAPER_MEDIA_DIR (media/wallpaper)
 	MaxUploadBytes        int64  // WALLPAPER_MAX_UPLOAD_BYTES (10 MiB)
@@ -399,6 +412,14 @@ func Load() (*Config, error) {
 			MaxUploadBytes: getEnvInt64("SCREENSHOTS_MAX_UPLOAD_BYTES", 2<<20),
 		},
 
+		Backup: BackupConfig{
+			Dir:           strings.TrimSpace(getEnv("BACKUP_DIR", "media/backups")),
+			ResticPath:    strings.TrimSpace(getEnv("RESTIC_PATH", "restic")),
+			MaxConcurrent: getEnvInt("BACKUP_MAX_CONCURRENT", 10),
+			RetryAfterSec: getEnvInt("BACKUP_RETRY_AFTER_SEC", 300),
+			CredentialKey: strings.TrimSpace(getEnv("BACKUP_CREDENTIAL_KEY", "")),
+			PruneHourUTC:  getEnvInt("BACKUP_PRUNE_HOUR_UTC", 2),
+		},
 		Wallpaper: WallpaperConfig{
 			MediaDir:              strings.TrimSpace(getEnv("WALLPAPER_MEDIA_DIR", "media/wallpaper")),
 			MaxUploadBytes:        getEnvInt64("WALLPAPER_MAX_UPLOAD_BYTES", 10<<20),
@@ -454,6 +475,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.CCTV.CredentialKey == "" {
 		cfg.CCTV.CredentialKey = cfg.JWT.Secret
+	}
+	if cfg.Backup.CredentialKey == "" {
+		cfg.Backup.CredentialKey = cfg.CCTV.CredentialKey
 	}
 	if cfg.Face.EmbeddingKeySecret == "" {
 		cfg.Face.EmbeddingKeySecret = cfg.JWT.Secret

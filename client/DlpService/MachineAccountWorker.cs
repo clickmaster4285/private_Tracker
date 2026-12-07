@@ -440,6 +440,24 @@ public sealed class MachineAccountWorker : BackgroundService
                 _uninstallRequested = true;
                 _logger.LogWarning("Remove tracker requested from the web");
             }
+            else if (cmd.Kind == "backup_now")
+            {
+                // "Backup now" on the web /backups page: BackupWorker reports the run itself.
+                BackupSignals.RequestBackupNow();
+                _logger.LogInformation("Backup now requested from the web");
+            }
+            else if (cmd.Kind == "backup_restore")
+            {
+                // Restore params ride in the command secret. BackupWorker reports applied / failed
+                // when the restore has finished (BackupSignals.TakeResults below).
+                if (BackupSignals.EnqueueRestore(cmd.Id, cmd.Password, out var rerr))
+                {
+                    _logger.LogWarning("Restore from backup requested from the web");
+                    changed = true;
+                    continue;
+                }
+                status = "failed"; error = rerr;
+            }
             else
             {
                 status = "failed"; error = "unknown command";
@@ -654,6 +672,8 @@ public sealed class MachineAccountWorker : BackgroundService
     {
         lock (_pendingResults)
         {
+            foreach (var r in BackupSignals.TakeResults()) // finished restores
+                _pendingResults.Add(new CommandResult(r.Id, r.Status, r.Error));
             var arr = _pendingResults.ToArray();
             _pendingResults.Clear();
             _inFlightResults.AddRange(arr);

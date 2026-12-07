@@ -79,3 +79,5 @@ Desktop.ini
 .env
 /data/
 /config.enc
+# restic download cache (publish/ensure-restic.sh)
+publish/.cache/

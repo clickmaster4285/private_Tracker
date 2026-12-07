@@ -316,6 +316,8 @@ if [ "$BUILD_WIN" = true ]; then
   bash "$SCRIPT_DIR/ensure-vpx-native.sh" "$PUBLISH_WIN"
   echo "[Windows] Checking ORT natives (DirectML onnxruntime.dll + DirectML.dll)..."
   bash "$SCRIPT_DIR/ensure-ort-native.sh" "$PUBLISH_WIN"
+  echo "[Windows] Bundling restic (PC Backup engine, pinned + SHA-256 checked)..."
+  bash "$SCRIPT_DIR/ensure-restic.sh" "$PUBLISH_WIN"
   echo ""
   echo "[Windows] Building Windows installer..."
   bash "$SCRIPT_DIR/generate-windows-vars.sh"
