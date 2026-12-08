@@ -106,11 +106,15 @@ internal sealed class FaceVerifyLockerForm : Form
                 v.CenterTitle = c.StatusTitle ?? "";
                 v.CenterBody = c.StatusDetail ?? "";
                 v.CameraMessage = c.StatusDetail ?? "";
+                v.CameraMessageRed = c.StatusIsProblem;
                 v.Progress = c.ShowDownloadProgress
                     ? (c.DownloadIndeterminate ? -1 : Math.Clamp(c.DownloadFraction, 0, 1))
                     : null;
                 if (c.ShowDownloadProgress && !string.IsNullOrWhiteSpace(c.DownloadMeta))
+                {
                     v.CameraMessage = c.DownloadMeta;
+                    v.CameraMessageRed = false;
+                }
                 var refPath = c.ReferenceImagePath ?? "";
                 if (refPath != _referencePath)
                 {

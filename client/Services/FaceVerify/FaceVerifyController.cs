@@ -40,6 +40,8 @@ public sealed class FaceVerifyController : IDisposable
     public string ReasonDetail { get; private set; } = "";
     /// <summary>Warning (red) vs. routine (blue) banner.</summary>
     public bool ReasonIsWarning { get; private set; }
+    /// <summary>true while <see cref="StatusDetail"/> describes a face-check problem (more than one person, too far, not matched…).</summary>
+    public bool StatusIsProblem { get; private set; }
 
     /// <summary>Banner text for each way the face lock can be opened (FaceVerifySession.Trigger).</summary>
     internal static (string Title, string Detail, bool Warning) DescribeTrigger(string? trigger) => (trigger ?? "") switch
@@ -425,6 +427,7 @@ public sealed class FaceVerifyController : IDisposable
             {
                 _noPictureSince ??= DateTime.UtcNow;
                 var waited = DateTime.UtcNow - _noPictureSince.Value;
+                StatusIsProblem = waited >= TimeSpan.FromSeconds(15);
                 StatusDetail = waited < TimeSpan.FromSeconds(15)
                     ? "Starting the camera… the screen stays locked until your face is checked."
                     : "Camera not available — check that it is connected and switched on. The screen stays locked.";
@@ -435,6 +438,7 @@ public sealed class FaceVerifyController : IDisposable
             if (_noPictureSince != null)
             {
                 _noPictureSince = null;
+                StatusIsProblem = false;
                 StatusDetail = "Keep looking at the camera.";
                 RaiseChanged();
             }
@@ -457,6 +461,7 @@ public sealed class FaceVerifyController : IDisposable
 
                 await WaitTrackerReadyAsync(ct);
                 StatusTitle = "Verified";
+                StatusIsProblem = false;
                 StatusDetail = $"Welcome. Score {result.Score:0.000}";
                 _allowClose = true;
                 FaceVerifySuccessGate.MarkSuccess(_session.EmployeeId);
@@ -472,10 +477,12 @@ public sealed class FaceVerifyController : IDisposable
                 if (result.Detail.StartsWith("streak_", StringComparison.Ordinal)
                     || result.Detail == "spacing")
                 {
+                    StatusIsProblem = false;
                     StatusDetail = $"Confirming… {result.MatchStreak}/3  score {result.Score:0.000}";
                 }
                 else
                 {
+                    StatusIsProblem = true;
                     StatusDetail = result.Detail switch
                     {
                         "no_face" => "No face detected — center your face.",
@@ -503,6 +510,7 @@ public sealed class FaceVerifyController : IDisposable
                         && _poseFailStreak >= FirstPoseSkipAfterFails
                         && !IsFrontPose(CurrentPoseId()))
                     {
+                        StatusIsProblem = false;
                         StatusDetail = $"Skipping difficult angle ({FacePoseCatalog.Label(CurrentPoseId() ?? "")}).";
                         RaiseChanged();
                         if (await AdvanceFirstOrFinishAsync(ct))
@@ -514,6 +522,7 @@ public sealed class FaceVerifyController : IDisposable
             else if (result.Detail.StartsWith("streak_", StringComparison.Ordinal)
                      || result.Detail == "spacing")
             {
+                StatusIsProblem = false;
                 StatusDetail = $"Confirming… {result.MatchStreak}/3  score {result.Score:0.000}";
                 RaiseChanged();
             }

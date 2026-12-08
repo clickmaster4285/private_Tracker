@@ -130,6 +130,12 @@ internal sealed class CiisLockView
 
     /// <summary>Status / error shown over the bottom of the live camera picture ("Too far — sit 50–70 cm…"). Empty = none.</summary>
     public string CameraMessage = "";
+    /// <summary>true = the camera message is a problem (more than one person, too far…) → red pill.</summary>
+    public bool CameraMessageRed;
+
+    public string InfoPrefix = "Please ensure only ";
+    public string InfoHighlight = "authorized personnel";
+    public string InfoSuffix = " are in front of the screen.";
 
     /// <summary>Small grey line under the info bar (e.g. the administrator key). Empty = none.</summary>
     public string Hint = "";
@@ -173,7 +179,7 @@ internal sealed class CiisLockSurface : Control
 
     // Right panel shield (design units) and the bottom branding strip.
     private RectangleF ShieldRect => RS(1418, 280, 190, 226);
-    private RectangleF MarqueeRect => RF(48, 814, 1108, 90);
+    private RectangleF MarqueeRect => RF(186, 862, 970, 38);
     private const float MarqueeSpeed = 70f;   // design px per second
     private const double LogoTurnSeconds = 6; // one full turn
 
@@ -192,7 +198,7 @@ internal sealed class CiisLockSurface : Control
         {
             Invalidate(Rectangle.Inflate(Rectangle.Round(LogoRect()), 3, 3));
             Invalidate(Rectangle.Round(MarqueeRect));
-            if (View.Progress < 0) Invalidate(R(50, 890, 1110, 16));
+            if (View.Progress < 0) Invalidate(R(190, 898, 970, 10));
         };
         _anim.Start();
     }
@@ -410,8 +416,13 @@ internal sealed class CiisLockSurface : Control
             g.FillPath(fill, path);
             g.DrawPath(pen, path);
         }
+        using (var y = new SolidBrush(Yellow)) g.FillEllipse(y, RS(78, 834, 50, 50));
+        using (var f = F(32, Ty.MontExtraBold)) DrawCentered(g, "i", f, Color.FromArgb(20, 24, 36), RS(78, 834, 50, 50));
         using (var gp = new Pen(Gold, Math.Max(2f, 2.5f * Sf)))
+        {
+            g.DrawLine(gp, 167 * Sx, 830 * Sy, 167 * Sx, 888 * Sy);
             g.DrawLine(gp, 1169 * Sx, 830 * Sy, 1169 * Sx, 888 * Sy);
+        }
         DrawImageFit(g, Masjid.Value, RF(1190, 812, 451, 94));
     }
 
@@ -596,8 +607,8 @@ internal sealed class CiisLockSurface : Control
             var cx = (325 + 1021 / 2f) * Sx;
             var pill = new RectangleF(cx - pw / 2, 760 * Sy - ph, pw, ph);
             using (var path = Round(pill, ph / 2))
-            using (var fill = new SolidBrush(View.CameraBadgeRed ? Color.FromArgb(210, 150, 14, 24) : Color.FromArgb(200, 6, 18, 40)))
-            using (var pen = new Pen(View.CameraBadgeRed ? Color.FromArgb(255, 120, 60) : Color.FromArgb(120, 170, 230), Math.Max(1f, 1.5f * Sf)))
+            using (var fill = new SolidBrush(View.CameraMessageRed ? Color.FromArgb(215, 175, 16, 28) : Color.FromArgb(200, 6, 18, 40)))
+            using (var pen = new Pen(View.CameraMessageRed ?Color.FromArgb(255, 120, 60) : Color.FromArgb(120, 170, 230), Math.Max(1f, 1.5f * Sf)))
             {
                 g.FillPath(fill, path);
                 g.DrawPath(pen, path);
@@ -606,19 +617,19 @@ internal sealed class CiisLockSurface : Control
         }
     }
 
-    /// <summary>One marquee segment ("Developed by CLICKMASTERS ◆ Powered by ALPHA AI MONITORING ◆"), rendered once per size.</summary>
+    /// <summary>One marquee segment ("Developed by TTECH ◆ Powered by ALPHA AI MONITORING ◆"), rendered once per size.</summary>
     private Bitmap BuildMarquee(Graphics g)
     {
         var area = MarqueeRect;
-        using var small = F(19, Ty.InterRegular);
-        using var brand = F(27, Ty.MontExtraBold);
-        using var product = F(23, Ty.MontBold);
-        var gap = 34 * Sf;
-        var diamond = 12 * Sf;
+        using var small = F(16, Ty.InterRegular);
+        using var brand = F(22, Ty.MontExtraBold);
+        using var product = F(19, Ty.MontBold);
+        var gap = 28 * Sf;
+        var diamond = 10 * Sf;
         var parts = new (string Text, Font Font, Color Color)[]
         {
             ("Developed by", small, Color.FromArgb(185, 200, 222)),
-            ("CLICKMASTERS", brand, Gold),
+            ("TTECH", brand, Gold),
             ("", small, Gold), // ◆
             ("Powered by", small, Color.FromArgb(185, 200, 222)),
             ("ALPHA AI MONITORING", product, Color.White),
@@ -680,6 +691,9 @@ internal sealed class CiisLockSurface : Control
 
     private void PaintInfo(Graphics g)
     {
+        using (var f1 = F(23, Ty.InterSemiBold))
+            DrawRuns(g, f1, 200f * Sx, 826f * Sy,
+                (View.InfoPrefix ?? "", Color.White), (View.InfoHighlight ?? "", Yellow), (View.InfoSuffix ?? "", Color.White));
         PaintMarquee(g);
         if (!string.IsNullOrWhiteSpace(View.Hint))
             using (var hf = F(12, Ty.InterRegular))
@@ -687,7 +701,7 @@ internal sealed class CiisLockSurface : Control
 
         if (View.Progress is { } p)
         {
-            var track = RF(60, 896, 1090, 6);
+            var track = RF(200, 901, 950, 5);
             using (var tb = new SolidBrush(Color.FromArgb(60, 255, 255, 255))) g.FillRectangle(tb, track);
             float start, len;
             if (p < 0)
@@ -903,7 +917,7 @@ internal sealed class CiisLockSurface : Control
     private RectangleF LogoRect()
     {
         var r = ShieldRect;
-        var box = new RectangleF(r.Left + r.Width * 0.1f, r.Top + r.Height * 0.17f, r.Width * 0.8f, r.Height * 0.56f);
+        var box = new RectangleF(r.Left + r.Width * 0.02f, r.Top + r.Height * 0.11f, r.Width * 0.96f, r.Height * 0.68f);
         if (Logo.Value is not { } img) return box;
         var s = Math.Min(box.Width / img.Width, box.Height / img.Height);
         var w = img.Width * s;

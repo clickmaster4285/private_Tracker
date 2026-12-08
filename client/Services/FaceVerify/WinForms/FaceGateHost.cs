@@ -81,6 +81,9 @@ internal sealed class FaceGateForm : Form
             ("THIS PC", "PROTECTED"),
             ("AUTHORIZED", "EMPLOYEES ONLY"),
         };
+        v.InfoPrefix = "Only ";
+        v.InfoHighlight = "employees assigned to this PC";
+        v.InfoSuffix = " can sign in here.";
         // Nobody signed in yet: the camera label shows this PC's name.
         v.CameraLabel = "Camera: " + Environment.MachineName;
         v.CameraMessage = "Starting the camera…";
@@ -178,7 +181,7 @@ internal sealed class FaceGateForm : Form
                     }
                     else
                     {
-                        SetStatus(Describe(r));
+                        SetStatus(Describe(r), problem: IsProblem(r));
                     }
                 }
 
@@ -261,7 +264,7 @@ internal sealed class FaceGateForm : Form
             // Refused for a reason the employee should read (PC in use by another shift,
             // outside the shift, no shift): show it for a few seconds, then scan again.
             SetBanner($"NOT NOW, {name.ToUpperInvariant()}", message, warning: true);
-            SetStatus(message);
+            SetStatus(message, problem: true);
             Thread.Sleep(6000);
             SetBanner(SignInTitle, SignInDetail, warning: false);
             SetStatus("Look at the camera.");
@@ -310,6 +313,10 @@ internal sealed class FaceGateForm : Form
         _ => "Look at the camera.",
     };
 
+    /// <summary>A face-check problem the person must fix (shown red on the camera).</summary>
+    private static bool IsProblem(FaceMatchResult r) =>
+        r.Detail is "multiple_faces" or "too_far" or "too_close" or "low_quality" or "failed" or "pad_static";
+
     /// <summary>Exit; the DLP service starts the gate screen again within ~2 s.</summary>
     private void RestartSoon(string message, int delayMs)
     {
@@ -322,10 +329,11 @@ internal sealed class FaceGateForm : Form
         });
     }
 
-    private void SetStatus(string text) => BeginInvokeSafe(() =>
+    private void SetStatus(string text, bool problem = false) => BeginInvokeSafe(() =>
     {
         var v = _surface.View;
         v.CameraMessage = text;
+        v.CameraMessageRed = problem;
         v.CameraBadge = "Face sign-in";
         v.CenterTitle = text.Length <= 40 ? text : "Please wait";
         v.CenterBody = text.Length <= 40 ? "" : text;
