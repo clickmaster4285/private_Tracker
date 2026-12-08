@@ -71,7 +71,7 @@ internal sealed class FaceGateForm : Form
         v.BannerTitle = SignInTitle;
         v.BannerDetail = SignInDetail;
         v.BannerWarning = false;
-        v.CameraBadge = "Starting the camera…";
+        v.CameraBadge = "Face sign-in";
         v.CameraBadgeRed = false;
         v.CenterTitle = "Starting the camera…";
         v.CenterBody = "Face sign-in is getting ready.";
@@ -81,10 +81,9 @@ internal sealed class FaceGateForm : Form
             ("THIS PC", "PROTECTED"),
             ("AUTHORIZED", "EMPLOYEES ONLY"),
         };
-        v.InfoPrefix = "Only ";
-        v.InfoHighlight = "employees assigned to this PC";
-        v.InfoSuffix = " can sign in here.";
-        v.InfoLine2 = "Starting the camera…";
+        // Nobody signed in yet: the camera label shows this PC's name.
+        v.CameraLabel = "Camera: " + Environment.MachineName;
+        v.CameraMessage = "Starting the camera…";
         v.Hint = "Administrator: Ctrl + Shift + F12";
         Controls.Add(_surface);
 
@@ -247,6 +246,12 @@ internal sealed class FaceGateForm : Form
         var (accepted, message) = ParseGateReply(ok ? body : "");
         if (accepted)
         {
+            // Signed in: the camera label shows the employee instead of the PC name.
+            BeginInvokeSafe(() =>
+            {
+                _surface.View.CameraLabel = "Camera: " + name;
+                _surface.Invalidate();
+            });
             SetBanner($"WELCOME, {name.ToUpperInvariant()}", "Opening your profile…", warning: false);
             _stop = true; // the service signs this gate session out in a moment
             return true;
@@ -320,8 +325,8 @@ internal sealed class FaceGateForm : Form
     private void SetStatus(string text) => BeginInvokeSafe(() =>
     {
         var v = _surface.View;
-        v.InfoLine2 = text;
-        v.CameraBadge = text.Length <= 40 ? text : "Face sign-in";
+        v.CameraMessage = text;
+        v.CameraBadge = "Face sign-in";
         v.CenterTitle = text.Length <= 40 ? text : "Please wait";
         v.CenterBody = text.Length <= 40 ? "" : text;
         _surface.Invalidate();
