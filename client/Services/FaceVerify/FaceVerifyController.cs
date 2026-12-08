@@ -61,7 +61,7 @@ public sealed class FaceVerifyController : IDisposable
             "The tracker was just updated. Look at the camera to confirm it is you.", false),
         "unlock" => ("WELCOME BACK",
             "The PC was unlocked. Look at the camera to confirm it is you.", false),
-        "login" or "boot" or "supervisor" => ("SIGN-IN FACE CHECK",
+        "login" or "boot" or "supervisor" => ("CAU SECURE LOGIN",
             "Every sign-in is confirmed with your face. Look at the camera.", false),
         _ => ("FACE CHECK REQUIRED", "Look at the camera to confirm it is you.", false),
     };

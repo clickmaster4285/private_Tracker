@@ -41,7 +41,7 @@ internal sealed class FaceGateForm : Form
     private const double GateThreshold = 0.6;
     private const double GateMargin = 0.1;
 
-    private const string SignInTitle = "LOOK AT THE CAMERA TO SIGN IN";
+    private const string SignInTitle = "CAU SECURE LOGIN";
     private const string SignInDetail = "Your face opens your own Windows profile. Only employees assigned to this PC can sign in here.";
     private readonly CiisLockSurface _surface;
     private Bitmap? _frame;
