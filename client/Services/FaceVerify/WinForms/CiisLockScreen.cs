@@ -128,10 +128,14 @@ internal sealed class CiisLockView
         ("AUTHORIZED", "PERSON REQUIRED"),
     };
 
+    /// <summary>Status / error shown over the bottom of the live camera picture ("Too far — sit 50–70 cm…"). Empty = none.</summary>
+    public string CameraMessage = "";
+    /// <summary>true = the camera message is a problem (more than one person, too far…) → red pill.</summary>
+    public bool CameraMessageRed;
+
     public string InfoPrefix = "Please ensure only ";
     public string InfoHighlight = "authorized personnel";
     public string InfoSuffix = " are in front of the screen.";
-    public string InfoLine2 = "The screen will unlock automatically when your face is detected.";
 
     /// <summary>Small grey line under the info bar (e.g. the administrator key). Empty = none.</summary>
     public string Hint = "";
@@ -164,10 +168,20 @@ internal sealed class CiisLockSurface : Control
     private static readonly Lazy<Image?> Masjid = new(() => LoadArt("faisal_masjid.png"));
 
     private readonly System.Windows.Forms.Timer _clock = new() { Interval = 1000 };
-    private readonly System.Windows.Forms.Timer _anim = new() { Interval = 60 };
+    private readonly System.Windows.Forms.Timer _anim = new() { Interval = 30 };
     private Bitmap? _static;
     private Size _staticSize;
     private string _staticKey = "";
+    // Pre-rendered per window size: the logo at its on-screen size and one branding marquee segment.
+    private Bitmap? _logoScaled;
+    private Bitmap? _marquee;
+    private Size _cacheSize;
+
+    // Right panel shield (design units) and the bottom branding strip.
+    private RectangleF ShieldRect => RS(1418, 280, 190, 226);
+    private RectangleF MarqueeRect => RF(186, 862, 970, 38);
+    private const float MarqueeSpeed = 70f;   // design px per second
+    private const double LogoTurnSeconds = 6; // one full turn
 
     public CiisLockView View { get; } = new();
 
@@ -178,8 +192,14 @@ internal sealed class CiisLockSurface : Control
             | ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Opaque, true);
         _clock.Tick += (_, _) => Invalidate(R(1380, 24, 270, 84));
         _clock.Start();
-        // Moving (indeterminate) progress bar: repaint only the bar, only while it is shown.
-        _anim.Tick += (_, _) => { if (View.Progress < 0) Invalidate(R(190, 890, 980, 16)); };
+        // ~33 fps: turning logo + branding marquee (+ moving progress bar). Only those small
+        // areas are repainted, so the camera / banner are not redrawn by the animation.
+        _anim.Tick += (_, _) =>
+        {
+            Invalidate(Rectangle.Inflate(Rectangle.Round(LogoRect()), 3, 3));
+            Invalidate(Rectangle.Round(MarqueeRect));
+            if (View.Progress < 0) Invalidate(R(190, 898, 970, 10));
+        };
         _anim.Start();
     }
 
@@ -190,6 +210,8 @@ internal sealed class CiisLockSurface : Control
             _clock.Dispose();
             _anim.Dispose();
             _static?.Dispose();
+            _logoScaled?.Dispose();
+            _marquee?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -247,12 +269,24 @@ internal sealed class CiisLockSurface : Control
             Quality(sg);
             PaintStatic(sg);
         }
-        g.DrawImageUnscaled(_static, 0, 0);
+        if (_cacheSize != Size)
+        {
+            _cacheSize = Size;
+            _logoScaled?.Dispose();
+            _logoScaled = null;
+            _marquee?.Dispose();
+            _marquee = null;
+        }
+        var clip = e.ClipRectangle;
+        g.DrawImage(_static, clip, clip, GraphicsUnit.Pixel);
         Quality(g);
-        PaintClock(g);
-        PaintBanner(g);
-        PaintCenter(g);
-        PaintInfo(g);
+        // Animation ticks dirty only the logo / marquee: skip the parts outside the dirty area
+        // (the camera picture is the expensive one).
+        if (clip.IntersectsWith(R(1380, 24, 270, 84))) PaintClock(g);
+        if (clip.IntersectsWith(R(0, 130, BaseW, 116))) PaintBanner(g);
+        if (clip.IntersectsWith(R(320, 262, 1032, 516))) PaintCenter(g);
+        if (clip.IntersectsWith(Rectangle.Inflate(Rectangle.Round(LogoRect()), 3, 3))) PaintLogo(g);
+        if (clip.IntersectsWith(R(0, 800, BaseW, 141))) PaintInfo(g);
     }
 
     private static void Quality(Graphics g)
@@ -347,7 +381,7 @@ internal sealed class CiisLockSurface : Control
             g.FillPath(fill, path);
             g.DrawPath(pen, path);
         }
-        DrawShield(g, RS(1432, 292, 162, 196));
+        DrawShield(g, ShieldRect); // the logo inside is painted (turning) by PaintLogo
         using (var sep = new Pen(Color.FromArgb(60, 90, 140), Math.Max(1f, Sf)))
             g.DrawLine(sep, 1380 * Sx, 510 * Sy, 1646 * Sx, 510 * Sy);
         for (var i = 0; i < View.Status.Length && i < 3; i++)
@@ -449,12 +483,26 @@ internal sealed class CiisLockSurface : Control
         {
             var y = area.Top + (area.Height - tf.GetHeight(g)) / 2;
             var accent = View.BannerWarning ? Yellow : Color.FromArgb(120, 200, 255);
-            // Measure once off-screen to centre, then draw.
+            // Centre on the whole screen; slide right only when a long title would reach the icon.
             var full = g.MeasureString(title, tf, PointF.Empty, Typo).Width;
-            var x = area.Left + Math.Max(0, (area.Width - full) / 2);
+            var x = ScreenCentredX(area, full);
             DrawRuns(g, tf, x, y, (first, Color.White), (last, accent));
         }
-        using (var df = F(17, Ty.InterRegular)) DrawCentered(g, View.BannerDetail ?? "", df, Color.FromArgb(245, 240, 240), RF(480, 204, 1150, 36));
+        using (var df = F(17, Ty.InterRegular))
+        {
+            var detail = View.BannerDetail ?? "";
+            var dArea = RF(480, 204, 1150, 36);
+            var dw = Math.Min(dArea.Width, g.MeasureString(detail, df, PointF.Empty, Typo).Width + 4);
+            var dx = ScreenCentredX(dArea, dw);
+            DrawCentered(g, detail, df, Color.FromArgb(245, 240, 240), new RectangleF(dx, dArea.Top, dw, dArea.Height));
+        }
+    }
+
+    /// <summary>Left edge that centres <paramref name="w"/> on the screen, kept inside <paramref name="area"/>.</summary>
+    private float ScreenCentredX(RectangleF area, float w)
+    {
+        var x = Width / 2f - w / 2f;
+        return Math.Clamp(x, area.Left, Math.Max(area.Left, area.Right - w));
     }
 
     private void PaintCenter(Graphics g)
@@ -482,6 +530,7 @@ internal sealed class CiisLockSurface : Control
                 using var lf = F(12, Ty.InterMedium);
                 DrawText(g, "Reference", lf, Color.White, 1200, 592);
             }
+            PaintCameraMessage(g);
             g.Restore(state);
         }
         else
@@ -536,48 +585,123 @@ internal sealed class CiisLockSurface : Control
         }
     }
 
+    /// <summary>Status / error over the bottom of the live camera picture (caller has clipped to the box).</summary>
+    private void PaintCameraMessage(Graphics g)
+    {
+        var msg = (View.CameraMessage ?? "").Trim();
+        if (msg.Length == 0) return;
+        var size = 21f;
+        var f = F(size, Ty.InterSemiBold);
+        var maxW = 700 * Sx - 56 * Sf;
+        while (size > 13 && TextWidth(g, msg, f) > maxW)
+        {
+            f.Dispose();
+            size -= 1;
+            f = F(size, Ty.InterSemiBold);
+        }
+        using (f)
+        {
+            var tw = Math.Min(maxW, TextWidth(g, msg, f));
+            var pw = tw + 56 * Sf;
+            var ph = Math.Max(f.GetHeight(g) + 18 * Sf, 44 * Sy);
+            var cx = (325 + 1021 / 2f) * Sx;
+            var pill = new RectangleF(cx - pw / 2, 760 * Sy - ph, pw, ph);
+            using (var path = Round(pill, ph / 2))
+            using (var fill = new SolidBrush(View.CameraMessageRed ? Color.FromArgb(215, 175, 16, 28) : Color.FromArgb(200, 6, 18, 40)))
+            using (var pen = new Pen(View.CameraMessageRed ?Color.FromArgb(255, 120, 60) : Color.FromArgb(120, 170, 230), Math.Max(1f, 1.5f * Sf)))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(pen, path);
+            }
+            DrawCentered(g, msg, f, Color.White, pill);
+        }
+    }
+
+    /// <summary>One marquee segment ("Developed by TTECH ◆ Powered by ALPHA AI MONITORING ◆"), rendered once per size.</summary>
+    private Bitmap BuildMarquee(Graphics g)
+    {
+        var area = MarqueeRect;
+        using var small = F(16, Ty.InterRegular);
+        using var brand = F(22, Ty.MontExtraBold);
+        using var product = F(19, Ty.MontBold);
+        var gap = 28 * Sf;
+        var diamond = 10 * Sf;
+        var parts = new (string Text, Font Font, Color Color)[]
+        {
+            ("Developed by", small, Color.FromArgb(185, 200, 222)),
+            ("TTECH", brand, Gold),
+            ("", small, Gold), // ◆
+            ("Powered by", small, Color.FromArgb(185, 200, 222)),
+            ("ALPHA AI MONITORING", product, Color.White),
+            ("", small, Gold), // ◆
+        };
+        var space = 12 * Sf;
+        var width = 0f;
+        foreach (var p in parts) width += (p.Text.Length == 0 ? diamond + 2 * gap : TextWidth(g, p.Text, p.Font) + space);
+        var bmp = new Bitmap(Math.Max(1, (int)Math.Ceiling(width)), Math.Max(1, (int)Math.Ceiling(area.Height)));
+        using var bg = Graphics.FromImage(bmp);
+        bg.SmoothingMode = SmoothingMode.AntiAlias;
+        bg.TextRenderingHint = TextRenderingHint.AntiAlias; // no ClearType on a transparent bitmap
+        var x = 0f;
+        var mid = area.Height / 2;
+        foreach (var p in parts)
+        {
+            if (p.Text.Length == 0)
+            {
+                x += gap;
+                using var gb = new SolidBrush(Gold);
+                bg.FillPolygon(gb, new[]
+                {
+                    new PointF(x + diamond / 2, mid - diamond / 2), new PointF(x + diamond, mid),
+                    new PointF(x + diamond / 2, mid + diamond / 2), new PointF(x, mid),
+                });
+                x += diamond + gap;
+                continue;
+            }
+            using var b = new SolidBrush(p.Color);
+            var h = p.Font.GetHeight(bg);
+            bg.DrawString(p.Text, p.Font, b, x, mid - h / 2, Typo);
+            x += TextWidth(g, p.Text, p.Font) + space;
+        }
+        return bmp;
+    }
+
+    /// <summary>Company branding sliding right → left without stopping.</summary>
+    private void PaintMarquee(Graphics g)
+    {
+        var area = MarqueeRect;
+        _marquee ??= BuildMarquee(g);
+        var seg = (float)_marquee.Width;
+        if (seg < 2) return;
+        var offset = (float)(Environment.TickCount64 / 1000.0 * MarqueeSpeed * Sx % seg);
+        var state = g.Save();
+        g.SetClip(area, CombineMode.Intersect);
+        g.InterpolationMode = InterpolationMode.NearestNeighbor; // 1:1 copy; float x keeps it smooth
+        for (var x = area.Left - offset; x < area.Right; x += seg)
+            g.DrawImage(_marquee, x, area.Top, seg, _marquee.Height);
+        // Soft fade at both ends of the strip.
+        var fadeW = 60 * Sx;
+        var edge = Color.FromArgb(6, 18, 40);
+        using (var lb = new LinearGradientBrush(new RectangleF(area.Left - 1, area.Top, fadeW + 1, area.Height), edge, Color.FromArgb(0, edge), LinearGradientMode.Horizontal))
+            g.FillRectangle(lb, area.Left, area.Top, fadeW, area.Height);
+        using (var rb = new LinearGradientBrush(new RectangleF(area.Right - fadeW, area.Top, fadeW + 1, area.Height), Color.FromArgb(0, edge), edge, LinearGradientMode.Horizontal))
+            g.FillRectangle(rb, area.Right - fadeW, area.Top, fadeW, area.Height);
+        g.Restore(state);
+    }
+
     private void PaintInfo(Graphics g)
     {
-        using var f1 = F(23, Ty.InterSemiBold);
-        DrawRuns(g, f1, 200f * Sx, 832f * Sy,
-            (View.InfoPrefix ?? "", Color.White), (View.InfoHighlight ?? "", Yellow), (View.InfoSuffix ?? "", Color.White));
-        // Second line shrinks to fit (long messages such as the Face Gate's Shift countdown).
-        var line2 = View.InfoLine2 ?? "";
-        var line2Box = RF(200, 864, 955, 30);
-        var size2 = 20f;
-        var f2 = F(size2, Ty.InterRegular);
-        while (size2 > 12 && TextWidth(g, line2, f2) > line2Box.Width)
-        {
-            f2.Dispose();
-            size2 -= 1;
-            f2 = F(size2, Ty.InterRegular);
-        }
-        using (f2)
-        using (var b = new SolidBrush(Color.FromArgb(225, 232, 242)))
-        using (var sf = new StringFormat(StringFormat.GenericTypographic) { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-            g.DrawString(line2, f2, b, line2Box, sf);
+        using (var f1 = F(23, Ty.InterSemiBold))
+            DrawRuns(g, f1, 200f * Sx, 826f * Sy,
+                (View.InfoPrefix ?? "", Color.White), (View.InfoHighlight ?? "", Yellow), (View.InfoSuffix ?? "", Color.White));
+        PaintMarquee(g);
         if (!string.IsNullOrWhiteSpace(View.Hint))
             using (var hf = F(12, Ty.InterRegular))
                 DrawText(g, View.Hint, hf, Color.FromArgb(130, 150, 180), 40, 916);
 
-        // Company branding, centred under the info bar.
-        using (var bf = F(12.5f, Ty.InterRegular))
-        using (var bb = F(12.5f, Ty.InterSemiBold))
-        {
-            const string pre = "Developed by ";
-            const string name = "Clickmasters";
-            var w = TextWidth(g, pre, bf) + TextWidth(g, name, bb);
-            var bx = (Width - w) / 2;
-            var by = 916 * Sy;
-            using var grey = new SolidBrush(Color.FromArgb(150, 170, 200));
-            using var gold = new SolidBrush(Gold);
-            DrawRun(g, pre, bf, grey, bx, by);
-            DrawRun(g, name, bb, gold, bx + TextWidth(g, pre, bf), by);
-        }
-
         if (View.Progress is { } p)
         {
-            var track = RF(200, 896, 950, 6);
+            var track = RF(200, 901, 950, 5);
             using (var tb = new SolidBrush(Color.FromArgb(60, 255, 255, 255))) g.FillRectangle(tb, track);
             float start, len;
             if (p < 0)
@@ -655,14 +779,6 @@ internal sealed class CiisLockSurface : Control
         }
         foreach (var reg in regions) reg.Dispose();
         return right - x;
-    }
-
-    /// <summary>Draws a text run whose leading spaces push it right (GDI+ drops them).</summary>
-    private static void DrawRun(Graphics g, string text, Font f, Brush b, float x, float y)
-    {
-        var lead = text.Length - text.TrimStart().Length;
-        if (lead > 0) x += TextWidth(g, new string(' ', lead), f);
-        g.DrawString(text.Trim(), f, b, x, y, Typo);
     }
 
     private static Color Mix(Color a, Color b, double t) => Color.FromArgb(
@@ -795,7 +911,40 @@ internal sealed class CiisLockSurface : Control
         using (var gold = new LinearGradientBrush(r, Gold, GoldDark, LinearGradientMode.Vertical))
         using (var pen = new Pen(gold, Math.Max(3f, 7 * Sf)) { LineJoin = LineJoin.Round })
             g.DrawPath(pen, p);
-        DrawImageFit(g, Logo.Value, new RectangleF(r.Left + r.Width * 0.04f, r.Top + r.Height * 0.16f, r.Width * 0.92f, r.Height * 0.6f));
+    }
+
+    /// <summary>Where the logo sits inside the shield (fitted, aspect kept).</summary>
+    private RectangleF LogoRect()
+    {
+        var r = ShieldRect;
+        var box = new RectangleF(r.Left + r.Width * 0.02f, r.Top + r.Height * 0.11f, r.Width * 0.96f, r.Height * 0.68f);
+        if (Logo.Value is not { } img) return box;
+        var s = Math.Min(box.Width / img.Width, box.Height / img.Height);
+        var w = img.Width * s;
+        var h = img.Height * s;
+        return new RectangleF(box.Left + (box.Width - w) / 2, box.Top + (box.Height - h) / 2, w, h);
+    }
+
+    /// <summary>The customs logo inside the shield, turning smoothly around its vertical axis.</summary>
+    private void PaintLogo(Graphics g)
+    {
+        if (Logo.Value is not { } img) return;
+        var r = LogoRect();
+        if (r.Width < 2 || r.Height < 2) return;
+        if (_logoScaled is null)
+        {
+            _logoScaled = new Bitmap(Math.Max(1, (int)Math.Ceiling(r.Width)), Math.Max(1, (int)Math.Ceiling(r.Height)));
+            using var lg = Graphics.FromImage(_logoScaled);
+            Quality(lg);
+            lg.DrawImage(img, 0, 0, _logoScaled.Width, _logoScaled.Height);
+        }
+        var turn = Environment.TickCount64 / 1000.0 / LogoTurnSeconds * 2 * Math.PI;
+        var sx = (float)Math.Abs(Math.Cos(turn)); // front face always readable, never mirrored
+        var w = Math.Max(1f, r.Width * sx);
+        var state = g.Save();
+        g.InterpolationMode = InterpolationMode.Bilinear;
+        g.DrawImage(_logoScaled, new RectangleF(r.Left + (r.Width - w) / 2, r.Top, w, r.Height));
+        g.Restore(state);
     }
 
     private void DrawIconCircle(Graphics g, RectangleF r, int kind)

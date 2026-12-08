@@ -254,7 +254,7 @@ public static class ScreenGuardLockHost
                 ("SCREEN LOCKED", "FOR SECURITY"),
                 ("ADMINISTRATOR", "UNLOCK REQUIRED"),
             };
-            v.InfoLine2 = "This PC unlocks only when your administrator unlocks it from the web.";
+            v.CameraLabel = "Camera: " + Environment.UserName;
             Controls.Add(_surface);
 
             FormClosing += (_, e) =>

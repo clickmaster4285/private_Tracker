@@ -233,6 +233,7 @@ internal sealed class LockScreenShield : IDisposable
             surface.View.BannerTitle = "SCREEN LOCKED";
             surface.View.BannerDetail = "This PC is locked for security. Look at the camera on the main screen to continue.";
             surface.View.CameraBadge = "";
+            surface.View.CameraLabel = "Camera: " + Environment.UserName;
             surface.View.CenterTitle = "This screen is locked";
             surface.View.CenterBody = "Face verification is running on the main screen.";
             Controls.Add(surface);

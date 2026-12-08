@@ -57,6 +57,8 @@ internal sealed class FaceVerifyLockerForm : Form
         _surface.View.BannerWarning = false;
         _surface.View.CameraBadge = "Preparing…";
         _surface.View.CameraBadgeRed = false;
+        // The face lock runs inside a signed-in Windows session: label the camera with that user.
+        _surface.View.CameraLabel = "Camera: " + Environment.UserName;
         _surface.View.CenterTitle = "Preparing…";
         _surface.View.CenterBody = "Starting the camera and face check.";
         Controls.Add(_surface);
@@ -103,14 +105,16 @@ internal sealed class FaceVerifyLockerForm : Form
                 v.CameraBadgeRed = c.ReasonIsWarning;
                 v.CenterTitle = c.StatusTitle ?? "";
                 v.CenterBody = c.StatusDetail ?? "";
-                v.InfoLine2 = string.IsNullOrWhiteSpace(c.StatusDetail)
-                    ? "The screen will unlock automatically when your face is detected."
-                    : c.StatusDetail;
+                v.CameraMessage = c.StatusDetail ?? "";
+                v.CameraMessageRed = c.StatusIsProblem;
                 v.Progress = c.ShowDownloadProgress
                     ? (c.DownloadIndeterminate ? -1 : Math.Clamp(c.DownloadFraction, 0, 1))
                     : null;
                 if (c.ShowDownloadProgress && !string.IsNullOrWhiteSpace(c.DownloadMeta))
-                    v.InfoLine2 = c.DownloadMeta;
+                {
+                    v.CameraMessage = c.DownloadMeta;
+                    v.CameraMessageRed = false;
+                }
                 var refPath = c.ReferenceImagePath ?? "";
                 if (refPath != _referencePath)
                 {
