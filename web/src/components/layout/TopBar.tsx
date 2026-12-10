@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Menu, Search, LogOut, Moon, Sun } from 'lucide-react';
+import { Search, LogOut, Moon, Sun } from 'lucide-react';
 import { AlertBell } from '@/components/alerts/AlertFeed';
 import { useAuth, getRoleName } from '@/lib/auth';
 import Link from 'next/link';
@@ -16,7 +16,6 @@ const THEME_KEY = 'alpha-theme';
 
 interface TopBarProps {
   title: string;
-  onMenuClick: () => void;
 }
 
 function applyTheme(dark: boolean) {
@@ -24,7 +23,7 @@ function applyTheme(dark: boolean) {
   localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
 }
 
-export default function TopBar({ title, onMenuClick }: TopBarProps) {
+export default function TopBar({ title }: TopBarProps) {
   const { user, logout } = useAuth();
   const { canAccess } = usePermissions();
   const router = useRouter();
@@ -56,9 +55,6 @@ export default function TopBar({ title, onMenuClick }: TopBarProps) {
   return (
     <header className="sticky top-0 z-20 bg-card border-b border-border px-4 lg:px-6 py-3 flex items-center justify-between gap-4 relative">
       <div className="flex items-center gap-3">
-        <button onClick={onMenuClick} className="lg:hidden p-2 rounded-lg hover:bg-muted transition-colors">
-          <Menu className="w-5 h-5 text-foreground" />
-        </button>
         <h1 className="font-display font-bold text-lg lg:text-xl text-foreground">{title}</h1>
       </div>
       {canControlRoom && (

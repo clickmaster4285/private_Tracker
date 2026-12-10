@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpha-ai-tracker/server/internal/filehash"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/google/uuid"
@@ -48,6 +49,9 @@ func (h *ScreenGuardHandler) DownloadModel(c echo.Context) error {
 	}
 	c.Response().Header().Set(echo.HeaderContentType, "application/octet-stream")
 	c.Response().Header().Set(echo.HeaderContentDisposition, `attachment; filename="`+name+`"`)
+	if sum := filehash.SHA256(path); sum != "" {
+		c.Response().Header().Set(filehash.Header, sum)
+	}
 	http.ServeContent(c.Response(), c.Request(), name, st.ModTime(), f)
 	return nil
 }

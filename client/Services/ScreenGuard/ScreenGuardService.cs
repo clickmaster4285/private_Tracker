@@ -221,6 +221,12 @@ public sealed class ScreenGuardService : BackgroundService
 
         if (_engine is null)
         {
+            // Faces are found and recognised with the face lock's own models (SCRFD det_10g + w600k_r50).
+            if (!await EnsureFaceModelsAsync(emp.DeviceToken!, ct).ConfigureAwait(false))
+            {
+                _liveStatus = "SCREENGUARD: face models not available yet (downloading from the server)";
+                return 120_000;
+            }
             var templates = await LoadLoginTemplatesAsync(emp.EmployeeId, emp.DeviceToken!, ct).ConfigureAwait(false);
             OpenSession(emp.EmployeeId, string.IsNullOrWhiteSpace(emp.Name) ? emp.EmployeeId : emp.Name.Trim(), templates);
             _sessionHasFaceData = templates.Count > 0;
@@ -306,6 +312,55 @@ public sealed class ScreenGuardService : BackgroundService
     }
 
     /// <summary>
+    /// SCRFD det_10g + w600k_r50 (the face lock's models, shared LocalAppData cache): downloaded from
+    /// <c>/face-models/packages/buffalo-l-det|rec</c> when missing. False = still missing (retry later).
+    /// </summary>
+    private async Task<bool> EnsureFaceModelsAsync(string deviceToken, CancellationToken ct)
+    {
+        var detPath = client.Services.FaceVerify.FacePaths.DetPath;
+        var recPath = client.Services.FaceVerify.FacePaths.RecPath;
+        static bool Ok(string p, long min) => File.Exists(p) && new FileInfo(p).Length >= min;
+        var verified = client.Services.FaceVerify.ModelIntegrity.AlreadyVerified(detPath) &&
+                       client.Services.FaceVerify.ModelIntegrity.AlreadyVerified(recPath);
+        if (verified && Ok(detPath, 100_000) && Ok(recPath, 1_000_000)) return true;
+
+        var baseUrl = (_config.ServerUrl ?? "").Trim().TrimEnd('/');
+        if (string.IsNullOrEmpty(baseUrl)) return Ok(detPath, 100_000) && Ok(recPath, 1_000_000);
+        client.Services.FaceVerify.FacePaths.EnsureDirectories();
+        var api = new client.Services.FaceVerify.FaceApiClient(baseUrl, deviceToken);
+        try
+        {
+            // Damaged cached copy (right size, wrong content) → deleted here and downloaded again below.
+            if (!await api.VerifyCachedPackageAsync(client.Services.FaceVerify.FaceApiClient.PackageBuffaloDet, detPath, ct).ConfigureAwait(false))
+                _logger.LogWarning("ScreenGuard: cached face detector was damaged — downloading it again");
+            if (!await api.VerifyCachedPackageAsync(client.Services.FaceVerify.FaceApiClient.PackageBuffaloRec, recPath, ct).ConfigureAwait(false))
+                _logger.LogWarning("ScreenGuard: cached face recognition model was damaged — downloading it again");
+            var none = new Progress<client.Services.FaceVerify.FaceDownloadProgress>(_ => { });
+            if (!Ok(detPath, 100_000))
+            {
+                _liveStatus = "SCREENGUARD: downloading the face detector (SCRFD det_10g)";
+                _logger.LogInformation("ScreenGuard: downloading the face detector (det_10g) from the API");
+                await api.DownloadDetPackageAsync(detPath, none, ct).ConfigureAwait(false);
+            }
+            if (!Ok(recPath, 1_000_000))
+            {
+                _liveStatus = "SCREENGUARD: downloading the face recognition model (w600k_r50)";
+                _logger.LogInformation("ScreenGuard: downloading the face recognition model (w600k_r50) from the API");
+                await api.DownloadRecPackageAsync(recPath, none, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "ScreenGuard: face model download failed — retrying later");
+        }
+        finally
+        {
+            api.Dispose();
+        }
+        return Ok(detPath, 100_000) && Ok(recPath, 1_000_000);
+    }
+
+    /// <summary>
     /// The employee's face as enrolled by the admin (server <c>employee_face_embeddings</c>, buffalo_l 512-D),
     /// fetched with DeviceAuth <c>GET /face-profiles/me/embeddings</c>; the face lock's recognition model
     /// (<c>w600k_r50.onnx</c>) is downloaded from <c>/face-models/packages/buffalo-l-rec</c> when missing.
@@ -323,21 +378,6 @@ public sealed class ScreenGuardService : BackgroundService
             if (!string.IsNullOrEmpty(baseUrl))
                 api = new client.Services.FaceVerify.FaceApiClient(baseUrl, deviceToken);
 
-            if (!File.Exists(recPath) && api is not null)
-            {
-                client.Services.FaceVerify.FacePaths.EnsureDirectories();
-                _liveStatus = "SCREENGUARD: downloading the face recognition model";
-                _logger.LogInformation("ScreenGuard: downloading the login face model (w600k_r50) from the API");
-                try
-                {
-                    await api.DownloadRecPackageAsync(recPath,
-                        new Progress<client.Services.FaceVerify.FaceDownloadProgress>(_ => { }), ct).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "ScreenGuard: login face model download failed — retrying later");
-                }
-            }
             if (!File.Exists(recPath))
             {
                 _logger.LogInformation("ScreenGuard: no face recognition model — nobody is tracked as the employee");
@@ -603,7 +643,6 @@ public sealed class ScreenGuardService : BackgroundService
             ScreenGuardOptions.FromConfig(_config) with
             {
                 LoginTemplates = loginTemplates,
-                LoginRecognizerPath = client.Services.FaceVerify.FacePaths.RecPath,
                 LoginPersonId = employeeName,
                 RequireLoginFace = _config.ScreenGuardUseLoginFace,
                 AsyncCapture = true,
@@ -645,8 +684,8 @@ public sealed class ScreenGuardService : BackgroundService
                 ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId, screen);
             });
         _sessionEmployee = employeeId;
-        _logger.LogInformation("ScreenGuard session started for {Emp} → {Dir} (identity: {Src})",
-            employeeId, dir, _engine.IdentitySource);
+        _logger.LogInformation("ScreenGuard session started for {Emp} → {Dir} (identity: {Src}; face models on {Face}; phone models on {Phone})",
+            employeeId, dir, _engine.IdentitySource, _engine.FaceDevice, _engine.Accelerator);
     }
 
     /// <summary>

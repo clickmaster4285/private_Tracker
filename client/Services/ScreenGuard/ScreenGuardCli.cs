@@ -1,3 +1,4 @@
+using Microsoft.ML.OnnxRuntime;
 using System.Text.Json.Nodes;
 using client.Configuration;
 using OpenCvSharp;
@@ -32,10 +33,10 @@ public static class ScreenGuardCli
         client.Services.FaceVerify.FacePaths.RootDirectoryOverride = root;
 
         using var lockEngine = new client.Services.FaceVerify.FaceRecognitionEngine();
-        var set = SgModelSet.FromDir(sgModels);
+        _ = sgModels; // kept for the old argument order
         using var opts = new Microsoft.ML.OnnxRuntime.SessionOptions { IntraOpNumThreads = 4 };
-        using var sg = new SgFaceIdentity(set.YuNet, set.SFace, new Size(640, 360), 0.6f, opts,
-            Path.Combine(root, "models", "w600k_r50.onnx"));
+        using var sg = new SgFaceIdentity(Path.Combine(root, "models", "det_10g.onnx"),
+            Path.Combine(root, "models", "w600k_r50.onnx"), 0.5f, opts);
 
         var lockVecs = new List<float[]?>();
         var sgVecs = new List<float[]?>();
@@ -54,6 +55,150 @@ public static class ScreenGuardCli
         for (var y = x + 1; y < images.Count; y++)
             Console.WriteLine($"photo {x} vs {y}: lock-vs-lock={SgFaceIdentity.CosineSim(lockVecs[x], lockVecs[y]):0.000}  screenguard-vs-lock={SgFaceIdentity.CosineSim(sgVecs[x], lockVecs[y]):0.000}");
         try { Directory.Delete(root, true); } catch { }
+        return 0;
+    }
+
+    /// <summary>
+    /// --screenguard-facebench &lt;faceModelsDir with det_10g + w600k_r50&gt; &lt;threads&gt; [yunet.onnx|-] &lt;image&gt; [image …]
+    /// Speed of ScreenGuard's face check on this PC: SCRFD det_10g at 640 / 480 / 320, w600k_r50 face
+    /// code, and (when a yunet.onnx path is given) the old YuNet detector for comparison.
+    /// </summary>
+    public static int RunFaceBench(string[] args)
+    {
+        var i = Array.IndexOf(args, "--screenguard-facebench");
+        if (i < 0 || args.Length < i + 5)
+        {
+            Console.Error.WriteLine("usage: --screenguard-facebench <faceModelsDir> <threads> <yunet.onnx|-> <image> [image ...]");
+            return 2;
+        }
+        var dir = args[i + 1];
+        var threads = int.TryParse(args[i + 2], out var t) && t > 0 ? t : Math.Max(1, Environment.ProcessorCount / 2);
+        var yunetPath = args[i + 3];
+        var images = args.Skip(i + 4).Select(p => Cv2.ImRead(p, ImreadModes.Color)).Where(m => !m.Empty()).ToList();
+        if (images.Count == 0) { Console.Error.WriteLine("no readable images"); return 2; }
+        Cv2.SetNumThreads(1);
+        using var opts = new Microsoft.ML.OnnxRuntime.SessionOptions
+        {
+            IntraOpNumThreads = threads, InterOpNumThreads = 1,
+            GraphOptimizationLevel = Microsoft.ML.OnnxRuntime.GraphOptimizationLevel.ORT_ENABLE_ALL,
+        };
+        opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+        Console.WriteLine($"CPU threads: {threads} of {Environment.ProcessorCount} | frames: {images.Count} (each run 20x)");
+
+        double Time(Action a, int n = 20)
+        {
+            a(); // warm-up
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (var k = 0; k < n; k++) a();
+            return sw.Elapsed.TotalMilliseconds / n;
+        }
+
+        using var det = new client.Services.FaceVerify.ScrfdDetector(Path.Combine(dir, "det_10g.onnx"), opts);
+        using var rec = new client.Services.FaceVerify.ArcFaceRecognizer(Path.Combine(dir, "w600k_r50.onnx"), opts);
+        foreach (var size in new[] { 640, 480, 320 })
+        {
+            var faces = 0;
+            var ms = images.Average(img => Time(() => faces = det.Detect(img, 0.5f, size).Count));
+            Console.WriteLine($"SCRFD det_10g @{size}: {ms,7:0.0} ms/frame  (faces in last image: {faces})");
+        }
+        var embedMs = images.Average(img =>
+        {
+            var f = det.Detect(img, 0.5f).OrderByDescending(d => (d.X2 - d.X1) * (d.Y2 - d.Y1)).FirstOrDefault();
+            return f is null ? double.NaN : Time(() => rec.Embed(img, f.Kps));
+        });
+        Console.WriteLine($"w600k_r50 face code:  {embedMs,7:0.0} ms/face");
+
+        // Same models on the graphics card (what the tracker now uses), + how close the face codes are to the CPU's.
+        using var gdet = client.Services.FaceVerify.ScrfdDetector.CreateAccelerated(Path.Combine(dir, "det_10g.onnx"), opts);
+        using var grec = client.Services.FaceVerify.ArcFaceRecognizer.CreateAccelerated(Path.Combine(dir, "w600k_r50.onnx"), opts);
+        Console.WriteLine($"-- accelerated: det on {gdet.Device}, rec on {grec.Device}");
+        foreach (var size in new[] { 640, 320 })
+        {
+            var faces = 0;
+            var ms = images.Average(img => Time(() => faces = gdet.Detect(img, 0.5f, size).Count));
+            Console.WriteLine($"SCRFD det_10g @{size}: {ms,7:0.0} ms/frame  (faces in last image: {faces})");
+        }
+        var gEmbedMs = images.Average(img =>
+        {
+            var f = gdet.Detect(img, 0.5f).OrderByDescending(d => (d.X2 - d.X1) * (d.Y2 - d.Y1)).FirstOrDefault();
+            return f is null ? double.NaN : Time(() => grec.Embed(img, f.Kps));
+        });
+        Console.WriteLine($"w600k_r50 face code:  {gEmbedMs,7:0.0} ms/face");
+        foreach (var img in images)
+        {
+            var f = det.Detect(img, 0.5f).OrderByDescending(d => (d.X2 - d.X1) * (d.Y2 - d.Y1)).FirstOrDefault();
+            if (f is null) continue;
+            Console.WriteLine($"   face code card vs CPU cosine: {SgFaceIdentity.CosineSim(rec.Embed(img, f.Kps), grec.Embed(img, f.Kps)):0.00000}");
+        }
+
+        if (yunetPath != "-" && File.Exists(yunetPath))
+        {
+            var size = new Size(640, 360);
+            using var yn = FaceDetectorYN.Create(yunetPath, "", size, 0.6f, 0.3f, 5000);
+            var ms = images.Average(img => Time(() =>
+            {
+                using var small = new Mat();
+                Cv2.Resize(img, small, size);
+                using var o = new Mat();
+                yn.Detect(small, o);
+            }));
+            Console.WriteLine($"YuNet (old) @640x360: {ms,7:0.0} ms/frame");
+        }
+        foreach (var m in images) m.Dispose();
+        return 0;
+    }
+
+    /// <summary>
+    /// --accel-probe &lt;dir with the .onnx models&gt; [runs]
+    /// For every model: time per run on CPU, DirectML graphics card (DXGI 0) and DirectML NPU
+    /// (device_filter=npu, strict: no CPU fallback). Shows which models the NPU can run and how fast.
+    /// </summary>
+    public static int RunAccelProbe(string[] args)
+    {
+        var i = Array.IndexOf(args, "--accel-probe");
+        if (i < 0 || args.Length < i + 2) { Console.Error.WriteLine("usage: --accel-probe <modelsDir> [runs]"); return 2; }
+        var dir = args[i + 1];
+        var runs = args.Length > i + 2 && int.TryParse(args[i + 2], out var r) && r > 0 ? r : 10;
+        client.Services.FaceVerify.OrtNativeBootstrap.EnsureWindows();
+        var models = new[] { "det_10g.onnx", "w600k_r50.onnx", "detector_model.onnx", "pose_model.onnx", "mouse_model.onnx", "fusion_model.onnx" }
+            .Select(n => Path.Combine(dir, n)).Where(File.Exists).ToList();
+        var targets = new (string Name, Func<SessionOptions> Make)[]
+        {
+            ("CPU (4 threads)", () =>
+            {
+                var o = new SessionOptions { IntraOpNumThreads = 4, InterOpNumThreads = 1, GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL };
+                o.AppendExecutionProvider_CPU();
+                return o;
+            }),
+            ("GPU (DirectML adapter 0)", () => client.Services.FaceVerify.OrtAccel.DirectMlOptions(gpuIndex: 0, npu: false, strict: true)),
+            ("NPU (DirectML device_filter=npu)", () => client.Services.FaceVerify.OrtAccel.DirectMlOptions(gpuIndex: 0, npu: true, strict: true)),
+        };
+        foreach (var model in models)
+        {
+            Console.WriteLine($"== {Path.GetFileName(model)}");
+            foreach (var (name, make) in targets)
+            {
+                SessionOptions? o = null;
+                try
+                {
+                    o = make();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    using var s = new InferenceSession(model, o);
+                    var loadMs = sw.ElapsedMilliseconds;
+                    var inputs = client.Services.FaceVerify.OrtAccel.DummyInputs(s);
+                    using (s.Run(inputs)) { } // warm-up
+                    sw.Restart();
+                    for (var k = 0; k < runs; k++) using (s.Run(inputs)) { }
+                    Console.WriteLine($"   {name,-34} {sw.Elapsed.TotalMilliseconds / runs,8:0.0} ms/run   (load {loadMs} ms)");
+                }
+                catch (Exception ex)
+                {
+                    var msg = ex.Message.Replace('\n', ' ');
+                    Console.WriteLine($"   {name,-34} FAILED: {msg.Substring(0, Math.Min(220, msg.Length))}");
+                }
+                finally { o?.Dispose(); }
+            }
+        }
         return 0;
     }
 

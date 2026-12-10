@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpha-ai-tracker/server/internal/filehash"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 )
 
@@ -49,6 +50,8 @@ type ScreenGuardModel struct {
 	Name    string    `json:"name"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"modTime"`
+	// SHA256 of the file (hex); the PC re-downloads a cached copy whose content differs.
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 type ScreenGuardService struct {
@@ -126,7 +129,7 @@ func (s *ScreenGuardService) Models() []ScreenGuardModel {
 	for _, n := range ScreenGuardModelNames {
 		if p := s.resolveModel(n); p != "" {
 			if st, err := os.Stat(p); err == nil {
-				out = append(out, ScreenGuardModel{Name: n, Size: st.Size(), ModTime: st.ModTime().UTC()})
+				out = append(out, ScreenGuardModel{Name: n, Size: st.Size(), ModTime: st.ModTime().UTC(), SHA256: filehash.SHA256(p)})
 			}
 		}
 	}

@@ -236,6 +236,7 @@ public sealed class AwayLockWatcher : BackgroundService
                 }
                 else if (DateTime.UtcNow - lastCheck >= CheckEvery)
                 {
+                    var sinceLastCheck = lastCheck == DateTime.MinValue ? TimeSpan.Zero : DateTime.UtcNow - lastCheck;
                     lastCheck = DateTime.UtcNow;
                     // No lock screen up: a lock that died without restoring the taskbar → show it.
                     TaskbarControl.RestoreIfOrphaned();
@@ -247,8 +248,15 @@ public sealed class AwayLockWatcher : BackgroundService
                             lastFace = DateTime.UtcNow;
                             strangerStreak = 0;
                             break;
-                        case Seen.Unknown:          // camera unreadable → never lock blindly
-                            lastFace = DateTime.UtcNow;
+                        case Seen.Unknown:          // no fresh picture / check failed → never lock blindly,
+                            // but PAUSE the away count instead of restarting it: a late picture or a slow
+                            // face check used to reset the 10 s to zero every time, so a PC whose camera
+                            // pictures arrive unevenly locked very late or never. (A real camera outage
+                            // has its own lock above: "camera turned off".)
+                            if (sinceLastCheck > TimeSpan.Zero && sinceLastCheck < TimeSpan.FromSeconds(30))
+                                lastFace += sinceLastCheck;
+                            else
+                                lastFace = DateTime.UtcNow;
                             strangerStreak = 0;
                             break;
                         case Seen.Stranger:

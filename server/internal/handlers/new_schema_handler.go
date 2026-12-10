@@ -194,6 +194,12 @@ func (h *NewSchemaHandler) SyncAppSessions(c echo.Context) error {
 		return errResp
 	}
 	req.EmployeeID = empID
+	// Machine-Scoped Data Rule: the machine id comes from the authenticated device,
+	// never from the request body (each entry used to carry its own machineId).
+	machineID := getAuthenticatedMachineID(c)
+	for i := range req.Entries {
+		req.Entries[i].MachineID = machineID
+	}
 
 	resp, err := h.service.SyncAppSessions(c.Request().Context(), &req)
 	if err != nil {

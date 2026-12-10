@@ -8,7 +8,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   LayoutDashboard, Users, AppWindow, Camera, FileText, BarChart3,
   Building2, Target, Shield, Radio, /* Mail, (Workspace, hidden) */ FolderKanban, /* Sparkles, (Workspace, hidden) */
-  Clock, Settings, ChevronLeft, ChevronDown, ChevronRight, X,
+  Clock, Settings, ChevronLeft, ChevronDown, ChevronRight,
   ClipboardList, UserCheck, MapPin, /* Trophy (Productivity, hidden), */ FileBarChart, AlertTriangle,
   Eye, CalendarDays, Navigation, Route,
   Monitor, ListChecks, Globe2, Cctv,
@@ -617,15 +617,11 @@ export function findModuleForPath(pathname: string): string | undefined {
 interface AppSidebarProps {
   collapsed: boolean;
   onToggle: () => void;
-  mobileOpen: boolean;
-  onMobileClose: () => void;
 }
 
 export default function AppSidebar({
   collapsed,
   onToggle,
-  mobileOpen,
-  onMobileClose,
 }: AppSidebarProps) {
   const pathname = usePathname();
   const [openMenus, setOpenMenus] = useState<string[]>([]);
@@ -730,7 +726,6 @@ export default function AppSidebar({
                     <Link
                       key={child.path}
                       href={child.path}
-                      onClick={onMobileClose}
                       className={`
                         block px-2.5 py-1.5 rounded-md text-[13px] transition-colors duration-100
                         ${pathname === child.path
@@ -755,7 +750,6 @@ export default function AppSidebar({
       <Link
         key={item.label}
         href={item.path!}
-        onClick={onMobileClose}
         className={`
           flex items-center gap-3 px-3 py-2 rounded-lg text-sm
           transition-colors duration-150
@@ -850,39 +844,7 @@ export default function AppSidebar({
         {sidebarContent}
       </aside>
 
-      {/* Mobile drawer */}
-      <AnimatePresence>
-        {mobileOpen && (
-          <>
-            {/* Backdrop */}
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 0.5 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              className="fixed inset-0 bg-foreground/50 z-40 lg:hidden"
-              onClick={onMobileClose}
-            />
-            {/* Drawer */}
-            <motion.aside
-              initial={{ x: -270 }}
-              animate={{ x: 0 }}
-              exit={{ x: -270 }}
-              transition={{ type: "spring", damping: 28, stiffness: 300 }}
-              className="fixed left-0 top-0 w-[252px] h-screen bg-sidebar z-50 lg:hidden"
-            >
-              <button
-                onClick={onMobileClose}
-                aria-label="Close menu"
-                className="absolute top-3.5 right-3.5 p-1 rounded-md text-sidebar-foreground/50 hover:text-sidebar-foreground hover:bg-sidebar-accent/40 transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-              {sidebarContent}
-            </motion.aside>
-          </>
-        )}
-      </AnimatePresence>
+      {/* No menu drawer on phones: the side menu shows on large screens only. */}
     </>
   );
 }

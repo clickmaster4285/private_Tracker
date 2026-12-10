@@ -56,8 +56,10 @@ public sealed record ScreenGuardOptions
     public double SnapshotCooldownSec { get; init; } = 3.0;
     public bool SaveSnapshots { get; init; } = true;
     public int SnapshotJpegQuality { get; init; } = 80;
-    public Size YuNetInputSize { get; init; } = new(640, 360);
-    public float YuNetScoreThresh { get; init; } = 0.60f;
+    /// <summary>SCRFD det_10g square input size (640 = the face lock's setting).</summary>
+    public int FaceDetInputSize { get; init; } = 640;
+    /// <summary>SCRFD score floor (the face lock uses 0.5).</summary>
+    public float FaceDetScoreThresh { get; init; } = 0.50f;
     public double PrimaryMinHFrac { get; init; } = 0.14;
     public double AbsentGraceSec { get; init; } = 1.5;
     public double ReidSimThresh { get; init; } = 0.38;
@@ -73,8 +75,6 @@ public sealed record ScreenGuardOptions
     public int OrtThreads { get; init; }
     /// <summary>Employee's enrolled login face templates (buffalo_l 512-D). Empty = first-face P01.</summary>
     public IReadOnlyList<float[]> LoginTemplates { get; init; } = Array.Empty<float[]>();
-    /// <summary>Face lock recognition model (w600k_r50.onnx) used to compare with the templates.</summary>
-    public string? LoginRecognizerPath { get; init; }
     public string LoginPersonId { get; init; } = "P01";
     /// <summary>Only the enrolled employee's face is tracked (no first-face fallback).</summary>
     public bool RequireLoginFace { get; init; }
@@ -123,6 +123,7 @@ public sealed record ScreenGuardOptions
         RecordFps = c.ScreenGuardFps,
         ShowPoseOverlay = c.ScreenGuardPoseOverlay,
         OrtThreads = c.ScreenGuardOrtThreads,
+        FaceDetInputSize = c.ScreenGuardFaceDetSize,
         LoginFaceThreshold = c.ScreenGuardLoginFaceThreshold,
         RequireLoginFace = c.ScreenGuardUseLoginFace,
         CaptureDuty = c.ScreenGuardMaxCpuDuty,
@@ -133,8 +134,10 @@ public sealed record ScreenGuardOptions
 /// <summary>Local paths of the ONNX models (downloaded from the API into LocalAppData).</summary>
 public sealed class SgModelSet
 {
-    public string YuNet { get; init; } = "";
-    public string SFace { get; init; } = "";
+    /// <summary>SCRFD det_10g — the face lock's detector (LocalAppData …\face\models).</summary>
+    public string FaceDet { get; init; } = client.Services.FaceVerify.FacePaths.DetPath;
+    /// <summary>w600k_r50 — the face lock's recognition model.</summary>
+    public string FaceRec { get; init; } = client.Services.FaceVerify.FacePaths.RecPath;
     public string Stage1 { get; init; } = "";
     public string Pose { get; init; } = "";
     /// <summary>COCO model used only to veto phone boxes that are a computer mouse.</summary>
@@ -146,7 +149,7 @@ public sealed class SgModelSet
     public static readonly string[] FileNames =
     {
         "detector_model.onnx", "fusion_model.onnx", "fusion_config.json", "pose_model.onnx",
-        "mouse_model.onnx", "yunet.onnx", "sface_model.onnx",
+        "mouse_model.onnx",
     };
 
     /// <summary>v2 model names: deleted from the PC cache when found (replaced by <see cref="FileNames"/>).</summary>
@@ -154,6 +157,8 @@ public sealed class SgModelSet
     {
         "face_detection_yunet_2023mar.onnx", "face_recognition_sface_2021dec.onnx", "stage1_yolo_best.onnx",
         "yolo11n-pose.onnx", "yolo11x.onnx", "stage3_fusion.onnx", "stage3_config.json",
+        // Replaced by the face lock's SCRFD det_10g + w600k_r50 (2026-12-10).
+        "yunet.onnx", "sface_model.onnx",
     };
 
     /// <summary>Flat folder (the client cache / server/models) or the handover layout (models\onnx\ subfolder).</summary>
@@ -165,10 +170,13 @@ public sealed class SgModelSet
             var sub = Path.Combine(dir, "onnx", name);
             return File.Exists(flat) || !File.Exists(sub) ? flat : sub;
         }
+        // Face models: a copy beside the ScreenGuard models (CLI / tests), else the face lock's cache.
+        var det = F("det_10g.onnx");
+        var rec = F("w600k_r50.onnx");
         return new SgModelSet
         {
-            YuNet = F("yunet.onnx"),
-            SFace = F("sface_model.onnx"),
+            FaceDet = File.Exists(det) ? det : client.Services.FaceVerify.FacePaths.DetPath,
+            FaceRec = File.Exists(rec) ? rec : client.Services.FaceVerify.FacePaths.RecPath,
             Stage1 = F("detector_model.onnx"),
             Pose = F("pose_model.onnx"),
             Mouse = F("mouse_model.onnx"),
@@ -230,6 +238,9 @@ public sealed class SgEngine : IDisposable
 
     /// <summary>Where the phone models run, e.g. "GPU: NVIDIA GeForce GTX 1650 (4096 MB)" or "CPU (10 threads)".</summary>
     public string Accelerator { get; private set; } = "CPU";
+
+    /// <summary>Where the face models (SCRFD + w600k_r50) run.</summary>
+    public string FaceDevice => _id.Device;
 
     /// <summary>
     /// Phone worker: the phone models run STRICTLY on a graphics card when one is fast enough
@@ -318,9 +329,11 @@ public sealed class SgEngine : IDisposable
         // ORT worker threads busy-spin between ops by default — pure CPU burn on a shared office PC.
         ortOpts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         ortOpts.AddSessionConfigEntry("session.inter_op.allow_spinning", "0");
-        var useLogin = opt.LoginTemplates.Count > 0 && File.Exists(opt.LoginRecognizerPath ?? "");
-        _id = new SgFaceIdentity(models.YuNet, models.SFace, opt.YuNetInputSize, opt.YuNetScoreThresh, ortOpts,
-            useLogin ? opt.LoginRecognizerPath : null);
+        // SCRFD below 640 works but ORT warns about its fixed output shapes on every frame.
+        ortOpts.LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR;
+        var useLogin = opt.LoginTemplates.Count > 0;
+        _id = new SgFaceIdentity(models.FaceDet, models.FaceRec, opt.FaceDetScoreThresh, ortOpts, opt.FaceDetInputSize);
+        Console.Error.WriteLine("[screenguard] face models on " + _id.Device);
         _tracker = new SgPrimaryFaceTracker(_id, "P01", opt.PrimaryMinHFrac, opt.MaxTrackMiss, opt.ReidSimThresh, opt.EmbedEveryNFrames);
         _tracker.RequireLoginFace = opt.RequireLoginFace;
         if (useLogin && _id.UsesLoginModel)
@@ -439,6 +452,7 @@ public sealed class SgEngine : IDisposable
         ["phoneCheckMs"] = Math.Round(_captureMsEma, 0),
         ["phoneWorkerThreads"] = PhoneWorkerThreads,
         ["accelerator"] = Accelerator,
+        ["faceAccelerator"] = _id.Device,
         ["pcThreads"] = Environment.ProcessorCount,
         ["inferMs"] = Math.Round(_statInferMsEma, 0),
         ["streakOn"] = CurrentStreakOn,
@@ -475,7 +489,7 @@ public sealed class SgEngine : IDisposable
     public void ResetPrimary() => _tracker.Reset();
 
     /// <summary>Phone check on this thread (CLI / parity): one result per frame.</summary>
-    private CaptureResult RunCaptureNow(Mat frameBgr, List<YuNetFace> faces, ScoredBox? primaryFace, double mono)
+    private CaptureResult RunCaptureNow(Mat frameBgr, List<SgFace> faces, ScoredBox? primaryFace, double mono)
     {
         if (!ShouldRunCapture(frameBgr, mono))
         {
@@ -505,7 +519,7 @@ public sealed class SgEngine : IDisposable
     /// Background phone check: picks up a finished result (fresh) and starts the next run on the newest frame
     /// once the CPU rest is over. Between results the last phone result is shown (not counted again).
     /// </summary>
-    private (CaptureResult Det, bool Fresh, Mat? Analysed) NextCaptureAsync(Mat frameBgr, List<YuNetFace> faces, ScoredBox? primaryFace, double mono)
+    private (CaptureResult Det, bool Fresh, Mat? Analysed) NextCaptureAsync(Mat frameBgr, List<SgFace> faces, ScoredBox? primaryFace, double mono)
     {
         var det = _lastDet ?? new CaptureResult { ImgSz = _capture.Stage1ImgSz };
         var fresh = false;

@@ -21,7 +21,10 @@ type ReleaseHandler struct {
 	svc *services.LocalReleaseService
 
 	// Per-IP soft rate limit for downloads (abuse prevention; no login required).
-	limiters sync.Map // string → *rate.Limiter
+	// Entries idle for limiterIdle are dropped so a public endpoint cannot grow it forever.
+	limMu      sync.Mutex
+	limiters   map[string]*ipLimiter
+	limSweptAt time.Time
 
 	// Global concurrent body downloads (fleet stampede admission).
 	downloadSlots chan struct{}
@@ -45,17 +48,40 @@ func NewReleaseHandler(svc *services.LocalReleaseService, maxConcurrent, retryAf
 	}
 }
 
+type ipLimiter struct {
+	lim      *rate.Limiter
+	lastSeen time.Time
+}
+
+// limiterIdle: an IP not seen for this long is forgotten (its bucket is full again anyway).
+const limiterIdle = 10 * time.Minute
+
 func (h *ReleaseHandler) limiterFor(ip string) *rate.Limiter {
 	if ip == "" {
 		ip = "unknown"
 	}
-	if v, ok := h.limiters.Load(ip); ok {
-		return v.(*rate.Limiter)
+	now := time.Now()
+	h.limMu.Lock()
+	defer h.limMu.Unlock()
+	if h.limiters == nil {
+		h.limiters = make(map[string]*ipLimiter)
 	}
-	// ~30 downloads/minute with a burst of 5 — enough for real users, harsh on scrapers.
-	lim := rate.NewLimiter(rate.Every(2*time.Second), 5)
-	actual, _ := h.limiters.LoadOrStore(ip, lim)
-	return actual.(*rate.Limiter)
+	if now.Sub(h.limSweptAt) >= time.Minute {
+		h.limSweptAt = now
+		for k, v := range h.limiters {
+			if now.Sub(v.lastSeen) > limiterIdle {
+				delete(h.limiters, k)
+			}
+		}
+	}
+	e, ok := h.limiters[ip]
+	if !ok {
+		// ~30 downloads/minute with a burst of 5 — enough for real users, harsh on scrapers.
+		e = &ipLimiter{lim: rate.NewLimiter(rate.Every(2*time.Second), 5)}
+		h.limiters[ip] = e
+	}
+	e.lastSeen = now
+	return e.lim
 }
 
 // ListReleases — GET /api/v1/releases (public).

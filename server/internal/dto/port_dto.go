@@ -28,6 +28,9 @@ type SyncPortsRequest struct {
 
 type SyncPortsResponse struct {
 	Accepted int `json:"accepted"`
+	// Action is "wipe_local" when this PC was removed from the web (same contract as
+	// the other sync endpoints: the batch above is already stored).
+	Action string `json:"action,omitempty"`
 }
 
 // ── Admin reads (JWT) ───────────────────────────────────────────────────────

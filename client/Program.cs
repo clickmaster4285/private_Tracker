@@ -101,6 +101,14 @@ if (args.Contains("--screenguard-identity"))
     EnvLoader.Load();
     Environment.Exit(client.Services.ScreenGuard.ScreenGuardCli.RunIdentity(args));
 }
+if (args.Contains("--accel-probe"))
+{
+    Environment.Exit(client.Services.ScreenGuard.ScreenGuardCli.RunAccelProbe(args));
+}
+if (args.Contains("--screenguard-facebench"))
+{
+    Environment.Exit(client.Services.ScreenGuard.ScreenGuardCli.RunFaceBench(args));
+}
 if (args.Contains("--screenguard-analyze"))
 {
     EnvLoader.Load();

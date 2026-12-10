@@ -25,14 +25,14 @@ source "$PROJECT_DIR/APP_IDENTIFIERS"
 : "${WINDOWS_DLP_PIPE_NAME:=${APP_MUTEX}.Dlp}"
 : "${WINDOWS_SERVICE_MAINT_TASK:=${APP_MUTEX}SvcMaint}"
 
-# ─── Bake DLP / control knobs from client/.env (fallback .env.example → hard default)
+# ─── Bake DLP / control knobs from client/.env (missing key → hard default)
 # These become Inno #defines and are written into %ProgramData%\...\service.env
 # on every install/upgrade (upsert), so lab .env CONTROL_POLL=60 ships in the installer.
 env_get() {
   local key="$1"
   local fallback="$2"
   local file val
-  for file in "$PROJECT_DIR/.env" "$PROJECT_DIR/.env.example"; do
+  for file in "$PROJECT_DIR/.env"; do
     if [ -f "$file" ]; then
       val=$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//;s/^'\''//;s/'\''$//')
       if [ -n "${val:-}" ]; then

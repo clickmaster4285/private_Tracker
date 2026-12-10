@@ -98,8 +98,19 @@ func (w *RetentionWorker) runSweep(ctx context.Context) {
 		log.Printf("[retention] Error purging expired app_sessions: %v", err)
 	}
 
-	if deletedItems > 0 || deletedSessions > 0 {
-		log.Printf("[retention] Retention sweep completed in %v: purged %d app_items, %d app_sessions (cutoff: %s)",
-			time.Since(startTime), deletedItems, deletedSessions, cutoff.Format(time.RFC3339))
+	// 3. Purge web-login refresh tokens that expired over a week ago (a used or expired
+	//    token can never be accepted again; nothing references these rows).
+	tokensTag, err := w.pool.Exec(ctx,
+		`DELETE FROM refresh_tokens WHERE expires_at < $1`, time.Now().AddDate(0, 0, -7))
+	var deletedTokens int64
+	if err == nil {
+		deletedTokens = tokensTag.RowsAffected()
+	} else {
+		log.Printf("[retention] Error purging expired refresh_tokens: %v", err)
+	}
+
+	if deletedItems > 0 || deletedSessions > 0 || deletedTokens > 0 {
+		log.Printf("[retention] Retention sweep completed in %v: purged %d app_items, %d app_sessions, %d expired refresh tokens (cutoff: %s)",
+			time.Since(startTime), deletedItems, deletedSessions, deletedTokens, cutoff.Format(time.RFC3339))
 	}
 }

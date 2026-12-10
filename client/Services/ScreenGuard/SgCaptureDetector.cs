@@ -387,7 +387,7 @@ public sealed class SgCaptureDetector : IDisposable
     /// <param name="primaryFace">Box of the tracked primary face (P01), picks whose wrists the zoom looks at.</param>
     /// <param name="watchEnabled">Watch alerts on: forearm rescue + wrist zoom run (Python watch_alerts_enabled).</param>
     /// <param name="needPoseOverlay">Pose is drawn on the overlay, so it always runs (Python need_pose_overlay).</param>
-    public CaptureResult DetectAndClassify(Mat frame, IReadOnlyList<YuNetFace> yunetFaces, ScoredBox? primaryFace = null,
+    public CaptureResult DetectAndClassify(Mat frame, IReadOnlyList<SgFace> yunetFaces, ScoredBox? primaryFace = null,
         bool watchEnabled = true, bool needPoseOverlay = true)
     {
         int h = frame.Rows, w = frame.Cols;

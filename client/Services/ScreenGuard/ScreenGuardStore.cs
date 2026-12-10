@@ -185,6 +185,7 @@ public sealed class ScreenGuardModelDownloader
         var wanted = Required.ToList();
 
         Dictionary<string, long>? manifest = null;
+        var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrEmpty(baseUrl))
         {
             try
@@ -198,7 +199,12 @@ public sealed class ScreenGuardModelDownloader
                     using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                     manifest = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
                     foreach (var m in doc.RootElement.GetProperty("models").EnumerateArray())
-                        manifest[m.GetProperty("name").GetString() ?? ""] = m.GetProperty("size").GetInt64();
+                    {
+                        var mName = m.GetProperty("name").GetString() ?? "";
+                        manifest[mName] = m.GetProperty("size").GetInt64();
+                        if (m.TryGetProperty("sha256", out var h) && h.ValueKind == JsonValueKind.String)
+                            hashes[mName] = h.GetString() ?? "";
+                    }
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -212,6 +218,13 @@ public sealed class ScreenGuardModelDownloader
             var dest = Path.Combine(ScreenGuardPaths.ModelsDir, name);
             var have = File.Exists(dest) ? new FileInfo(dest).Length : -1;
             var needs = have <= 0 || (manifest is not null && manifest.TryGetValue(name, out var size) && size != have);
+            // Same size but different content (damaged download): checked once per run against the server hash.
+            if (!needs && hashes.TryGetValue(name, out var sha) &&
+                !await Task.Run(() => client.Services.FaceVerify.ModelIntegrity.Matches(dest, sha), ct).ConfigureAwait(false))
+            {
+                _logger.LogWarning("ScreenGuard: model {Name} is damaged (checksum differs) — downloading it again", name);
+                needs = true;
+            }
             if (!needs) continue;
             if (manifest is null || !manifest.ContainsKey(name))
             {
@@ -238,12 +251,17 @@ public sealed class ScreenGuardModelDownloader
             ClientIdentityHeaders.Apply(req);
             using var resp = await DownloadHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
+            var expected = client.Services.FaceVerify.ModelIntegrity.ExpectedFrom(resp);
             await using (var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
             await using (var dst = File.Create(tmp))
             {
                 await src.CopyToAsync(dst, 81920, ct).ConfigureAwait(false);
             }
+            if (!client.Services.FaceVerify.ModelIntegrity.Matches(tmp, expected))
+                throw new InvalidDataException($"ScreenGuard model {name}: download damaged (checksum differs from the server)");
+            client.Services.FaceVerify.ModelIntegrity.Forget(tmp);
             File.Move(tmp, dest, overwrite: true);
+            client.Services.FaceVerify.ModelIntegrity.Forget(dest);
             Downloaded++;
         }
         finally

@@ -90,6 +90,22 @@ internal static class RemoteUninstall
         note("all policies cleared");
     }
 
+    /// <summary>
+    /// Removal code typed on the PC (pipe AuthorizeTeardown / ApplyTeardownGate → NamedPipeHost).
+    /// Runs the SAME full step list as the web "Remove tracker" and admin uninstall — the pipe path
+    /// used to keep its own shorter copy and skipped network lockdown (left "block all outgoing" on),
+    /// WDAC, ports, Face Gate, the guard task, admin protection, auto sign-in and browser keys.
+    /// The caller has already written teardown.ok.
+    /// </summary>
+    internal static void ClearForAuthorizedTeardown(ILogger log, string purpose)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Active = true; // workers stop re-applying while the policies are cleared
+        void Note(string msg) => log.LogWarning("Teardown ({Purpose}): {Msg}", purpose, msg);
+        ClearPolicies(log, Note, includeWallpaper: true);
+        Note("all policies cleared");
+    }
+
     private static (Action<string> Note, string LogPath) Begin(DlpConfig cfg, ILogger log, string first, string purpose)
     {
         Active = true;

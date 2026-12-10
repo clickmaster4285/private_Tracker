@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alpha-ai-tracker/server/internal/filehash"
 	"github.com/alpha-ai-tracker/server/internal/models"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/services"
@@ -508,16 +510,16 @@ func (h *FaceHandler) ModelManifest(c echo.Context) error {
 	detReady := h.resolveBuffaloDetPackage() != ""
 	recReady := h.resolveBuffaloRecPackage() != ""
 	return c.JSON(http.StatusOK, map[string]any{
-		"models":               list,
-		"preprocessVersion":    "face-preprocess-v2-buffalo-l",
-		"packagesAvailable":    detReady && recReady,
-		"buffaloDetAvailable":  detReady,
-		"buffaloRecAvailable":  recReady,
-		"licenseGatePending":   !recReady,
-		"buffaloDetPackageId":  "buffalo-l-det",
-		"buffaloRecPackageId":  "buffalo-l-rec",
-		"modelId":              "buffalo-l-w600k-r50",
-		"modelsDir":            h.modelsDir,
+		"models":              list,
+		"preprocessVersion":   "face-preprocess-v2-buffalo-l",
+		"packagesAvailable":   detReady && recReady,
+		"buffaloDetAvailable": detReady,
+		"buffaloRecAvailable": recReady,
+		"licenseGatePending":  !recReady,
+		"buffaloDetPackageId": "buffalo-l-det",
+		"buffaloRecPackageId": "buffalo-l-rec",
+		"modelId":             "buffalo-l-w600k-r50",
+		"modelsDir":           h.modelsDir,
 	})
 }
 
@@ -553,6 +555,9 @@ func (h *FaceHandler) DownloadModelPackage(c echo.Context) error {
 	}
 	c.Response().Header().Set(echo.HeaderContentType, "application/octet-stream")
 	c.Response().Header().Set(echo.HeaderContentDisposition, `attachment; filename="`+filename+`"`)
+	if sum := filehash.SHA256(path); sum != "" {
+		c.Response().Header().Set(filehash.Header, sum)
+	}
 	http.ServeContent(c.Response(), c.Request(), st.Name(), st.ModTime(), f)
 	return nil
 }
@@ -746,12 +751,12 @@ func (h *FaceHandler) GetMyEmbeddings(c echo.Context) error {
 		})
 	}
 	return c.JSON(http.StatusOK, map[string]any{
-		"profile":            profile,
-		"embeddings":         templates,
-		"status":             profile.Status,
-		"preprocessVersion":  profile.PreprocessVersion,
-		"normalization":      "l2",
-		"packagesAvailable":  h.resolveBuffaloDetPackage() != "" && h.resolveBuffaloRecPackage() != "",
+		"profile":           profile,
+		"embeddings":        templates,
+		"status":            profile.Status,
+		"preprocessVersion": profile.PreprocessVersion,
+		"normalization":     "l2",
+		"packagesAvailable": h.resolveBuffaloDetPackage() != "" && h.resolveBuffaloRecPackage() != "",
 	})
 }
 
@@ -780,5 +785,6 @@ func (h *FaceHandler) authorizeWorker(c echo.Context) bool {
 		return false
 	}
 	got := strings.TrimSpace(c.Request().Header.Get("X-Face-Worker-Key"))
-	return got != "" && got == h.workerAPIKey
+	// Constant-time, like the camera-worker / install / CIIS keys.
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(h.workerAPIKey)) == 1
 }

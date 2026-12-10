@@ -14,6 +14,9 @@ public sealed class FaceModelDownloader
         CancellationToken ct)
     {
         FacePaths.EnsureDirectories();
+        // A cached copy whose content differs from the server's (damaged download) is deleted here.
+        await api.VerifyCachedPackageAsync(FaceApiClient.PackageBuffaloDet, FacePaths.DetPath, ct);
+        await api.VerifyCachedPackageAsync(FaceApiClient.PackageBuffaloRec, FacePaths.RecPath, ct);
 
         var needDet = !File.Exists(FacePaths.DetPath) || new FileInfo(FacePaths.DetPath).Length < 100_000;
         var needRec = !(File.Exists(FacePaths.RecPath) && new FileInfo(FacePaths.RecPath).Length > 1_000_000);

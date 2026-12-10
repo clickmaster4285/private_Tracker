@@ -39,11 +39,10 @@ deps:
 	go mod tidy
 	go mod download
 
-# Create a .env from example if it doesn't exist
+# The server reads server/.env (there is no template file).
 setup-env:
 	@if [ ! -f .env ]; then \
-		cp .env.example .env; \
-		echo "Created .env from .env.example — edit it with your settings"; \
+		echo "server/.env is missing — create it with your settings"; exit 1; \
 	fi
 
 # Quick start

@@ -171,7 +171,9 @@ func (s *CameraAttendanceService) MediaDir() string { return s.cfg.MediaDir }
 // The day shift window is the calendar day; a night shift's window is centred on the shift.
 func (s *CameraAttendanceService) currentWindow(ctx context.Context, employeeID string, at time.Time) (
 	sched *repository.ScheduleRecord, workDate, start, end time.Time, err error) {
-	sched, err = s.ta.GetScheduleForEmployee(ctx, employeeID)
+	// Same schedule source as attendance and /schedules/me: an employee who holds only
+	// extra / replacement shifts (no main shift) still gets a window instead of no_shift.
+	sched, err = (&TimeAttendanceService{repo: s.ta}).loadSchedule(ctx, employeeID)
 	if err != nil {
 		return
 	}

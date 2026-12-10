@@ -751,40 +751,19 @@ public sealed class NamedPipeHost : BackgroundService
             {
                 if (OperatingSystem.IsWindows())
                 {
+                    // AppLocker first (fast), so the CLI's follow-up cleanup can run sc/taskkill...
                     var apps = AppAllowEnforcer.Clear();
                     _logger.LogWarning(
                         "Teardown cleared AppLocker first (changed={Changed}, detail={Detail})",
                         apps.Changed, apps.Detail);
-                    var del = DeleteBlockAclEnforcer.Clear();
-                    _logger.LogWarning(
-                        "Teardown cleared delete-block ACLs (changed={Changed}, detail={Detail})",
-                        del.Changed, del.Detail);
-                    var ft = FileTransferEnforcer.Clear();
-                    _logger.LogWarning(
-                        "Teardown cleared file-transfer browser policies (changed={Changed}, detail={Detail})",
-                        ft.Changed, ft.Detail);
-                    var su = StartupAppEnforcer.Clear();
-                    _logger.LogWarning(
-                        "Teardown restored startup apps (changed={Changed}, detail={Detail})",
-                        su.Changed, su.Detail);
-                    var wp = WallpaperEnforcer.Clear("teardown", _logger);
-                    _logger.LogWarning(
-                        "Teardown restored the desktop wallpaper (changed={Changed}, detail={Detail})",
-                        wp.Changed, wp.Detail);
-                    WallpaperEnforcer.LaunchSessionRefresh(_logger);
-                    var sg = SessionGuardEnforcer.Clear();
-                    _logger.LogWarning(
-                        "Teardown restored Switch user (changed={Changed}, detail={Detail})",
-                        sg.Changed, sg.Detail);
-                    var lh = LogonHoursEnforcer.RestoreAll();
-                    _logger.LogWarning(
-                        "Teardown restored Windows logon hours (changed={Changed}, detail={Detail})",
-                        lh.Changed, lh.Detail);
-                    _logger.LogWarning("Teardown restored Defender ({Detail})", DefenderGuard.RestoreBaseline());
-                    ServiceAclHardener.TryApplyOpen(_logger);
+                    // ...then the one shared step list (also used by web "Remove tracker" and admin
+                    // uninstall): network lockdown, WDAC, web block, USB, ports, delete-block, file
+                    // transfer, startup apps, wallpaper, Switch user, logon hours, Face Gate,
+                    // protected admin, Defender, auto sign-in, browser keys, service ACL.
+                    RemoteUninstall.ClearForAuthorizedTeardown(_logger, purpose);
+                    _webBlock.Set(0, Array.Empty<string>(), DomainBlockEnforcer.CurrentGeneration);
                 }
-
-                if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+                else if (OperatingSystem.IsLinux())
                 {
                     var usb = UsbStorEnforcer.Apply(block: false);
                     _logger.LogWarning(

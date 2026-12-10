@@ -982,29 +982,19 @@ public sealed class LinuxAtSpiBrowserReader : IAccessibilityBrowserReader
 
     private static string? Run(string file, string args, int timeoutMs = 3000)
     {
-        try
+        // Same safe runner as the inventory probes: drains stdout/stderr together and time-boxes
+        // both the exit AND the read (reading stdout before waiting could block forever when a
+        // child process kept the pipe open).
+        var output = client.Core.ProcessFilter.RunProbe(new ProcessStartInfo
         {
-            using var proc = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = file,
-                    Arguments = args,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                }
-            };
-            proc.Start();
-            var output = proc.StandardOutput.ReadToEnd().Trim();
-            proc.WaitForExit(timeoutMs);
-            return proc.ExitCode == 0 && output.Length > 0 ? output : null;
-        }
-        catch
-        {
-            return null;
-        }
+            FileName = file,
+            Arguments = args,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        }, timeoutMs, requireExitZero: true)?.Trim();
+        return string.IsNullOrEmpty(output) ? null : output;
     }
 
     private string ReadComm(int pid)

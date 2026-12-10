@@ -18,7 +18,8 @@ public static partial class ProcessFilter
     ///   • kills the process tree on timeout so no orphaned probe lingers.
     /// Returns the stdout text, or null on failure/timeout/empty process.
     /// </summary>
-    public static string? RunProbe(ProcessStartInfo psi, int timeoutMs = 10000)
+    /// <param name="requireExitZero">true → a non-zero exit code also counts as failure (null).</param>
+    public static string? RunProbe(ProcessStartInfo psi, int timeoutMs = 10000, bool requireExitZero = false)
     {
         try
         {
@@ -48,6 +49,7 @@ public static partial class ProcessFilter
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 return null;
             }
+            if (requireExitZero && proc.ExitCode != 0) return null;
             return stdoutTask.Result;
         }
         catch (Exception)

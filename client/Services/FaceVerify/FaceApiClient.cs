@@ -138,6 +138,7 @@ public sealed class FaceApiClient : IDisposable
         {
             using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             resp.EnsureSuccessStatusCode();
+            var expectedSha = ModelIntegrity.ExpectedFrom(resp);
             var total = resp.Content.Headers.ContentLength;
             await using var src = await resp.Content.ReadAsStreamAsync(ct);
             await using var dst = File.Create(tmp);
@@ -154,14 +155,51 @@ public sealed class FaceApiClient : IDisposable
             if (eta.TryReport(read, total, force: true) is { } p1) progress.Report(p1);
             await dst.FlushAsync(ct);
             dst.Close();
+            if (!ModelIntegrity.Matches(tmp, expectedSha))
+                throw new InvalidDataException($"{label} download is damaged (checksum differs from the server) — retrying later");
+            ModelIntegrity.Forget(tmp);
             Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
             DownloadTempFile.Commit(tmp, destPath);
+            ModelIntegrity.Forget(destPath);
         }
         finally
         {
             DownloadTempFile.Cleanup(tmp);
         }
     }
+
+    /// <summary>
+    /// Checks a cached face model against the server's SHA-256 (once per run). A copy that differs is
+    /// deleted (so it downloads again) and false is returned. Offline / old API → true (keep the copy).
+    /// </summary>
+    public async Task<bool> VerifyCachedPackageAsync(string packageId, string path, CancellationToken ct)
+    {
+        if (!File.Exists(path) || ModelIntegrity.AlreadyVerified(path)) return true;
+        string? expected;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Head, $"{_apiBase}/api/v1/face-models/packages/{packageId}");
+            using var resp = await _http.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode) return true;
+            expected = ModelIntegrity.ExpectedFrom(resp);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return true; // offline: keep using the copy we have
+        }
+        if (string.IsNullOrWhiteSpace(expected)) return true;
+        var ok = await Task.Run(() => ModelIntegrity.Matches(path, expected), ct);
+        if (ok) return true;
+        try { File.Delete(path); } catch { /* in use: replaced on a later check */ }
+        return false;
+    }
+
+    /// <summary>Downloads buffalo_l SCRFD detector ONNX (det_10g) from the API into LocalAppData.</summary>
+    public Task DownloadDetPackageAsync(
+        string destPath,
+        IProgress<FaceDownloadProgress> progress,
+        CancellationToken ct) =>
+        DownloadModelPackageAsync(PackageBuffaloDet, destPath, "SCRFD", progress, ct, fileIndex: 0, fileCount: 2);
 
     /// <summary>Downloads buffalo_l recognition ONNX from the API into LocalAppData.</summary>
     public Task DownloadRecPackageAsync(

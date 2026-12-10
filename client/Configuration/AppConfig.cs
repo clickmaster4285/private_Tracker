@@ -255,6 +255,11 @@ public class AppConfig
     /// (<c>ALPHA_SCREENGUARD_ORT_THREADS=auto</c>, the default). A number = exactly that many.
     /// </summary>
     public int ScreenGuardOrtThreads { get; init; }
+    /// <summary>
+    /// SCRFD det_10g input size for ScreenGuard's face check (<c>ALPHA_SCREENGUARD_FACE_DET_SIZE</c>,
+    /// multiple of 32, 160..640). 640 = same as the face lock; smaller is faster on weak CPUs.
+    /// </summary>
+    public int ScreenGuardFaceDetSize { get; init; } = 640;
     /// <summary>No webcam frame for this long (shift ended / camera off) closes the session.</summary>
     public int ScreenGuardSessionIdleSec { get; init; } = 60;
     public int ScreenGuardLocalRetentionDays { get; init; } = 7;
@@ -419,6 +424,9 @@ public class AppConfig
             ScreenGuardOrtThreads = int.TryParse(GetEnv("ALPHA_SCREENGUARD_ORT_THREADS"), out var sgThr) && sgThr > 0
                 ? Math.Clamp(sgThr, 1, 64)
                 : 0, // "auto" / unset → half of the PC's threads
+            ScreenGuardFaceDetSize = int.TryParse(GetEnv("ALPHA_SCREENGUARD_FACE_DET_SIZE"), out var sgDet)
+                ? Math.Clamp(sgDet / 32 * 32, 160, 640)
+                : 640,
             ScreenGuardSessionIdleSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SESSION_IDLE_SEC"), out var sgIdle) ? sgIdle : 60, 10, 3600),
             ScreenGuardLocalRetentionDays = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_LOCAL_RETENTION_DAYS"), out var sgRet) ? sgRet : 7, 1, 365),
             ScreenGuardSyncPollSec = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_SYNC_POLL_SEC"), out var sgPoll) ? sgPoll : 15, 5, 300),

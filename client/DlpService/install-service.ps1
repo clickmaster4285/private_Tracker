@@ -112,7 +112,7 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 Copy-Item -Path (Join-Path $Source "*") -Destination $InstallDir -Recurse -Force
 
 $serviceEnvPath = Join-Path $DataDir "service.env"
-# Defaults match .env.example; override from client/.env when present (lab / config.enc source).
+# Code defaults; override from client/.env when present (lab / config.enc source).
 $clientEnvPath = Join-Path (Split-Path $ScriptDir -Parent) ".env"
 function Read-EnvKey([string]$Path, [string]$Key, [string]$Fallback) {
     if (-not (Test-Path $Path)) { return $Fallback }

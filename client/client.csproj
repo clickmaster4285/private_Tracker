@@ -97,7 +97,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include=".env.example" CopyToOutputDirectory="Never" />
     <None Include="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
     <None Remove="Platform/Linux/alpha_atspi.py" />
   </ItemGroup>

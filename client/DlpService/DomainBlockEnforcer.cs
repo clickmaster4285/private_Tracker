@@ -1023,7 +1023,8 @@ internal static class DomainBlockEnforcer
             {
                 StartInfo = new ProcessStartInfo
                 {
-                    FileName = "netsh",
+                    // Full path: a bare "netsh" is resolved through PATH / the working folder.
+                    FileName = Path.Combine(Environment.SystemDirectory, "netsh.exe"),
                     Arguments = args,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -1032,10 +1033,16 @@ internal static class DomainBlockEnforcer
                 },
             };
             p.Start();
-            var stdout = p.StandardOutput.ReadToEnd();
-            var stderr = p.StandardError.ReadToEnd();
-            p.WaitForExit(15_000);
-            return (p.ExitCode == 0, stdout + stderr);
+            // Read both streams at the same time and time-box the whole call: reading stdout to
+            // the end before stderr (and before waiting) could block forever.
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(120_000) || !Task.WaitAll(new Task[] { stdoutTask, stderrTask }, 10_000))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                return (false, "netsh timed out: " + args);
+            }
+            return (p.ExitCode == 0, stdoutTask.Result + stderrTask.Result);
         }
         catch (Exception ex)
         {

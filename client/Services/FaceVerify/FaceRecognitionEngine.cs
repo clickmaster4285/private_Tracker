@@ -25,17 +25,6 @@ public sealed class FaceMatchResult
 /// </summary>
 public sealed class FaceRecognitionEngine : IDisposable
 {
-    private static readonly Point2f[] ArcFace5 =
-    {
-        new(38.2946f, 51.6963f),
-        new(73.5318f, 51.5014f),
-        new(56.0252f, 71.7366f),
-        new(41.5493f, 92.3655f),
-        new(70.7299f, 92.2041f),
-    };
-
-    private static readonly int[] FeatStrides = { 8, 16, 32 };
-    private const int NumAnchors = 2;
     private const int DetInput = 640;
     private const float DetThresh = 0.5f;
     /// <summary>Lower SCRFD score when frame mean luminance is dim.</summary>
@@ -56,13 +45,9 @@ public sealed class FaceRecognitionEngine : IDisposable
     private VideoCapture? _cam;
     private WebcamSharedMemoryReader? _shmReader;
     private bool _useSharedMemory;
-    private InferenceSession? _det;
-    private InferenceSession? _rec;
-    private string _detInput = "input.1";
-    private string _recInput = "input.1";
-    private string[] _detOutputs = Array.Empty<string>();
-    private bool _useKps = true;
-    private readonly Dictionary<(int, int, int), float[,]> _centerCache = new();
+    // Shared with ScreenGuard (BuffaloFace.cs): one SCRFD decoder, one ArcFace embedder.
+    private ScrfdDetector? _det;
+    private ArcFaceRecognizer? _rec;
     private readonly List<(string? PoseId, float[] Vector)> _templates = new();
     /// <summary>EmployeeId of each entry in <see cref="_templates"/> (face gate identifies 1:N).</summary>
     private readonly List<string> _templateOwners = new();
@@ -226,8 +211,8 @@ public sealed class FaceRecognitionEngine : IDisposable
         if (!File.Exists(FacePaths.RecPath))
             throw new FileNotFoundException("buffalo_l w600k_r50 missing", FacePaths.RecPath);
 
-        // Face models stay on the CPU provider. The runtime is the DirectML build (the phone worker
-        // uses the NVIDIA card); its onnxruntime.dll needs DirectML.dll beside it (installer ships it).
+        // Face models run on the graphics card through DirectML when one can run them (10x+ faster than
+        // the CPU on Intel Arc), else on the CPU. onnxruntime.dll needs DirectML.dll beside it (installer ships it).
         var probe = OrtNativeBootstrap.ProbeWindowsLoadError();
         if (probe != null)
             throw new InvalidOperationException(probe);
@@ -250,8 +235,10 @@ public sealed class FaceRecognitionEngine : IDisposable
         {
             _det?.Dispose();
             _rec?.Dispose();
-            _det = new InferenceSession(FacePaths.DetPath, opts);
-            _rec = new InferenceSession(FacePaths.RecPath, opts);
+            // Graphics card first (DirectML), CPU with `opts` only when no card can run the model.
+            _det = ScrfdDetector.CreateAccelerated(FacePaths.DetPath, opts);
+            _rec = ArcFaceRecognizer.CreateAccelerated(FacePaths.RecPath, opts);
+            Console.Error.WriteLine($"[face] det_10g on {_det.Device}; w600k_r50 on {_rec.Device}");
         }
         catch (TypeInitializationException ex)
         {
@@ -265,11 +252,6 @@ public sealed class FaceRecognitionEngine : IDisposable
             throw new InvalidOperationException(
                 OrtNativeBootstrap.ProbeWindowsLoadError() ?? ex.Message, ex);
         }
-        _detInput = _det!.InputMetadata.Keys.First();
-        _recInput = _rec!.InputMetadata.Keys.First();
-        _detOutputs = _det.OutputMetadata.Keys.ToArray();
-        _useKps = _detOutputs.Length == 9;
-        _centerCache.Clear();
     }
 
     private static string? UnwrapOrtInit(TypeInitializationException ex)
@@ -771,118 +753,18 @@ public sealed class FaceRecognitionEngine : IDisposable
         if (_det == null || bgr.Empty() || bgr.Width < 16 || bgr.Height < 16)
             return list;
 
-        var imgH = bgr.Height;
-        var imgW = bgr.Width;
-        var imRatio = (float)imgH / imgW;
-        const float modelRatio = 1f;
-        int newWidth, newHeight;
-        if (imRatio > modelRatio)
+        foreach (var d in _det.Detect(bgr, detThresh, DetInput, NmsThresh))
         {
-            newHeight = DetInput;
-            newWidth = Math.Max(1, (int)(newHeight / imRatio));
-        }
-        else
-        {
-            newWidth = DetInput;
-            newHeight = Math.Max(1, (int)(newWidth * imRatio));
-        }
-        var detScale = (float)newHeight / imgH;
-
-        using var resized = new Mat();
-        Cv2.Resize(bgr, resized, new OpenCvSharp.Size(newWidth, newHeight));
-        using var detImg = new Mat(DetInput, DetInput, MatType.CV_8UC3, Scalar.All(0));
-        resized.CopyTo(detImg[new Rect(0, 0, newWidth, newHeight)]);
-
-        var tensor = new DenseTensor<float>(new[] { 1, 3, DetInput, DetInput });
-        for (var y = 0; y < DetInput; y++)
-        for (var x = 0; x < DetInput; x++)
-        {
-            var p = detImg.At<Vec3b>(y, x);
-            // InsightFace SCRFD: RGB, (x - 127.5) / 128
-            tensor[0, 0, y, x] = (p.Item2 - 127.5f) / 128f;
-            tensor[0, 1, y, x] = (p.Item1 - 127.5f) / 128f;
-            tensor[0, 2, y, x] = (p.Item0 - 127.5f) / 128f;
-        }
-
-        var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(_detInput, tensor) };
-        using var results = _det.Run(inputs);
-        var outs = results.Select(r => r.AsEnumerable<float>().ToArray()).ToArray();
-
-        var scoresList = new List<float>();
-        var boxesList = new List<float[]>();
-        var kpsList = new List<float[]>();
-
-        for (var idx = 0; idx < FeatStrides.Length; idx++)
-        {
-            var stride = FeatStrides[idx];
-            var scores = outs[idx];
-            var bboxPreds = outs[idx + 3];
-            float[]? kpsPreds = _useKps ? outs[idx + 6] : null;
-
-            var height = DetInput / stride;
-            var width = DetInput / stride;
-            var anchors = GetAnchorCenters(height, width, stride);
-
-            var num = scores.Length;
-            for (var i = 0; i < num; i++)
-            {
-                if (scores[i] < detThresh) continue;
-                var bi = i * 4;
-                var x1 = anchors[i, 0] - bboxPreds[bi] * stride;
-                var y1 = anchors[i, 1] - bboxPreds[bi + 1] * stride;
-                var x2 = anchors[i, 0] + bboxPreds[bi + 2] * stride;
-                var y2 = anchors[i, 1] + bboxPreds[bi + 3] * stride;
-                scoresList.Add(scores[i]);
-                boxesList.Add(new[] { x1, y1, x2, y2 });
-                if (kpsPreds != null)
-                {
-                    var ki = i * 10;
-                    var kps = new float[10];
-                    for (var k = 0; k < 5; k++)
-                    {
-                        kps[k * 2] = anchors[i, 0] + kpsPreds[ki + k * 2] * stride;
-                        kps[k * 2 + 1] = anchors[i, 1] + kpsPreds[ki + k * 2 + 1] * stride;
-                    }
-                    kpsList.Add(kps);
-                }
-            }
-        }
-
-        if (scoresList.Count == 0)
-            return list;
-
-        var order = Enumerable.Range(0, scoresList.Count).OrderByDescending(i => scoresList[i]).ToArray();
-        var dets = new List<float[]>();
-        var kpsOrdered = new List<float[]>();
-        foreach (var i in order)
-        {
-            var b = boxesList[i];
-            dets.Add(new[] { b[0], b[1], b[2], b[3], scoresList[i] });
-            if (kpsList.Count > i)
-                kpsOrdered.Add(kpsList[i]);
-        }
-
-        var keep = Nms(dets, NmsThresh);
-        foreach (var i in keep)
-        {
-            var d = dets[i];
-            var x1 = d[0] / detScale;
-            var y1 = d[1] / detScale;
-            var x2 = d[2] / detScale;
-            var y2 = d[3] / detScale;
-            var w = Math.Max(0f, x2 - x1);
-            var h = Math.Max(0f, y2 - y1);
+            var x1 = d.X1;
+            var y1 = d.Y1;
+            var w = Math.Max(0f, d.X2 - x1);
+            var h = Math.Max(0f, d.Y2 - y1);
             if (Math.Max(w, h) < MinFacePx) continue;
 
             Point2f le, re, nt, lm, rm;
-            if (i < kpsOrdered.Count)
+            if (d.HasKps)
             {
-                var k = kpsOrdered[i];
-                le = new Point2f(k[0] / detScale, k[1] / detScale);
-                re = new Point2f(k[2] / detScale, k[3] / detScale);
-                nt = new Point2f(k[4] / detScale, k[5] / detScale);
-                lm = new Point2f(k[6] / detScale, k[7] / detScale);
-                rm = new Point2f(k[8] / detScale, k[9] / detScale);
+                le = d.Kps[0]; re = d.Kps[1]; nt = d.Kps[2]; lm = d.Kps[3]; rm = d.Kps[4];
             }
             else
             {
@@ -899,101 +781,17 @@ public sealed class FaceRecognitionEngine : IDisposable
             {
                 X = x1, Y = y1, W = w, H = h,
                 Le = le, Re = re, Nt = nt, Lm = lm, Rm = rm,
-                Score = d[4],
+                Score = d.Score,
             });
         }
 
         return list;
     }
 
-    private float[,] GetAnchorCenters(int height, int width, int stride)
-    {
-        var key = (height, width, stride);
-        if (_centerCache.TryGetValue(key, out var cached))
-            return cached;
+    private static Mat? AlignFace112(Mat bgr, ScrfdFace face) =>
+        ArcFaceRecognizer.Align112(bgr, new[] { face.Le, face.Re, face.Nt, face.Lm, face.Rm });
 
-        var n = height * width * NumAnchors;
-        var centers = new float[n, 2];
-        var idx = 0;
-        for (var y = 0; y < height; y++)
-        for (var x = 0; x < width; x++)
-        for (var a = 0; a < NumAnchors; a++)
-        {
-            centers[idx, 0] = x * stride;
-            centers[idx, 1] = y * stride;
-            idx++;
-        }
-        _centerCache[key] = centers;
-        return centers;
-    }
-
-    private static List<int> Nms(List<float[]> dets, float thresh)
-    {
-        var keep = new List<int>();
-        var order = Enumerable.Range(0, dets.Count).OrderByDescending(i => dets[i][4]).ToList();
-        var areas = dets.Select(d => (d[2] - d[0] + 1) * (d[3] - d[1] + 1)).ToArray();
-        while (order.Count > 0)
-        {
-            var i = order[0];
-            keep.Add(i);
-            var next = new List<int>();
-            for (var j = 1; j < order.Count; j++)
-            {
-                var k = order[j];
-                var xx1 = Math.Max(dets[i][0], dets[k][0]);
-                var yy1 = Math.Max(dets[i][1], dets[k][1]);
-                var xx2 = Math.Min(dets[i][2], dets[k][2]);
-                var yy2 = Math.Min(dets[i][3], dets[k][3]);
-                var w = Math.Max(0f, xx2 - xx1 + 1);
-                var h = Math.Max(0f, yy2 - yy1 + 1);
-                var inter = w * h;
-                var ovr = inter / (areas[i] + areas[k] - inter);
-                if (ovr <= thresh)
-                    next.Add(k);
-            }
-            order = next;
-        }
-        return keep;
-    }
-
-    private static Mat? AlignFace112(Mat bgr, ScrfdFace face)
-    {
-        var src = new[] { face.Le, face.Re, face.Nt, face.Lm, face.Rm };
-        using var inliers = new Mat();
-        using var m = Cv2.EstimateAffinePartial2D(
-            InputArray.Create(src),
-            InputArray.Create(ArcFace5),
-            inliers,
-            RobustEstimationAlgorithms.LMEDS);
-        if (m == null || m.Empty())
-            return null;
-        var outMat = new Mat();
-        Cv2.WarpAffine(bgr, outMat, m, new OpenCvSharp.Size(112, 112), InterpolationFlags.Linear,
-            BorderTypes.Constant, Scalar.All(0));
-        return outMat;
-    }
-
-    private float[]? Embed(Mat faceBgr112)
-    {
-        if (_rec == null) return null;
-        using var rgb = new Mat();
-        Cv2.CvtColor(faceBgr112, rgb, ColorConversionCodes.BGR2RGB);
-        var tensor = new DenseTensor<float>(new[] { 1, 3, 112, 112 });
-        for (var y = 0; y < 112; y++)
-        for (var x = 0; x < 112; x++)
-        {
-            var p = rgb.At<Vec3b>(y, x);
-            // InsightFace ArcFace: (x - 127.5) / 127.5
-            tensor[0, 0, y, x] = (p.Item0 - 127.5f) / 127.5f;
-            tensor[0, 1, y, x] = (p.Item1 - 127.5f) / 127.5f;
-            tensor[0, 2, y, x] = (p.Item2 - 127.5f) / 127.5f;
-        }
-
-        var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(_recInput, tensor) };
-        using var results = _rec.Run(inputs);
-        var output = results.First().AsEnumerable<float>().ToArray();
-        return L2Normalize(output);
-    }
+    private float[]? Embed(Mat faceBgr112) => _rec?.Embed(faceBgr112);
 
     private static float[] L2Normalize(float[] v)
     {

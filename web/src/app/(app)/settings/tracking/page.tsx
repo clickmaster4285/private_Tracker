@@ -202,6 +202,7 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
  */
 const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
   usbBlock: ['dlpEnabled'],
+  fileTransferBlock: ['dlpEnabled'], // keep in step with server RuntimeDependsOn
   downloadBlock: ['dlpEnabled'],
   uploadBlock: ['dlpEnabled'],
   networkLockdown: ['dlpEnabled'],

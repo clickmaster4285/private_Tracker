@@ -41,6 +41,9 @@ func (h *PortHandler) SyncPorts(c echo.Context) error {
 		log.Printf("[ports] SyncPorts error: %v", err)
 		return c.JSON(http.StatusInternalServerError, dto.APIError{Code: http.StatusInternalServerError, Message: "Failed to sync", Detail: err.Error()})
 	}
+	if resp != nil && deviceRemoved(c) {
+		resp.Action = "wipe_local"
+	}
 	return c.JSON(http.StatusOK, resp)
 }
 

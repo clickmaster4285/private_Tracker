@@ -125,6 +125,19 @@ public class ScreenGuardFlowTests
     }
 
     [Fact]
+    public void ModelSet_faces_use_the_face_lock_models_not_yunet_sface()
+    {
+        var set = SgModelSet.FromDir(Path.Combine(Path.GetTempPath(), "sg_names"));
+        Assert.EndsWith("det_10g.onnx", set.FaceDet);
+        Assert.EndsWith("w600k_r50.onnx", set.FaceRec);
+        Assert.DoesNotContain("yunet.onnx", SgModelSet.FileNames);
+        Assert.DoesNotContain("sface_model.onnx", SgModelSet.FileNames);
+        // Old copies are removed from the PC cache.
+        Assert.Contains("yunet.onnx", SgModelSet.StaleFileNames);
+        Assert.Contains("sface_model.onnx", SgModelSet.StaleFileNames);
+    }
+
+    [Fact]
     public void Session_enter_absent_after_grace_then_return()
     {
         var dir = Path.Combine(Path.GetTempPath(), "sg_test_" + Guid.NewGuid().ToString("N"));
