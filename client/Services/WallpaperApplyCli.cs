@@ -89,7 +89,7 @@ public static class WallpaperApplyCli
                     return Finish(sha, active, true, "", 0);
             }
 
-            if (active) WriteStyle(style);
+            WriteStyle(active ? style : "fill"); // removed → Windows default picture, Fill
             var (code, error) = SetWallpaper(decision.Path);
             return Finish(sha, active, code == 0, error, code);
         }
@@ -100,10 +100,11 @@ public static class WallpaperApplyCli
     }
 
     /// <summary>
-    /// What to show. Active: the web picture (Fail when it is not on disk). Removed: only when our
-    /// picture is still on screen (shown path, the account's value or Windows' TranscodedWallpaper copy
-    /// of ours), put back the account's own wallpaper (restored by the service): "" = solid colour, an
-    /// existing picture that is not ours, else the Windows default ("" when there is none).
+    /// What to show. Active: the web picture (Fail when it is not on disk). Removed (picture deleted on
+    /// the web, switched off, or tracker uninstalled): only when our picture is still on screen (shown
+    /// path, the account's value or Windows' TranscodedWallpaper copy of ours), show the Windows default
+    /// wallpaper ("" = solid colour when Windows has none). The account's earlier picture is not put
+    /// back. Anything else on screen (the user changed it) is left alone.
     /// </summary>
     public static ApplyDecision Decide(bool active, string imagePath, bool imageExists, string? shown, string? registry,
         Func<string, bool> fileExists, string? windowsDefault, string wallpaperRoot, string? transcodedPath,
@@ -117,11 +118,6 @@ public static class WallpaperApplyCli
 
         if (!(Ours(shown) || Ours(registry) || transcodedIsOurs))
             return new ApplyDecision(ApplyAction.NoOp, "");
-        if (registry != null)
-        {
-            if (registry.Trim().Length == 0) return new ApplyDecision(ApplyAction.Set, "");
-            if (!Ours(registry) && fileExists(registry)) return new ApplyDecision(ApplyAction.Set, registry);
-        }
         return new ApplyDecision(ApplyAction.Set, windowsDefault ?? "");
     }
 

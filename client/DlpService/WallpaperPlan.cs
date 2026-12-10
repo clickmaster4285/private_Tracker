@@ -340,6 +340,32 @@ internal static class WallpaperPlan
         && string.Equals(m.Name, "Wallpaper", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Once the web picture ends (removed on the web, switched off, or the tracker uninstalled) the
+    /// desktop shows the Windows default wallpaper — not the account's earlier picture or slideshow.
+    /// For the account's own desktop values this returns what to write instead of the recorded prior:
+    /// Control Panel Wallpaper = <paramref name="windowsDefault"/> ("" = solid colour when Windows has
+    /// no default picture), WallpaperStyle Fill, TileWallpaper off, Explorer BackgroundType picture.
+    /// Null for every other value (policy values, JPEG quality …), which keep the normal prior/delete
+    /// restore.
+    /// </summary>
+    internal static (object Value, RegistryValueKind Kind)? DefaultAfterRemoval(MarkerValue m, string? windowsDefault)
+    {
+        if (string.Equals(m.SubKey, DesktopKey, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(m.Name, "Wallpaper", StringComparison.OrdinalIgnoreCase))
+                return (windowsDefault ?? "", RegistryValueKind.String);
+            if (string.Equals(m.Name, "WallpaperStyle", StringComparison.OrdinalIgnoreCase))
+                return ("10", RegistryValueKind.String);
+            if (string.Equals(m.Name, "TileWallpaper", StringComparison.OrdinalIgnoreCase))
+                return ("0", RegistryValueKind.String);
+        }
+        if (string.Equals(m.SubKey, ExplorerWallpapersKey, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(m.Name, "BackgroundType", StringComparison.OrdinalIgnoreCase))
+            return (0, RegistryValueKind.DWord);
+        return null;
+    }
+
+    /// <summary>
     /// The account's own Control Panel wallpaper to put back. When that was Windows' TranscodedWallpaper
     /// copy and the copy now holds OUR picture (its source is in the wallpaper folder), putting it back
     /// would keep showing ours — the Windows default picture is used instead ("" when there is none).

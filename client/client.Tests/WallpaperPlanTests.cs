@@ -300,6 +300,28 @@ public class WallpaperPlanTests
     }
 
     [Fact]
+    public void DefaultAfterRemoval_DesktopGoesToWindowsDefault_PoliciesUseNormalRestore()
+    {
+        const string def = @"C:\Windows\Web\Wallpaper\Windows\img0.jpg";
+        Assert.Equal(((object)def, RegistryValueKind.String),
+            WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.DesktopKey, "Wallpaper"), @"C:\Users\fahad\Pictures\beach.jpg"), def));
+        // No Windows default picture on this PC: solid colour.
+        Assert.Equal(((object)"", RegistryValueKind.String),
+            WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.DesktopKey, "Wallpaper"), null), null));
+        Assert.Equal(((object)"10", RegistryValueKind.String),
+            WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.DesktopKey, "WallpaperStyle"), "2"), def));
+        Assert.Equal(((object)"0", RegistryValueKind.String),
+            WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.DesktopKey, "TileWallpaper"), "1"), def));
+        // An earlier slideshow / Spotlight is not brought back either.
+        Assert.Equal(((object)0, RegistryValueKind.DWord),
+            WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.ExplorerWallpapersKey, "BackgroundType"), "2", "DWord"), def));
+        // Policy values and the rest keep the prior/delete restore.
+        Assert.Null(WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.PolicySystemKey, "Wallpaper"), null), def));
+        Assert.Null(WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.PolicyActiveDesktopKey, "NoChangingWallPaper"), null), def));
+        Assert.Null(WallpaperPlan.DefaultAfterRemoval(Marker(Item(WallpaperPlan.DesktopKey, "JPEGImportQuality"), null), def));
+    }
+
+    [Fact]
     public void LostMarker_RebuiltFromCurrentValues_NeverRestoresOurWallpaper()
     {
         // Every value already holds ours (marker.json lost): the rebuilt priors must not write ours back.

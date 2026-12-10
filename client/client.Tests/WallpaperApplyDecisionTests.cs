@@ -44,17 +44,17 @@ public class WallpaperApplyDecisionTests
     }
 
     [Fact]
-    public void Removed_OursOnScreen_AccountsOwnPictureBack()
+    public void Removed_OursOnScreen_WindowsDefaultNotEarlierPicture()
     {
         var d = Removed(Image, Beach, Image);
         Assert.Equal(WallpaperApplyCli.ApplyAction.Set, d.Action);
-        Assert.Equal(Beach, d.Path);
+        Assert.Equal(Default, d.Path);
         // Shown through Windows' transcoded copy of ours.
-        Assert.Equal(Beach, Removed(Transcoded, Beach, Image).Path);
+        Assert.Equal(Default, Removed(Transcoded, Beach, Image).Path);
     }
 
     [Fact]
-    public void Removed_OwnPictureGone_WindowsDefaultOrNone()
+    public void Removed_NoWindowsDefault_SolidColour()
     {
         Assert.Equal(Default, Removed(Image, Beach, Image, NoneExist).Path);
         var none = Removed(Image, Beach, Image, NoneExist, windowsDefault: null);
@@ -63,11 +63,11 @@ public class WallpaperApplyDecisionTests
     }
 
     [Fact]
-    public void Removed_SolidColour_StaysSolidColour()
+    public void Removed_EarlierSolidColour_WindowsDefault()
     {
         var d = Removed(Image, "", Image);
         Assert.Equal(WallpaperApplyCli.ApplyAction.Set, d.Action);
-        Assert.Equal("", d.Path);
+        Assert.Equal(Default, d.Path);
     }
 
     [Fact]

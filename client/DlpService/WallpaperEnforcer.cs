@@ -788,10 +788,15 @@ internal static class WallpaperEnforcer
         return written;
     }
 
-    /// <summary>Puts back the recorded values that still hold our data; removes empty keys we created.</summary>
+    /// <summary>
+    /// Undoes the values that still hold our data: the account's desktop picture goes to the Windows
+    /// default (<see cref="WallpaperPlan.DefaultAfterRemoval"/>), everything else gets its recorded
+    /// prior back (or is deleted). Removes empty keys we created.
+    /// </summary>
     private static bool RestoreHive(RegistryKey root, HiveEntry entry, string? transcodedPath, string label, List<string> errors)
     {
         var ok = true;
+        var windowsDefault = WindowsDefaultWallpaper();
         foreach (var mv in entry.Items)
         {
             try
@@ -799,7 +804,14 @@ internal static class WallpaperEnforcer
                 using var key = root.OpenSubKey(mv.SubKey, writable: true);
                 if (key is null) continue; // key gone → value gone
                 var current = key.GetValue(mv.Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                switch (WallpaperPlan.PlanRestore(mv, current, Root, transcodedPath))
+                var action = WallpaperPlan.PlanRestore(mv, current, Root, transcodedPath);
+                if (action != WallpaperPlan.RestoreAction.Skip
+                    && WallpaperPlan.DefaultAfterRemoval(mv, windowsDefault) is { } def)
+                {
+                    key.SetValue(mv.Name, def.Value, def.Kind);
+                    continue;
+                }
+                switch (action)
                 {
                     case WallpaperPlan.RestoreAction.DeleteValue:
                         key.DeleteValue(mv.Name, throwOnMissingValue: false);
