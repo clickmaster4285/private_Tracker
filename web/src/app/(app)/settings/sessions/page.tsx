@@ -102,12 +102,14 @@ function SessionsInner() {
   return (
     <div className="w-full animate-fade-in space-y-6">
       <div>
+        {/* Hidden for now (2026-12-11): the General settings page is hidden from the menu.
         <button
           onClick={() => router.push('/settings')}
           className="flex items-center gap-2 text-sm text-primary hover:underline mb-3"
         >
           <ArrowLeft className="w-4 h-4" /> Back to Settings
         </button>
+        */}
         <h2 className="font-display font-bold text-xl text-foreground">Active Sessions</h2>
         <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
           Everyone signed in to this dashboard, one row per browser. Logging a session out ends

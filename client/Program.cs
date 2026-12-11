@@ -761,6 +761,9 @@ if (OperatingSystem.IsWindows())
 // Every blocked browser download attempt → one alert (reads the browsers' own History).
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.Security.DownloadBlockAlertWatcher>();
+// Print Screen / Win+Shift+S / Win+G / Win+Alt+R swallowed (Runtime Policies "Block screenshots & screen recording").
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.Security.ScreenCaptureKeyBlocker>();
 // Sign-in face lock waits for this: tracker signed in, camera running, ScreenGuard models present.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.TrackerReadySignal>();

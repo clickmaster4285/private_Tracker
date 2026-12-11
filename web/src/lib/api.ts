@@ -3431,6 +3431,8 @@ export interface RuntimeSettings {
   screenguardEarbuds: boolean;
   /** PC clock + time zone set from the server (install, then every 15 min). Default on. */
   clockSync: boolean;
+  /** Block screenshots & screen recording on the PCs (Snipping Tool, Game Bar, Print Screen, browser capture). */
+  screenCaptureBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

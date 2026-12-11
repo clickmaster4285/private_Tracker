@@ -195,7 +195,11 @@ internal static class AppProcessGuard
     private static void AddExpandedPaths(SortedSet<string> raw, string path)
     {
         var p = path.Replace('/', '\\').Trim();
-        p = Environment.ExpandEnvironmentVariables(p);
+        // AppLocker macros FIRST: %PROGRAMFILES% is also a real environment variable
+        // (C:\Program Files), so expanding env vars first silently dropped the
+        // Program Files (x86) twin — msedgewebview2 under (x86) was killed although allowed.
+        if (!StartsWithMacro(p, "%PROGRAMFILES%") && !StartsWithMacro(p, "%PROGRAMFILES(X86)%"))
+            p = Environment.ExpandEnvironmentVariables(p);
         var windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var sys = Environment.GetFolderPath(Environment.SpecialFolder.System);
         var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);

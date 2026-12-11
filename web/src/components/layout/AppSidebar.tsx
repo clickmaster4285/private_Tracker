@@ -476,11 +476,12 @@ const navSections: NavSection[] = [
         label: "Settings",
         icon: Settings,
         children: [
-          {
-            label: "General",
-            path: "/settings",
-            module: "settings",
-          },
+          // Hidden for now (2026-12-11): placeholder page — only 2 of its 10 cards open anything.
+          // {
+          //   label: "General",
+          //   path: "/settings",
+          //   module: "settings",
+          // },
           {
             // Self-service profile: visible to every authenticated user. No
             // `module` key means the sidebar's `isItemVisible` skips the
@@ -504,26 +505,27 @@ const navSections: NavSection[] = [
             path: "/settings/sessions",
             module: "settings/sessions",
           },
-          {
-            label: "Notifications",
-            path: "/settings/notifications",
-            module: "settings/notifications",
-          },
-          {
-            label: "Billing",
-            path: "/settings/billing",
-            module: "settings/billing",
-          },
-          {
-            label: "Compliance",
-            path: "/settings/compliance",
-            module: "settings/compliance",
-          },
-          {
-            label: "Security",
-            path: "/settings/security",
-            module: "settings/security",
-          },
+          // Hidden for now (2026-12-11): placeholder pages — nothing on them is saved or applied.
+          // {
+          //   label: "Notifications",
+          //   path: "/settings/notifications",
+          //   module: "settings/notifications",
+          // },
+          // {
+          //   label: "Billing",
+          //   path: "/settings/billing",
+          //   module: "settings/billing",
+          // },
+          // {
+          //   label: "Compliance",
+          //   path: "/settings/compliance",
+          //   module: "settings/compliance",
+          // },
+          // {
+          //   label: "Security",
+          //   path: "/settings/security",
+          //   module: "settings/security",
+          // },
         ],
       },
     ],

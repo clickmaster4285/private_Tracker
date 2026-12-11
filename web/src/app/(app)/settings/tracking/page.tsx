@@ -83,6 +83,13 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
         on: 'A blocked device is switched off on the PC at once and switched off again if anyone turns it back on.',
         off: 'No device is switched off. Devices blocked earlier start working again.',
       },
+      {
+        key: 'screenCaptureBlock',
+        label: 'Block screenshots & screen recording',
+        what: 'Stops the employee from taking screenshots or recording the screen.',
+        on: 'Snipping Tool, Xbox Game Bar and Clipchamp are removed, Print Screen and Win+Shift+S do nothing, Windows and browser screen recording are turned off, and any screen-capture app is closed the moment it starts.',
+        off: 'Screenshots and screen recording work as Windows normally allows. Removed apps are not put back automatically.',
+      },
     ],
   },
   {
@@ -220,6 +227,7 @@ const DEPENDS_ON: Partial<Record<FlagKey, FlagKey[]>> = {
   networkLockdown: ['dlpEnabled'],
   appBlock: ['dlpEnabled'],
   portBlock: ['dlpEnabled'],
+  screenCaptureBlock: ['dlpEnabled'],
   logonHours: ['dlpEnabled'],
   loginReboot: ['dlpEnabled'],
   policyGate: ['dlpEnabled'],

@@ -151,6 +151,9 @@ public static class RuntimeFeatureFlags
     /// <summary>ScreenGuard earbuds / handsfree alerts (web "Detect earbuds / handsfree"). Absent = on.</summary>
     public static bool ScreenGuardEarbuds(AppConfig c) => Current?.ScreenGuardEarbuds ?? true;
 
+    /// <summary>Web "Block screenshots &amp; screen recording". Not published (older server) = off.</summary>
+    public static bool ScreenCaptureBlock() => Current?.ScreenCaptureBlock ?? false;
+
     public static bool LiveStream(AppConfig c) =>
         c.StreamEnabled && (Current?.LiveStream ?? true);
 
@@ -164,5 +167,6 @@ public static class RuntimeFeatureFlags
         public bool PolicyGate { get; set; } = true;
         public bool? ScreenGuardWatch { get; set; }
         public bool? ScreenGuardEarbuds { get; set; }
+        public bool? ScreenCaptureBlock { get; set; }
     }
 }

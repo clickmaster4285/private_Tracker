@@ -36,6 +36,26 @@ internal static class ClientFlagsStore
         }
     }
 
+    /// <summary>
+    /// Re-reads clientFlags from the last applied policy (<c>policy\policy.lkg.json</c>) with THIS build's
+    /// parser. Needed after an update: an older build saved client_flags.json without the switches it
+    /// did not know, and the same policy version is never downloaded again. No stored policy → no change.
+    /// </summary>
+    public static void RebuildFromStoredPolicy(string policyDir)
+    {
+        try
+        {
+            var lkg = Path.Combine(policyDir, "policy.lkg.json");
+            if (!File.Exists(lkg)) return;
+            var flags = PolicyBundleParser.Parse(File.ReadAllText(lkg)).ClientFlags;
+            if (flags is not null) Save(flags);
+        }
+        catch
+        {
+            // Keep what LoadFromDisk read.
+        }
+    }
+
     public static void Save(ClientFlags? flags)
     {
         lock (Gate) _current = flags;
@@ -80,6 +100,8 @@ internal static class ClientFlagsStore
         public bool? ScreenGuardWatch { get; set; }
         public bool? ScreenGuardEarbuds { get; set; }
         public bool? ClockSync { get; set; }
+        // Read by the tracker (ScreenCaptureKeyBlocker): null = not published → keys left alone.
+        public bool? ScreenCaptureBlock { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -103,6 +125,7 @@ internal static class ClientFlagsStore
             ScreenGuardWatch = f.ScreenGuardWatch,
             ScreenGuardEarbuds = f.ScreenGuardEarbuds,
             ClockSync = f.ClockSync,
+            ScreenCaptureBlock = f.ScreenCaptureBlock,
         };
 
         public ClientFlags ToFlags() => new()
@@ -127,6 +150,7 @@ internal static class ClientFlagsStore
             ScreenGuardWatch = ScreenGuardWatch,
             ScreenGuardEarbuds = ScreenGuardEarbuds,
             ClockSync = ClockSync,
+            ScreenCaptureBlock = ScreenCaptureBlock,
         };
     }
 }

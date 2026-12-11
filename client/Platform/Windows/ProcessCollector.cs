@@ -186,34 +186,70 @@ public class ProcessCollector : IActivityCollector
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     /// <summary>
-    /// Get the full command line of a process on Windows via PowerShell.
-    /// Returns null if the process has exited or the query fails.
-    /// Used to detect --type= flags in Chromium/Electron subprocesses.
-    /// Uses PowerShell (always available on modern Windows) instead of WMI
-    /// to avoid a dependency on the System.Management NuGet package.
+    /// Full command line of a process, read in-process with NtQueryInformationProcess
+    /// (ProcessCommandLineInformation, Windows 8.1+). Returns null if the process has exited
+    /// or cannot be opened. Used to detect --type= flags in Chromium/Electron subprocesses.
+    /// No PowerShell: under app lockdown powershell.exe is SYSTEM-only, so the old probe was
+    /// refused (an AppLocker block event) for every process it looked at.
     /// </summary>
     private static string? GetProcessCommandLine(int pid)
     {
+        var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero)
+            return null;
         try
         {
-            var psi = new ProcessStartInfo
+            var size = 4096;
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                FileName = "powershell",
-                Arguments = $"-NoProfile -Command \"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc == null) return null;
-            var output = proc.StandardOutput.ReadToEnd().Trim();
-            proc.WaitForExit(5000);
-            return string.IsNullOrEmpty(output) ? null : output;
+                var buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    var status = NtQueryInformationProcess(h, ProcessCommandLineInformation, buf, size, out var needed);
+                    if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL)
+                    {
+                        size = Math.Max(needed, size * 2);
+                        if (size > 1 << 20) return null;
+                        continue;
+                    }
+                    if (status != 0)
+                        return null;
+                    // UNICODE_STRING { ushort Length; ushort MaximumLength; IntPtr Buffer; }
+                    var len = (ushort)Marshal.ReadInt16(buf);
+                    var ptr = Marshal.ReadIntPtr(buf, IntPtr.Size);
+                    if (len == 0 || ptr == IntPtr.Zero)
+                        return null;
+                    var text = Marshal.PtrToStringUni(ptr, len / 2);
+                    return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            return null;
         }
         catch
         {
             return null;
         }
+        finally
+        {
+            CloseHandle(h);
+        }
     }
+
+    private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const int ProcessCommandLineInformation = 60;
+    private const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
+    private const int STATUS_BUFFER_TOO_SMALL = unchecked((int)0xC0000023);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr process, int infoClass, IntPtr info, int length, out int returnLength);
 }

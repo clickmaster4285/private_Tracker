@@ -634,6 +634,16 @@ begin
     'if ($c -and $c.StartsWith($wp, [StringComparison]::OrdinalIgnoreCase)) { ' +
     'Set-ItemProperty -LiteralPath ($h + ''\Control Panel\Desktop'') -Name Wallpaper -Value $def -ErrorAction SilentlyContinue } }"',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Safety net: the AppLocker rules the service loaded through Windows' MDM channel (what
+  // Windows 11 Pro really enforces) must never outlive the tracker. The service removes them
+  // in --admin-uninstall; this catches a service that was not running. The MDM WMI bridge
+  // only answers LocalSystem, hence the one-shot SYSTEM task.
+  RunSystemCmd('"' + ExpandConstant('{sys}') + '\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "' +
+    'foreach ($c in ''MDM_AppLocker_ApplicationLaunchRestrictions01_EXE03'',''MDM_AppLocker_MSI03'',' +
+    '''MDM_AppLocker_ApplicationLaunchRestrictions01_StoreApps03'',''MDM_AppLocker_Script03'') { ' +
+    'Get-CimInstance -Namespace root\cimv2\mdm\dmmap -ClassName $c -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ParentID -like ''*/ApplicationLaunchRestrictions/AlphaAI'' } | Remove-CimInstance -ErrorAction SilentlyContinue }" >nul 2>&1');
+  Exec('ping', '127.0.0.1 -n 6 -w 1000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill', '/F /IM {#WINDOWS_SERVICE_EXE_NAME}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Removal authorised: the service guard task must not bring the service back.

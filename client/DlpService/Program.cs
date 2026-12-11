@@ -32,6 +32,9 @@ else if (OperatingSystem.IsLinux())
 
 var cfg = DlpConfig.FromEnvironment();
 ClientFlagsStore.LoadFromDisk();
+// After an update the file may have been written by an older build that did not know a newer switch
+// (it would stay unknown until the next publish): rebuild it from the stored, already-applied policy.
+ClientFlagsStore.RebuildFromStoredPolicy(cfg.PolicyDir);
 cfg.ApplyClientFlags(ClientFlagsStore.Current);
 // Web "Remove restrictions" list saved by this service (SYSTEM-owned file only): holds from the
 // first enforce pass after a restart / reboot, even before the server is reachable.
@@ -74,6 +77,7 @@ builder.Services.AddHostedService<SessionSwitchWorker>();
 builder.Services.AddHostedService<LogonHoursWorker>();
 builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
+builder.Services.AddHostedService<ScreenCaptureBlockWorker>(); // no screenshots / screen recording (Runtime Policies, migration 111)
 builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone from the API server (install, then every 15 min)
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();

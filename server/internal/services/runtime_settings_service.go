@@ -78,7 +78,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
 		DownloadBlock: false, UploadBlock: false, PortBlock: true,
-		ScreenGuardWatch: true, ScreenGuardEarbuds: true, ClockSync: true,
+		ScreenGuardWatch: true, ScreenGuardEarbuds: true, ClockSync: true, ScreenCaptureBlock: true,
 	}
 }
 
@@ -107,18 +107,19 @@ func (s *RuntimeSettingsService) Get(ctx context.Context) (*dto.RuntimeSettingsR
 // RuntimeDependsOn: what each runtime switch needs to do anything on the PC. Turning a switch on
 // turns these on too (see Update). Mirrored in web/src/app/(app)/settings/tracking/page.tsx.
 var RuntimeDependsOn = map[string][]string{
-	"usbBlock":          {"dlpEnabled"},
-	"fileTransferBlock": {"dlpEnabled"},
-	"downloadBlock":     {"dlpEnabled"},
-	"uploadBlock":       {"dlpEnabled"},
-	"portBlock":         {"dlpEnabled"},
-	"networkLockdown":   {"dlpEnabled"},
-	"appBlock":          {"dlpEnabled"},
-	"logonHours":        {"dlpEnabled"},
-	"loginReboot":       {"dlpEnabled"},
-	"policyGate":        {"dlpEnabled"},
-	"cameraGate":        {"dlpEnabled"},
-	"screenGuard":       {"webcam"},
+	"usbBlock":           {"dlpEnabled"},
+	"fileTransferBlock":  {"dlpEnabled"},
+	"downloadBlock":      {"dlpEnabled"},
+	"uploadBlock":        {"dlpEnabled"},
+	"portBlock":          {"dlpEnabled"},
+	"networkLockdown":    {"dlpEnabled"},
+	"appBlock":           {"dlpEnabled"},
+	"logonHours":         {"dlpEnabled"},
+	"loginReboot":        {"dlpEnabled"},
+	"policyGate":         {"dlpEnabled"},
+	"cameraGate":         {"dlpEnabled"},
+	"screenCaptureBlock": {"dlpEnabled"},
+	"screenGuard":        {"webcam"},
 	// ScreenGuard v3.1 wearables: the PC's ScreenGuard does the detection.
 	"screenguardWatch":   {"screenGuard"},
 	"screenguardEarbuds": {"screenGuard"},
@@ -212,6 +213,7 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("screenguardWatch", req.ScreenGuardWatch)
 	put("screenguardEarbuds", req.ScreenGuardEarbuds)
 	put("clockSync", req.ClockSync)
+	put("screenCaptureBlock", req.ScreenCaptureBlock)
 
 	cascadeRuntimePatch(patch)
 

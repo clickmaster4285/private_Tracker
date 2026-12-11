@@ -32,6 +32,8 @@ internal static class AppAllowEnforcer
     private const string EveryoneSid = "S-1-1-0";
     /// <summary>BUILTIN\Administrators — remote-management host only (see AdminOnlyBootstrapPaths).</summary>
     internal const string AdministratorsSid = "S-1-5-32-544";
+    private const string LocalServiceSid = "S-1-5-19";
+    private const string NetworkServiceSid = "S-1-5-20";
 
     /// <summary>
     /// Microsoft Store / Appx package family names required for lock screen / Start chrome.
@@ -127,7 +129,8 @@ internal static class AppAllowEnforcer
             if (gen != Interlocked.Read(ref _generation))
                 return new Result(false, false, "stale_generation");
 
-            if (fp == _lastFingerprint && _lastVerifyEnforcing)
+            var mdmCorrupt = AppLockerMdmBridge.PolicyFilesCorrupt();
+            if (fp == _lastFingerprint && _lastVerifyEnforcing && !mdmCorrupt)
                 return new Result(false, true, "unchanged;verify=enforcing");
 
             // Re-apply on verify miss (or first Set). Order matters: AppID restart after a
@@ -141,8 +144,37 @@ internal static class AppAllowEnforcer
 
             var xml = BuildPolicyXml(paths, publishers, appxProducts, systemOnly, fileHashes);
             var apply = SetAppLockerPolicy(xml);
+
+            // Windows 11 Pro ignores the local / GP store (rules visible, nothing refused).
+            // The MDM channel is what the kernel really enforces there — load the same rules
+            // into it. Re-pushed whenever the fingerprint changes (allowlist publish) or the
+            // policy file Windows wrote is missing.
+            // A zero-filled policy file (hard power-off) blocks everything, SYSTEM included:
+            // remove the instances so Windows writes the file again on the push below.
+            var repaired = "";
+            if (mdmCorrupt)
+                repaired = "mdm_repair:" + AppLockerMdmBridge.Remove().Detail + ";";
+            var mdm = AppLockerMdmBridge.Push(xml);
+            mdm = (mdm.Ok, repaired + mdm.Detail);
+            ShellFeaturePolicies.Apply();
+
             if (!apply.Ok)
-                return new Result(false, false, apply.Detail);
+            {
+                // Lab PC .240 after a restart: Set-AppLockerPolicy refused the local copy
+                // ("'*' violates pattern constraint …") while the MDM copy kept blocking. The
+                // local copy does nothing on Windows Pro anyway, so the MDM copy alone counts.
+                var evidence = mdm.Ok ? KernelPolicyEvidence() : null;
+                if (evidence == "mdm")
+                {
+                    var changedMdm = fp != _lastFingerprint || !_lastVerifyEnforcing;
+                    _lastFingerprint = fp;
+                    _policyMaybePresent = true;
+                    _lastVerifyEnforcing = true;
+                    return new Result(changedMdm, true,
+                        "local_" + Truncate(apply.Detail, 160) + ";" + mdm.Detail + ";verify=enforcing kernel=mdm");
+                }
+                return new Result(false, false, apply.Detail + ";" + mdm.Detail);
+            }
 
             // Set-AppLockerPolicy writes the LOCAL policy; a Group Policy refresh is what
             // copies it into the enforced (effective) SrpV2 store. Without this the stored
@@ -190,7 +222,7 @@ internal static class AppAllowEnforcer
             _policyMaybePresent = true;
             _lastVerifyEnforcing = verify.Contains("verify=enforcing", StringComparison.OrdinalIgnoreCase)
                 && !verify.Contains("NOT_ENFORCING", StringComparison.OrdinalIgnoreCase);
-            var detail = apply.Detail + ";" + assert.Detail + ";" + verify;
+            var detail = apply.Detail + ";" + mdm.Detail + ";" + assert.Detail + ";" + verify;
             return new Result(changed, _lastVerifyEnforcing, detail);
         }
     }
@@ -208,6 +240,10 @@ internal static class AppAllowEnforcer
 
             Interlocked.Increment(ref _generation);
 
+            // MDM channel first: on Windows Pro that is the copy that actually blocks.
+            var mdmRemove = AppLockerMdmBridge.Remove();
+            ShellFeaturePolicies.Clear();
+
             // Wipe the local AppLocker store — fingerprint short-circuit left Exe
             // Enforce in AppID memory after protected-uninstall when pipe unlock raced.
             TryDeleteLocalAppLockerStore();
@@ -223,7 +259,7 @@ internal static class AppAllowEnforcer
             _lastFingerprint = "";
             _policyMaybePresent = false;
             _lastVerifyEnforcing = false;
-            return new Result(changed, true, "cleared");
+            return new Result(changed, true, "cleared;" + mdmRemove.Detail);
         }
     }
 
@@ -283,6 +319,24 @@ internal static class AppAllowEnforcer
             @"%SYSTEM32%\SecurityHealthService.exe",
             @"%SYSTEM32%\SecurityHealthSystray.exe",
             @"%SYSTEM32%\wbem\WmiPrvSE.exe",
+            // Windows pieces that start in the employee's session (seen refused on .240 once
+            // the rules were really enforced): file picker, notification reminders, offline
+            // files sync, activation notice, crash reporter, credential prompt.
+            @"%SYSTEM32%\PickerHost.exe",
+            @"%SYSTEM32%\wlrmdr.exe",
+            @"%SYSTEM32%\mobsync.exe",
+            @"%SYSTEM32%\slui.exe",
+            @"%SYSTEM32%\WerFault.exe",
+            @"%SYSTEM32%\CredentialUIBroker.exe",
+            // Windows Security tray host (versioned folder under System32).
+            @"%SYSTEM32%\SecurityHealth\*",
+            // Driver helpers (audio control panels / services such as Realtek RtkAudUService64)
+            // run from the driver store, which only TrustedInstaller / admins can write.
+            @"%SYSTEM32%\DriverStore\FileRepository\*",
+            // Microsoft Edge WebView2 runtime (Widgets, Search, Office, Teams and many apps
+            // render through it). Admin-writable only; it cannot be used as a browser on its own.
+            // Without it the backup killer closed msedgewebview2 over and over on .240.
+            @"%PROGRAMFILES%\Microsoft\EdgeWebView\Application\*",
             // msiexec is LocalSystem-only (LOLBin) — see SystemOnlyBootstrapPaths.
         ];
         foreach (var p in shell)
@@ -423,6 +477,25 @@ internal static class AppAllowEnforcer
         // default-deny. Needed so an administrator can uninstall from Control Panel (the
         // Inno uninstaller re-runs itself from %TEMP% and calls taskkill / schtasks / sc).
         yield return "*";
+    }
+
+    /// <summary>
+    /// Windows itself and its services. Once the rules were really enforced (MDM channel on
+    /// .240) a SYSTEM-only list blocked Defender (DefenderSessionHelper /
+    /// DefenderAIPlatformHost under ProgramData\Microsoft\Windows Defender\Platform), audio
+    /// driver services (ElevocAudioManager, IPF_Helper from the driver store), rundll32 and
+    /// more — 70+ refusals in minutes. LocalSystem may run anything: a standard user cannot
+    /// make SYSTEM start a program, so this opens nothing to employees. LOCAL SERVICE /
+    /// NETWORK SERVICE get the Windows and Program Files folders (admin-writable only).
+    /// </summary>
+    internal static IEnumerable<(string Path, string Sid)> ServiceAccountPaths()
+    {
+        yield return ("*", LocalSystemSid);
+        foreach (var sid in new[] { LocalServiceSid, NetworkServiceSid })
+        {
+            yield return (@"%WINDIR%\*", sid);
+            yield return (@"%PROGRAMFILES%\*", sid);
+        }
     }
 
     private static bool IsBroadMicrosoftPublisher(string publisher)
@@ -569,7 +642,9 @@ internal static class AppAllowEnforcer
         var sb = new StringBuilder();
         // v9: msiexec SYSTEM-only; named product binaries; FileHash; canary fail-closed.
         // v10: Administrators-only WinRM host (wsmprovhost.exe) for remote management.
-        sb.Append("v10;");
+        // v11: MDM channel delivery (Win11 Pro), SYSTEM "*", service accounts, driver store.
+        sb.Append("v11;");
+        foreach (var (p, sid) in ServiceAccountPaths()) sb.Append("V:").Append(sid).Append(':').Append(p).Append(';');
         foreach (var p in AdminOnlyBootstrapPaths()) sb.Append("A:").Append(p).Append(';');
         foreach (var p in paths) sb.Append("P:").Append(p).Append(';');
         foreach (var p in systemOnlyPaths) sb.Append("S:").Append(p).Append(';');
@@ -596,6 +671,8 @@ internal static class AppAllowEnforcer
             exeRules.Add(PathRule(path, LocalSystemSid));
         foreach (var path in AdminOnlyBootstrapPaths())
             exeRules.Add(PathRule(NormalizeAppLockerPath(path), AdministratorsSid));
+        foreach (var (path, sid) in ServiceAccountPaths())
+            exeRules.Add(PathRule(path, sid));
         foreach (var (pub, prod) in publishers)
             exeRules.Add(PublisherRule(pub, prod));
         foreach (var h in fileHashes)
@@ -720,6 +797,8 @@ internal static class AppAllowEnforcer
         {
             LocalSystemSid => "sys ",
             AdministratorsSid => "admins ",
+            LocalServiceSid => "localsvc ",
+            NetworkServiceSid => "netsvc ",
             _ => "",
         };
         return new XElement("FilePathRule",
@@ -819,6 +898,8 @@ internal static class AppAllowEnforcer
             return (false, "policy_write_failed:" + ex.Message);
         }
 
+        RepairLocalGroupPolicyFile();
+
         var ps =
             "$ErrorActionPreference='Stop'; " +
             $"Set-AppLockerPolicy -XmlPolicy '{path.Replace("'", "''")}' -ErrorAction Stop; " +
@@ -838,6 +919,36 @@ internal static class AppAllowEnforcer
         }
 
         return (true, "set_policy_ok");
+    }
+
+    /// <summary>
+    /// The local Group Policy file (<c>System32\GroupPolicy\Machine\Registry.pol</c>) is where
+    /// Set-AppLockerPolicy stores the local copy. A hard power-off right after a write left it
+    /// zero-filled on lab PC .240 (78 KB of zeros): from then on Get/Set-AppLockerPolicy failed
+    /// ("'*' violates pattern constraint …", E_FAIL) and no policy could be set or cleared.
+    /// A valid file starts with the "PReg" signature; anything else is moved aside
+    /// (<c>Registry.pol.corrupt-&lt;time&gt;</c>, nothing deleted) so Windows starts a fresh one.
+    /// </summary>
+    internal static void RepairLocalGroupPolicyFile()
+    {
+        try
+        {
+            var path = Path.Combine(Environment.SystemDirectory, "GroupPolicy", "Machine", "Registry.pol");
+            if (!File.Exists(path) || new FileInfo(path).Length == 0)
+                return;
+            var head = new byte[4];
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                if (fs.Read(head, 0, 4) == 4 && head[0] == (byte)'P' && head[1] == (byte)'R'
+                    && head[2] == (byte)'e' && head[3] == (byte)'g')
+                    return;
+            }
+            File.Move(path, path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+        }
+        catch
+        {
+            // Best-effort: the Set below reports its own failure.
+        }
     }
 
     /// <summary>
@@ -963,13 +1074,37 @@ internal static class AppAllowEnforcer
         if (outp.Contains("verify=enforcing", StringComparison.OrdinalIgnoreCase)
             && !outp.Contains("NOT_ENFORCING", StringComparison.OrdinalIgnoreCase))
         {
+            // Get-AppLockerPolicy / Test-AppLockerPolicy only read the stored policy. On
+            // Windows 11 Pro they said "DeniedByDefault" while nothing was ever refused.
+            // Require what the kernel actually loads: the MDM policy file or a compiled
+            // local cache with rules.
+            var kernel = KernelPolicyEvidence();
+            if (kernel is null)
+                return "verify=NOT_ENFORCING kernel_policy_missing registry=" + reg + " " + Truncate(outp, 100);
             return reg == 1
-                ? "verify=enforcing registry=Enabled " + Truncate(outp, 120)
-                : "verify=enforcing registry_heal_pending=" + reg + " " + Truncate(outp, 120);
+                ? "verify=enforcing kernel=" + kernel + " registry=Enabled " + Truncate(outp, 120)
+                : "verify=enforcing kernel=" + kernel + " registry_heal_pending=" + reg + " " + Truncate(outp, 120);
         }
         if (exit != 0 && !outp.Contains("verify=", StringComparison.OrdinalIgnoreCase))
             return "verify_failed registry=" + reg + " " + Truncate(outp, 160);
         return "verify=NOT_ENFORCING registry=" + reg + " " + Truncate(outp, 160);
+    }
+
+    /// <summary>
+    /// "mdm" / "local" when Windows has really loaded an EXE policy, else null. Polls a few
+    /// seconds: the MDM file / compiled cache appear shortly after the push / gpupdate.
+    /// </summary>
+    private static string? KernelPolicyEvidence()
+    {
+        for (var i = 0; i < 6; i++)
+        {
+            if (AppLockerMdmBridge.PolicyFilePresent())
+                return "mdm";
+            if (AppLockerMdmBridge.LocalExeCacheHasRules())
+                return "local";
+            Thread.Sleep(1000);
+        }
+        return null;
     }
 
     /// <summary>

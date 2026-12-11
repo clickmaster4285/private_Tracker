@@ -69,6 +69,8 @@ internal sealed class ClientFlags
     public bool? ScreenGuardEarbuds { get; init; }
     /// <summary>Runtime Policies "Sync PC clock &amp; time zone" (null = older server → on).</summary>
     public bool? ClockSync { get; init; }
+    /// <summary>Runtime Policies "Block screenshots &amp; screen recording" (null = older server → not blocked).</summary>
+    public bool? ScreenCaptureBlock { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -266,6 +268,7 @@ internal static class PolicyBundleParser
             ScreenGuardWatch = Optional(cf, "screenguardWatch"),
             ScreenGuardEarbuds = Optional(cf, "screenguardEarbuds"),
             ClockSync = Optional(cf, "clockSync"),
+            ScreenCaptureBlock = Optional(cf, "screenCaptureBlock"),
         };
 
         static bool? Optional(JsonElement o, string name) =>

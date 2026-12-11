@@ -29,11 +29,13 @@ type OrgRuntimeSettings struct {
 	PortBlock bool `json:"portBlock"`
 	// ScreenGuard v3.1 wearables (migration 107): alert on a wristwatch / smartwatch and on
 	// earbuds / handsfree. Need ScreenGuard on.
-	ScreenGuardWatch   bool      `json:"screenguardWatch"`
-	ScreenGuardEarbuds bool      `json:"screenguardEarbuds"`
+	ScreenGuardWatch   bool `json:"screenguardWatch"`
+	ScreenGuardEarbuds bool `json:"screenguardEarbuds"`
 	// PC clock + time zone set from the API server (migration 110). Default on.
-	ClockSync bool      `json:"clockSync"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ClockSync bool `json:"clockSync"`
+	// Block screenshots & screen recording on the PCs (migration 111). Default on.
+	ScreenCaptureBlock bool      `json:"screenCaptureBlock"`
+	UpdatedAt          time.Time `json:"updatedAt"`
 	UpdatedBy          *string   `json:"updatedBy,omitempty"`
 }
 
@@ -63,11 +65,13 @@ type ClientFlagsWire struct {
 	ScreenGuardEarbuds *bool `json:"screenguardEarbuds,omitempty"`
 	// nil = a version published before migration 110: omitted, the PC uses its default (on).
 	ClockSync *bool `json:"clockSync,omitempty"`
+	// nil = a version published before migration 111: omitted, the PC leaves screen capture alone.
+	ScreenCaptureBlock *bool `json:"screenCaptureBlock,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	port := s.PortBlock
-	watch, earbuds, clock := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync
+	watch, earbuds, clock, capture := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync, s.ScreenCaptureBlock
 	return ClientFlagsWire{
 		UsbBlock:           s.UsbBlock,
 		FileTransferBlock:  s.DownloadBlock || s.UploadBlock,
@@ -90,5 +94,6 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		ScreenGuardWatch:   &watch,
 		ScreenGuardEarbuds: &earbuds,
 		ClockSync:          &clock,
+		ScreenCaptureBlock: &capture,
 	}
 }

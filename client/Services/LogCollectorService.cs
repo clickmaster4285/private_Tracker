@@ -1728,31 +1728,46 @@ public class LogCollectorService : BackgroundService
         return 0;
     }
 
+    /// <summary>
+    /// First display adapter from the registry (Display class key) — the same Name /
+    /// memory Win32_VideoController reports, without PowerShell (SYSTEM-only under lockdown).
+    /// Basic/remote display drivers are skipped when a real adapter exists.
+    /// </summary>
     private static (string model, long vramMb) GetWindowsGpuInfo()
     {
+        if (!OperatingSystem.IsWindows()) return ("", 0);
         try
         {
-            var psi = new System.Diagnostics.ProcessStartInfo
+            using var cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+            if (cls == null) return ("", 0);
+            (string model, long vramMb) fallback = ("", 0);
+            foreach (var sub in cls.GetSubKeyNames())
             {
-                FileName = "powershell",
-                Arguments = "-NoProfile -NonInteractive -Command \"Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 Name, AdapterRAM | ConvertTo-Json -Compress\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            using var proc = System.Diagnostics.Process.Start(psi);
-            if (proc == null) return ("", 0);
-
-            var output = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(10000);
-
-            using var doc = JsonDocument.Parse(output);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object) return ("", 0);
-
-            var model = doc.RootElement.TryGetProperty("Name", out var n) ? n.GetString() ?? "" : "";
-            var ram = doc.RootElement.TryGetProperty("AdapterRAM", out var r) ? r.GetInt64() : 0;
-            return (model, ram > 0 ? ram / (1024 * 1024) : 0);
+                if (sub.Length != 4 || !sub.All(char.IsDigit)) continue;
+                using var k = cls.OpenSubKey(sub);
+                var name = k?.GetValue("DriverDesc") as string ?? "";
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                long bytes = 0;
+                var raw = k!.GetValue("HardwareInformation.qwMemorySize") ?? k.GetValue("HardwareInformation.MemorySize");
+                switch (raw)
+                {
+                    case long l: bytes = l; break;
+                    case int i: bytes = (uint)i; break;
+                    case byte[] b when b.Length >= 8: bytes = BitConverter.ToInt64(b, 0); break;
+                    case byte[] b when b.Length >= 4: bytes = BitConverter.ToUInt32(b, 0); break;
+                }
+                var result = (name.Trim(), bytes > 0 ? bytes / (1024 * 1024) : 0);
+                if (name.Contains("Basic Display", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Basic Render", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Remote Display", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (fallback.model.Length == 0) fallback = result;
+                    continue;
+                }
+                return result;
+            }
+            return fallback;
         }
         catch { return ("", 0); }
     }

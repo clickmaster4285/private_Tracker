@@ -226,7 +226,7 @@ public class HardwareDeviceWatcherService : BackgroundService
     }
 
     /// <summary>
-    /// Enumerate present PnP peripherals via PowerShell Get-PnpDevice.
+    /// Enumerate present PnP peripherals (SetupAPI — same data as Get-PnpDevice, no PowerShell).
     /// Returns DeviceInstanceId → (device class, vendor, product). Keyed by the PnP id so the
     /// same physical slot keeps one open row across re-plugs of the same device model.
     ///
@@ -234,40 +234,24 @@ public class HardwareDeviceWatcherService : BackgroundService
     /// ClassGuid), so a Class-based filter silently matches nothing. Get-PnpDevice exposes
     /// the friendly Class name ("DiskDrive", "KeyBoard", "HIDDevice", …).
     /// </summary>
-    private async Task<Dictionary<string, (string cls, string vendor, string product)>> EnumerateWindowsPnpDevicesAsync()
+    private Task<Dictionary<string, (string cls, string vendor, string product)>> EnumerateWindowsPnpDevicesAsync() =>
+        Task.Run(EnumerateWindowsPnpDevices);
+
+    private Dictionary<string, (string cls, string vendor, string product)> EnumerateWindowsPnpDevices()
     {
         var result = new Dictionary<string, (string cls, string vendor, string product)>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "powershell",
-                Arguments = "-NoProfile -NonInteractive -Command \"Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Select-Object Class, FriendlyName, Manufacturer, InstanceId | ConvertTo-Json -Compress\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-            };
-            using var proc = Process.Start(psi);
-            if (proc == null) return result;
-
-            var output = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(30000);
-
-            using var doc = JsonDocument.Parse(output);
-            var items = doc.RootElement.ValueKind == JsonValueKind.Array
-                ? doc.RootElement.EnumerateArray()
-                : doc.RootElement.ValueKind == JsonValueKind.Object
-                    ? new[] { doc.RootElement }.AsEnumerable()
-                    : [];
+            // In-process SetupAPI — powershell.exe is SYSTEM-only under app lockdown.
+            var items = client.Core.WindowsPnpEnumerator.EnumeratePresent();
+            if (items.Count == 0) return result;
 
             foreach (var item in items)
             {
-                var cls = item.TryGetProperty("Class", out var c) ? c.GetString() ?? "" : "";
-                var vendor = item.TryGetProperty("Manufacturer", out var m) ? m.GetString() ?? "" : "";
-                var name = item.TryGetProperty("FriendlyName", out var n) ? n.GetString() ?? "" : "";
-                var id = item.TryGetProperty("InstanceId", out var p) ? p.GetString() ?? "" : "";
+                var cls = item.Class;
+                var vendor = item.Manufacturer;
+                var name = item.FriendlyName;
+                var id = item.InstanceId;
                 if (string.IsNullOrWhiteSpace(id) || !TrackedWindowsClasses.Contains(cls)) continue;
 
                 // Internal USB infrastructure, not a peripheral (covers "USB Root Hub",

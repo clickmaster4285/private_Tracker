@@ -105,48 +105,36 @@ public class PortDeviceCollector : BackgroundService
         "Net", // never Disable-PnpDevice — kills path to the management server
     };
 
-    private async Task<IReadOnlyList<MachinePort>> ScanWindowsAsync(CancellationToken ct)
+    private Task<IReadOnlyList<MachinePort>> ScanWindowsAsync(CancellationToken ct)
     {
-        var json = await RunPowerShellAsync(
-            "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | " +
-            "Select-Object Class, FriendlyName, Manufacturer, InstanceId, Status, ClassGuid | " +
-            "ConvertTo-Json -Compress", ct);
-        if (string.IsNullOrWhiteSpace(json)) return Array.Empty<MachinePort>();
-
+        // In-process SetupAPI (same data as Get-PnpDevice) — PowerShell is SYSTEM-only
+        // under app lockdown, so the old probe was refused for the employee.
+        var devices = client.Core.WindowsPnpEnumerator.EnumeratePresent();
         var ports = new List<MachinePort>();
-        using var doc = JsonDocument.Parse(json);
-        var items = doc.RootElement.ValueKind == JsonValueKind.Array
-            ? doc.RootElement.EnumerateArray()
-            : doc.RootElement.ValueKind == JsonValueKind.Object
-                ? new[] { doc.RootElement }.AsEnumerable()
-                : Enumerable.Empty<JsonElement>();
-
-        foreach (var item in items)
+        foreach (var d in devices)
         {
-            var cls = Str(item, "Class");
-            var instanceId = Str(item, "InstanceId");
+            ct.ThrowIfCancellationRequested();
+            var cls = d.Class;
+            var instanceId = d.InstanceId;
             if (string.IsNullOrWhiteSpace(instanceId)) continue;
             if (!ClassCategory.TryGetValue(cls, out var category)) continue; // skip OS noise
 
-            var name = Str(item, "FriendlyName");
-            var bus = BusFromInstanceId(instanceId);
-            var blockable = ComputeBlockable(cls, instanceId);
-
+            var name = d.FriendlyName;
             ports.Add(new MachinePort
             {
                 InstanceId = instanceId,
                 Category = category,
                 PnpClass = cls,
-                ClassGuid = Str(item, "ClassGuid"),
-                BusType = bus,
+                ClassGuid = d.ClassGuid,
+                BusType = BusFromInstanceId(instanceId),
                 FriendlyName = string.IsNullOrWhiteSpace(name) ? instanceId : name,
-                Manufacturer = Str(item, "Manufacturer"),
+                Manufacturer = d.Manufacturer,
                 Present = true,
-                Status = Str(item, "Status"),
-                Blockable = blockable,
+                Status = d.Status,
+                Blockable = ComputeBlockable(cls, instanceId),
             });
         }
-        return ports;
+        return Task.FromResult<IReadOnlyList<MachinePort>>(ports);
     }
 
     private static bool ComputeBlockable(string cls, string instanceId)
@@ -171,35 +159,5 @@ public class PortDeviceCollector : BackgroundService
         if (id.StartsWith("ACPI\\", StringComparison.OrdinalIgnoreCase)) return "ACPI";
         if (id.StartsWith("SWD\\", StringComparison.OrdinalIgnoreCase)) return "Software";
         return "";
-    }
-
-    private static string Str(JsonElement el, string prop) =>
-        el.TryGetProperty(prop, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
-
-    private async Task<string> RunPowerShellAsync(string command, CancellationToken ct)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "powershell",
-                Arguments = "-NoProfile -NonInteractive -Command \"" + command + "\"",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8,
-            };
-            using var proc = Process.Start(psi);
-            if (proc == null) return "";
-            var output = await proc.StandardOutput.ReadToEndAsync(ct);
-            try { proc.WaitForExit(30_000); } catch { }
-            return output;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "PowerShell port probe failed");
-            return "";
-        }
     }
 }

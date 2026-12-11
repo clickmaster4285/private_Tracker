@@ -333,7 +333,7 @@ func (h *RuleSetHandler) Overlay(ctx context.Context, employeeID, machineID stri
 	if raw, ok := m["clientFlags"]; ok {
 		_ = json.Unmarshal(raw, &orgFlags)
 	}
-	for _, k := range []string{"screenguardWatch", "screenguardEarbuds", "clockSync"} {
+	for _, k := range []string{"screenguardWatch", "screenguardEarbuds", "clockSync", "screenCaptureBlock"} {
 		var v bool
 		if raw, ok := orgFlags[k]; ok && json.Unmarshal(raw, &v) == nil {
 			flags[k] = v

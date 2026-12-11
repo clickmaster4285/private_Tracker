@@ -3,6 +3,26 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-11: **"Block screenshots & screen recording" (0.0.45, server + web + DlpService + client).**
+>   Lab PC .240 (sohaib, 0.0.43): PrtScn / Win+Shift+S started Snipping Tool through the shell and
+>   AppLocker's packaged-app rules did NOT refuse it (no 8022 event); the 10 s app sweep closed it only
+>   after the picture was saved. Win+PrtScn, Alt+PrtScn, Win+G, Win+Alt+R also worked. New Runtime
+>   Policies switch `screenCaptureBlock` (migration **111**, default ON, needs `dlpEnabled`; org-wide,
+>   carried into rule-set bundles). **DlpService `ScreenCaptureBlockWorker`:** removes + de-provisions
+>   `Microsoft.ScreenSketch`, `Microsoft.XboxGamingOverlay`, `Clipchamp.Clipchamp` (not put back when
+>   off); HKLM policies `GameDVR\AllowGameDVR=0`, Edge `ScreenCaptureAllowed=0` + `WebCaptureEnabled=0`,
+>   Chrome `ScreenCaptureAllowed=0`, `TabletPC\DisableSnippingTool=1` (removed when off, only if they hold
+>   our value); closes capture programs at start (WMI `Win32_ProcessStartTrace` + 2 s sweep) with an
+>   `app_blocked` alert. Off for an administrator at the PC / removed restrictions / uninstall.
+>   **Tracker `ScreenCaptureKeyBlocker`:** low-level keyboard hook swallows PrtScn (any modifier),
+>   Win+Shift+S/R, Win+G, Win+Alt+R (taps an unassigned key so the Start menu does not open); one alert
+>   per 2 min. **Upgrade fix:** the service now rebuilds `client_flags.json` from `policy.lkg.json` at
+>   start — an older build had saved it without the new switch and the same policy version is never
+>   re-downloaded (0.0.44 stayed "allowed" until 0.0.45). Verified on .240 with the Windows On-Screen
+>   Keyboard (test tool run as SYSTEM in the user session): before = 7/7 captured, after = 7/7 blocked,
+>   no clipboard picture, no file, no capture process; tests 514/514. Not covered: a phone camera
+>   (ScreenGuard), remote-desktop tools on the allow list. Restart API (**111**); rebuild Windows Setup.
+>
 > - 2026-12-07: **Pakistan Customs / CAU lock-screen design (client).** The face lock
 >   (`--face-verify`), the ScreenGuard warning (`--screenguard-lock`) and the AlphaGate sign-in screen
 >   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface
