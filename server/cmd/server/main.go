@@ -549,6 +549,8 @@ func main() {
 	e.Any("/api/v1/backup/repo/*", backupHandler.Repo)
 	machineSelf.GET("/backup/config", backupHandler.MachineConfig)
 	machineSelf.POST("/backup/report", backupHandler.MachineReport)
+	machineSelf.POST("/backup/drives", backupHandler.MachineDrives)
+	e.Any("/api/v1/backup/import/:grant/*", backupHandler.Import) // read-only restore from another PC's backup
 	backupsAdmin := e.Group("/api/v1/backups", appMiddleware.JWTAuth(authService))
 	backupsAdmin.GET("/settings", backupHandler.GetSettings)
 	backupsAdmin.PUT("/settings", backupHandler.PutSettings)
@@ -558,7 +560,31 @@ func main() {
 	backupsAdmin.GET("/:id/snapshots/:snap/download", backupHandler.Download)
 	backupsAdmin.POST("/:id/backup-now", backupHandler.BackupNow)
 	backupsAdmin.POST("/:id/restore", backupHandler.Restore)
+	backupsAdmin.PUT("/:id/drives", backupHandler.SetDrives)
 	backupHandler.StartPrune(sweepCtx)
+
+	// OS Deployment (migration 112): network boot (PXE) + unattended Windows install on new PCs.
+	// Public /pxe/* routes are used by iPXE / WinPE / the new Windows (per-install token in the
+	// URL); /os-deploy/* is the admin page (RBAC "os-deployment").
+	osDeployHandler, err := handlers.NewOSDeployHandler(pool, cfg.OSDeploy, cfg.Backup.CredentialKey, accessChecker, releaseService)
+	if err != nil {
+		log.Fatalf("[server] os deploy: %v", err)
+	}
+	e.GET("/api/v1/pxe/boot.ipxe", osDeployHandler.BootScript)
+	e.GET("/api/v1/pxe/f/:token/:name", osDeployHandler.File)
+	e.GET("/api/v1/pxe/r/:token", osDeployHandler.Report)
+	e.GET("/api/v1/pxe/tracker/:token", osDeployHandler.Tracker)
+	e.GET("/api/v1/pxe/pe", osDeployHandler.PE)
+	osDeployAdmin := e.Group("/api/v1/os-deploy", appMiddleware.JWTAuth(authService))
+	osDeployAdmin.GET("/overview", osDeployHandler.Overview)
+	osDeployAdmin.PUT("/settings", osDeployHandler.PutSettings)
+	osDeployAdmin.GET("/pcs", osDeployHandler.ListPCs)
+	osDeployAdmin.POST("/pcs/install", osDeployHandler.Install)
+	osDeployAdmin.POST("/pcs/ignore", osDeployHandler.Ignore)
+	osDeployAdmin.POST("/pcs/wake", osDeployHandler.Wake)
+	osDeployAdmin.PATCH("/pcs/:id", osDeployHandler.UpdatePC)
+	osDeployAdmin.DELETE("/pcs/:id", osDeployHandler.DeletePC)
+	osDeployHandler.Start(sweepCtx)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

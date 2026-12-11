@@ -107,6 +107,33 @@ func (h *BackupHandler) Repo(c echo.Context) error {
 	return h.serveRepo(c, mid, root)
 }
 
+// Import serves /api/v1/backup/import/:grant/* — READ-ONLY access to ANOTHER PC's repository for
+// one restore (web "Restore to another PC", e.g. after Windows was reinstalled and the PC came back
+// as a new machine). Basic password = the target PC's own machine token; :grant = the random token
+// from backup_import_grants, which must name this PC as target and not be expired. Only GET / HEAD:
+// the PC runs restic with --no-lock, so nothing is ever written into the source repository.
+func (h *BackupHandler) Import(c echo.Context) error {
+	target, _, err := h.repoAuth(c)
+	if err != nil {
+		return err
+	}
+	m := c.Request().Method
+	if m != http.MethodGet && m != http.MethodHead {
+		return c.NoContent(http.StatusForbidden)
+	}
+	var source string
+	err = h.pool.QueryRow(c.Request().Context(), `SELECT source_machine::text FROM backup_import_grants
+		WHERE token_hash = $1 AND target_machine::text = $2 AND expires_at > NOW()`,
+		hashToken(c.Param("grant")), target).Scan(&source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c.String(http.StatusForbidden, "restore grant unknown or expired — start the restore again from the web")
+	}
+	if err != nil {
+		return c.NoContent(http.StatusInternalServerError)
+	}
+	return h.serveRepo(c, source, h.repoDir(source))
+}
+
 // serveRepo answers one restic REST call against an already-authorised repository root.
 func (h *BackupHandler) serveRepo(c echo.Context, mid, root string) error {
 	rest := strings.Trim(c.Param("*"), "/")

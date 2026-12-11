@@ -136,3 +136,79 @@ func TestResticRESTBackend(t *testing.T) {
 	// And the server can prune (it is not append-only for itself).
 	run(true, "-r", repo, "forget", "--keep-last", "1", "--prune")
 }
+
+// TestResticReadOnlyImport proves a restore through the import route works with ONLY GET / HEAD
+// (the PC runs restic --no-lock): restore a whole "drive" and dump one file, while any write is
+// refused. Set RESTIC_TEST_BIN to run it.
+func TestResticReadOnlyImport(t *testing.T) {
+	bin := os.Getenv("RESTIC_TEST_BIN")
+	if bin == "" {
+		t.Skip("RESTIC_TEST_BIN not set")
+	}
+	repo := t.TempDir()
+	h := &BackupHandler{}
+	e := echo.New()
+	full := func(c echo.Context) error { return h.serveRepo(c, "src", repo) }
+	readOnly := func(c echo.Context) error {
+		if m := c.Request().Method; m != http.MethodGet && m != http.MethodHead {
+			return c.NoContent(http.StatusForbidden)
+		}
+		return h.serveRepo(c, "src", repo)
+	}
+	e.Any("/repo", full)
+	e.Any("/repo/*", full)
+	e.Any("/import/:grant/*", readOnly)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: e}
+	go srv.Serve(ln)
+	defer srv.Close()
+	base := "rest:http://" + ln.Addr().String()
+	env := append(os.Environ(), "RESTIC_PASSWORD=pw", "RESTIC_CACHE_DIR="+t.TempDir())
+	run := func(wantOK bool, url string, args ...string) string {
+		cmd := exec.Command(bin, args...)
+		cmd.Env = append(env, "RESTIC_REPOSITORY="+url)
+		out, err := cmd.CombinedOutput()
+		if wantOK && err != nil {
+			t.Fatalf("restic %v: %v\n%s", args, err, out)
+		}
+		if !wantOK && err == nil {
+			t.Fatalf("restic %v should have failed\n%s", args, out)
+		}
+		return string(out)
+	}
+	src := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(src, "Users", "bob"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "Users", "bob", "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(true, base+"/repo/", "init")
+	run(true, base+"/repo/", "backup", src)
+
+	imp := base + "/import/grant123/"
+	out := run(true, imp, "--no-lock", "snapshots", "--json")
+	var snaps []struct {
+		ShortID string   `json:"short_id"`
+		Paths   []string `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(out[strings.Index(out, "["):]), &snaps); err != nil || len(snaps) != 1 {
+		t.Fatalf("snapshots via import: %v %s", err, out)
+	}
+	// Restore the whole backed-up root (what "restore a drive" does) into a fresh folder.
+	root := snaps[0].Paths[0]
+	rp := "/" + strings.TrimPrefix(strings.ReplaceAll(strings.Replace(root, ":", "", 1), `\`, "/"), "/")
+	dest := t.TempDir()
+	run(true, imp, "--no-lock", "restore", snaps[0].ShortID+":"+rp, "--target", dest)
+	if b, err := os.ReadFile(filepath.Join(dest, "Users", "bob", "a.txt")); err != nil || string(b) != "hello" {
+		t.Fatalf("restored file: %q %v", b, err)
+	}
+	if got := run(true, imp, "--no-lock", "dump", snaps[0].ShortID, path.Join(rp, "Users", "bob", "a.txt")); !strings.Contains(got, "hello") {
+		t.Fatalf("dump via import: %q", got)
+	}
+	// Any write through the import route is refused.
+	run(false, imp, "backup", src)
+}

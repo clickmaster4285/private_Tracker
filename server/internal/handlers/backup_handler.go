@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -80,15 +81,53 @@ func NewBackupHandler(pool *pgxpool.Pool, machines *MachineHandler, access *serv
 	if o.RetryAfterSec <= 0 {
 		o.RetryAfterSec = 300
 	}
-	if o.ResticPath == "" {
-		o.ResticPath = "restic"
-	}
+	o.ResticPath = resolveRestic(o.ResticPath)
 	return &BackupHandler{
 		pool: pool, dir: dir, restic: o.ResticPath, key: key,
 		retryAfterSec: o.RetryAfterSec, pruneHourUTC: o.PruneHourUTC,
 		admission: &backupAdmission{max: o.MaxConcurrent, active: map[string]time.Time{}},
 		machines:  machines, access: access,
 	}, nil
+}
+
+// resolveRestic finds the server's restic (browse, download, nightly prune). Without it the PCs
+// still back up, but the web cannot open a backup and old snapshots are never pruned — so an
+// unset RESTIC_PATH that is not on PATH falls back to a copy next to the server, then to the one
+// the Windows installer ships (client/publish/windows/Service/tools).
+func resolveRestic(configured string) string {
+	configured = strings.TrimSpace(configured)
+	if configured != "" && configured != "restic" {
+		if _, err := exec.LookPath(configured); err != nil {
+			log.Printf("[backup] WARNING: RESTIC_PATH %q not usable (%v) — opening / downloading backups will fail", configured, err)
+		}
+		return configured
+	}
+	if p, err := exec.LookPath("restic"); err == nil {
+		return p
+	}
+	exe := "restic"
+	if os.PathSeparator == '\\' {
+		exe = "restic.exe"
+	}
+	candidates := []string{
+		filepath.Join("tools", exe),
+		filepath.Join("bin", exe),
+		filepath.Join("..", "client", "publish", "windows", "Service", "tools", exe),
+	}
+	if self, err := os.Executable(); err == nil {
+		dir := filepath.Dir(self)
+		candidates = append(candidates, filepath.Join(dir, exe), filepath.Join(dir, "tools", exe))
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			if abs, err := filepath.Abs(c); err == nil {
+				log.Printf("[backup] using restic at %s", abs)
+				return abs
+			}
+		}
+	}
+	log.Println("[backup] WARNING: restic not found (set RESTIC_PATH) — opening / downloading backups and the nightly prune will fail")
+	return "restic"
 }
 
 func (h *BackupHandler) repoDir(mid string) string { return filepath.Join(h.dir, mid) }
@@ -281,9 +320,119 @@ func (h *BackupHandler) MachineConfig(c echo.Context) error {
 	resp["repoPassword"] = pw
 	resp["repoReady"] = ready
 	var last *time.Time
-	_ = h.pool.QueryRow(ctx, `SELECT last_backup_at FROM machine_backups WHERE machine_uuid=$1`, mid).Scan(&last)
+	var drives []string // nil = an admin has not chosen drives yet → no backup
+	_ = h.pool.QueryRow(ctx, `SELECT last_backup_at, drives_selected FROM machine_backups WHERE machine_uuid=$1`, mid).
+		Scan(&last, &drives)
 	resp["lastBackupAt"] = last
+	resp["drives"] = drives
 	return c.JSON(http.StatusOK, resp)
+}
+
+// backupDrive is one internal drive as the PC reports it.
+type backupDrive struct {
+	Root       string `json:"root"` // "C:\"
+	Label      string `json:"label"`
+	FileSystem string `json:"fileSystem"`
+	TotalBytes int64  `json:"totalBytes"`
+	FreeBytes  int64  `json:"freeBytes"`
+	System     bool   `json:"system"` // the drive Windows runs from
+}
+
+var driveRootRe = regexp.MustCompile(`^[A-Z]:\\$`)
+
+// normalizeDriveRoot turns "c", "C:", "c:\" into "C:\"; "" when it is not a drive letter.
+func normalizeDriveRoot(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	s = strings.TrimRight(s, `\/`)
+	if !strings.HasSuffix(s, ":") {
+		s += ":"
+	}
+	s += `\`
+	if !driveRootRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+// MachineDrives handles POST /api/v1/machines/self/backup/drives — the PC's internal drives.
+func (h *BackupHandler) MachineDrives(c echo.Context) error {
+	ctx := c.Request().Context()
+	mid := c.Get("machineUuid").(string)
+	var req struct {
+		Drives []backupDrive `json:"drives"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	clean := []backupDrive{}
+	seen := map[string]bool{}
+	for _, d := range req.Drives {
+		d.Root = normalizeDriveRoot(d.Root)
+		if d.Root == "" || seen[d.Root] || len(clean) >= 26 {
+			continue
+		}
+		seen[d.Root] = true
+		d.Label = clip(d.Label, 64)
+		d.FileSystem = clip(d.FileSystem, 16)
+		clean = append(clean, d)
+	}
+	raw, _ := json.Marshal(clean)
+	if _, _, err := h.repoPassword(ctx, mid); err != nil { // make sure the row exists
+		return apiErr(c, http.StatusInternalServerError, "Backup row unavailable")
+	}
+	if _, err := h.pool.Exec(ctx, `UPDATE machine_backups SET drives_available=$2, drives_reported_at=NOW()
+		WHERE machine_uuid=$1`, mid, raw); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to save the drives")
+	}
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
+}
+
+// SetDrives handles PUT /api/v1/backups/:id/drives {drives:["C:\\","D:\\"]} — which drives this
+// PC backs up. Only drives the PC reported can be chosen; [] = back up nothing.
+func (h *BackupHandler) SetDrives(c echo.Context) error {
+	if err := h.allowed(c); err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	mid := c.Param("id")
+	var req struct {
+		Drives []string `json:"drives"`
+	}
+	if err := c.Bind(&req); err != nil || req.Drives == nil {
+		return apiErr(c, http.StatusBadRequest, `Send {"drives": [...]}`)
+	}
+	var raw []byte
+	err := h.pool.QueryRow(ctx, `SELECT drives_available FROM machine_backups WHERE machine_uuid::text=$1`, mid).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apiErr(c, http.StatusConflict, "This PC has not reported its drives yet — it does within 15 minutes of being online")
+	}
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to read the PC's drives")
+	}
+	var avail []backupDrive
+	_ = json.Unmarshal(raw, &avail)
+	known := map[string]bool{}
+	for _, d := range avail {
+		known[d.Root] = true
+	}
+	chosen := []string{}
+	seen := map[string]bool{}
+	for _, d := range req.Drives {
+		r := normalizeDriveRoot(d)
+		if r == "" || !known[r] {
+			return apiErr(c, http.StatusBadRequest, fmt.Sprintf("Drive %q is not on this PC", d))
+		}
+		if !seen[r] {
+			seen[r] = true
+			chosen = append(chosen, r)
+		}
+	}
+	if _, err := h.pool.Exec(ctx, `UPDATE machine_backups SET drives_selected=$2, updated_at=NOW() WHERE machine_uuid::text=$1`,
+		mid, chosen); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to save the drives")
+	}
+	h.machines.notify(mid)
+	return c.JSON(http.StatusOK, map[string]any{"drives": chosen})
 }
 
 // MachineReport handles POST /api/v1/machines/self/backup/report.
@@ -372,6 +521,10 @@ type backupMachineView struct {
 	SnapshotCount  int        `json:"snapshotCount"`
 	Overdue        bool       `json:"overdue"`
 	PendingCommand string     `json:"pendingCommand"`
+	// Drives the PC reported, and the ones chosen for backup (null = not chosen yet → no backup).
+	DrivesAvailable  json.RawMessage `json:"drivesAvailable"`
+	DrivesSelected   []string        `json:"drivesSelected"`
+	DrivesReportedAt *time.Time      `json:"drivesReportedAt"`
 }
 
 // List handles GET /api/v1/backups?search=&status=&page=&perPage= (status: ok|failed|never|overdue|running).
@@ -440,7 +593,8 @@ func (h *BackupHandler) list(c echo.Context) error {
 		                 ORDER BY mc.created_at DESC LIMIT 1), ''),
 		       COALESCE((SELECT array_agg(e.name ORDER BY e.name) FROM machine_assignments a
 		                 JOIN employees e ON e.employee_id = a.employee_id
-		                 WHERE a.machine_uuid = m.id AND a.status <> 'removed'), '{}')
+		                 WHERE a.machine_uuid = m.id AND a.status <> 'removed'), '{}'),
+		       COALESCE(b.drives_available, '[]'::jsonb), b.drives_selected, b.drives_reported_at
 		FROM machines m LEFT JOIN machine_backups b ON b.machine_uuid = m.id
 		WHERE `+cond+fmt.Sprintf(` ORDER BY lower(m.hostname) LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
 	if err != nil {
@@ -453,7 +607,7 @@ func (h *BackupHandler) list(c echo.Context) error {
 		var v backupMachineView
 		if err := rows.Scan(&v.ID, &v.Hostname, &v.Online, &v.ClientVersion, &v.LastStatus, &v.LastBackupAt,
 			&v.LastAttemptAt, &v.LastError, &v.LastSnapshotID, &v.TotalBytes, &v.RepoBytes, &v.SnapshotCount,
-			&v.Overdue, &v.PendingCommand, &v.Employees); err != nil {
+			&v.Overdue, &v.PendingCommand, &v.Employees, &v.DrivesAvailable, &v.DrivesSelected, &v.DrivesReportedAt); err != nil {
 			log.Printf("[backup] list scan: %v", err)
 			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
 		}
@@ -674,9 +828,8 @@ func (h *BackupHandler) Download(c echo.Context) error {
 
 // ─── Admin: commands ────────────────────────────────────────────────────────
 
-func (h *BackupHandler) queueCommand(c echo.Context, kind, payload string) error {
+func (h *BackupHandler) queueCommand(c echo.Context, mid, kind, payload string) error {
 	ctx := c.Request().Context()
-	mid := c.Param("id")
 	var exists bool
 	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id::text=$1)`, mid).Scan(&exists); err != nil || !exists {
 		return apiErr(c, http.StatusNotFound, "PC not found")
@@ -703,7 +856,7 @@ func (h *BackupHandler) BackupNow(c echo.Context) error {
 	if err := h.allowed(c); err != nil {
 		return err
 	}
-	return h.queueCommand(c, "backup_now", "")
+	return h.queueCommand(c, c.Param("id"), "backup_now", "")
 }
 
 // Restore handles POST /api/v1/backups/:id/restore {snapshotId, path, type, target}. target empty =
@@ -712,18 +865,23 @@ func (h *BackupHandler) Restore(c echo.Context) error {
 	if err := h.allowed(c); err != nil {
 		return err
 	}
+	ctx := c.Request().Context()
+	source := c.Param("id") // the PC the backup belongs to
 	var req struct {
 		SnapshotID string `json:"snapshotId"`
 		Path       string `json:"path"`
-		Type       string `json:"type"` // file | dir
+		Type       string `json:"type"` // file | dir (a whole drive is a dir: "/C")
 		Target     string `json:"target"`
+		// TargetMachineID: restore onto ANOTHER PC (e.g. the same PC after Windows was reinstalled,
+		// which registers as a new machine). Empty = the PC the backup came from.
+		TargetMachineID string `json:"targetMachineId"`
 	}
 	if err := c.Bind(&req); err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
 	}
 	p, ok := cleanSnapshotPath(req.Path)
 	if !snapshotIDRe.MatchString(req.SnapshotID) || !ok || p == "/" {
-		return apiErr(c, http.StatusBadRequest, "Pick a snapshot and a file or folder to restore")
+		return apiErr(c, http.StatusBadRequest, "Pick a snapshot and a drive, folder or file to restore")
 	}
 	target := strings.TrimSpace(req.Target)
 	if target != "" && target != "original" &&
@@ -733,8 +891,47 @@ func (h *BackupHandler) Restore(c echo.Context) error {
 	if req.Type != "file" && req.Type != "dir" {
 		return apiErr(c, http.StatusBadRequest, `type must be "file" or "dir"`)
 	}
-	payload, _ := json.Marshal(map[string]string{"snapshotId": req.SnapshotID, "path": p, "type": req.Type, "target": target})
-	return h.queueCommand(c, "backup_restore", string(payload))
+	isDriveRoot := len(strings.Split(strings.Trim(p, "/"), "/")) == 1
+	if isDriveRoot && req.Type != "dir" {
+		return apiErr(c, http.StatusBadRequest, "A whole drive is restored as a folder")
+	}
+	payload := map[string]string{"snapshotId": req.SnapshotID, "path": p, "type": req.Type, "target": target}
+
+	runOn := source
+	dest := strings.TrimSpace(req.TargetMachineID)
+	if dest != "" && dest != source {
+		pw, ready, err := h.repoPassword(ctx, source)
+		if err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Backup repository unavailable")
+		}
+		if !ready {
+			return apiErr(c, http.StatusConflict, "That PC has no backup yet")
+		}
+		var active bool
+		if err := h.pool.QueryRow(ctx, `SELECT status = 'active' FROM machines WHERE id::text=$1`, dest).Scan(&active); err != nil || !active {
+			return apiErr(c, http.StatusNotFound, "Target PC not found or disabled")
+		}
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to create the restore grant")
+		}
+		token := hex.EncodeToString(raw)
+		userID, _ := c.Get("user_id").(string)
+		var by any
+		if userID != "" {
+			by = userID
+		}
+		if _, err := h.pool.Exec(ctx, `INSERT INTO backup_import_grants (token_hash, source_machine, target_machine, expires_at, created_by)
+			VALUES ($1, $2::uuid, $3::uuid, NOW() + INTERVAL '72 hours', $4::uuid)`, hashToken(token), source, dest, by); err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to create the restore grant: "+err.Error())
+		}
+		payload["repoPath"] = "/api/v1/backup/import/" + token + "/"
+		payload["repoPassword"] = pw
+		payload["sourcePc"] = source
+		runOn = dest
+	}
+	raw, _ := json.Marshal(payload)
+	return h.queueCommand(c, runOn, "backup_restore", string(raw))
 }
 
 // ─── Daily prune ────────────────────────────────────────────────────────────
@@ -768,7 +965,8 @@ func (h *BackupHandler) pruneAll(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	rows, err := h.pool.Query(ctx, `SELECT machine_uuid::text FROM machine_backups WHERE repo_ready AND last_status <> 'running'`)
+	rows, err := h.pool.Query(ctx, `SELECT machine_uuid::text FROM machine_backups WHERE repo_ready
+		AND (last_status <> 'running' OR last_attempt_at < NOW() - INTERVAL '24 hours')`) // a run cut off by a PC restart never reports back
 	if err != nil {
 		return
 	}

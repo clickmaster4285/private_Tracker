@@ -232,6 +232,11 @@ const navSections: NavSection[] = [
             path: "/device-specs/ports",
             module: "device-specs",
           },
+          {
+            label: "OS Deployment",
+            path: "/os-deployment",
+            module: "os-deployment",
+          },
           // {
           //   label: "Permissions",
           //   path: "/device-specs/permissions",

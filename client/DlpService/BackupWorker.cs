@@ -42,8 +42,9 @@ public sealed class BackupWorker : BackgroundService
         _log = log;
     }
 
+    /// <summary><c>Drives</c> = the drives an admin chose on the web; null = not chosen yet (no backup).</summary>
     private sealed record BackupConfig(bool Enabled, int IntervalDays, int UploadKbps, string[]? Excludes,
-        string RepoPath, string RepoPassword, bool RepoReady, DateTimeOffset? LastBackupAt);
+        string RepoPath, string RepoPassword, bool RepoReady, DateTimeOffset? LastBackupAt, string[]? Drives = null);
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
@@ -90,19 +91,74 @@ public sealed class BackupWorker : BackgroundService
             return;
         }
 
+        await ReportDrivesAsync(auth.Value, ct);
+
         if (restore != null)
         {
             var err = await RestoreAsync(auth.Value, cfg, restore, ct);
             BackupSignals.Report(restore.CommandId, err == null ? "applied" : "failed", err ?? "");
         }
 
+        if (forced && (cfg.Drives == null || cfg.Drives.Length == 0))
+        {
+            await ReportAsync(auth.Value, Failed(DateTimeOffset.UtcNow,
+                "No drives chosen for this PC — pick the drives to back up on the web (PC Backups → Drives) first"), ct);
+            return;
+        }
         if (forced || IsDue(cfg))
             await BackupAsync(auth.Value, cfg, ct);
     }
 
+    private string _lastDrivesSent = "";
+    private DateTimeOffset _lastDrivesAt = DateTimeOffset.MinValue;
+
+    /// <summary>Tells the server which drives this PC has (on change, else every 6 h).</summary>
+    private async Task ReportDrivesAsync((string ServerUrl, string Token) auth, CancellationToken ct)
+    {
+        var sys = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        var drives = new List<object>();
+        foreach (var d in FixedDrives())
+        {
+            try
+            {
+                var di = new DriveInfo(d.Root);
+                drives.Add(new
+                {
+                    root = d.Root, label = di.VolumeLabel ?? "", fileSystem = di.DriveFormat ?? "",
+                    totalBytes = di.TotalSize, freeBytes = di.TotalFreeSpace,
+                    system = d.Root.Equals(sys, StringComparison.OrdinalIgnoreCase),
+                });
+            }
+            catch { /* drive vanished */ }
+        }
+        var json = JsonSerializer.Serialize(drives);
+        // Free space changes all the time; resend only when the drive SET changed or 6 h passed.
+        var key = string.Join("|", FixedDrives().Select(d => d.Root));
+        if (key == _lastDrivesSent && DateTimeOffset.UtcNow - _lastDrivesAt < TimeSpan.FromHours(6)) return;
+        try
+        {
+            var client = _httpFactory.CreateClient("dlp");
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/backup/drives")
+            {
+                Content = new StringContent($"{{\"drives\":{json}}}", Encoding.UTF8, "application/json"),
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+            using var resp = await client.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                _lastDrivesSent = key;
+                _lastDrivesAt = DateTimeOffset.UtcNow;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _log.LogDebug(ex, "Backup: drive report failed");
+        }
+    }
+
     private bool IsDue(BackupConfig cfg)
     {
-        if (!cfg.Enabled) return false;
+        if (!cfg.Enabled || cfg.Drives == null || cfg.Drives.Length == 0) return false; // admin picks drives first
         if (DateTimeOffset.UtcNow - _lastFailureAt < RetryAfterFailure) return false;
         if (cfg.LastBackupAt is { } last &&
             DateTimeOffset.UtcNow - last < TimeSpan.FromDays(Math.Max(1, cfg.IntervalDays)))
@@ -164,10 +220,13 @@ public sealed class BackupWorker : BackgroundService
 
     private string CacheDir => Path.Combine(DlpDataPaths.DlpRoot, "backup", "cache");
 
-    private ProcessStartInfo Restic((string ServerUrl, string Token) auth, BackupConfig cfg, IEnumerable<string> args)
+    private ProcessStartInfo Restic((string ServerUrl, string Token) auth, BackupConfig cfg, IEnumerable<string> args) =>
+        Restic(auth, cfg.RepoPath, cfg.RepoPassword, args);
+
+    private ProcessStartInfo Restic((string ServerUrl, string Token) auth, string repoPath, string repoPassword, IEnumerable<string> args)
     {
         var baseUri = new Uri(auth.ServerUrl.TrimEnd('/') + "/");
-        var repoUri = new UriBuilder(new Uri(baseUri, cfg.RepoPath.TrimStart('/')))
+        var repoUri = new UriBuilder(new Uri(baseUri, repoPath.TrimStart('/')))
         {
             UserName = "pc",
             Password = auth.Token, // mach_tok_<hex>: URL-safe as is
@@ -184,13 +243,19 @@ public sealed class BackupWorker : BackgroundService
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["RESTIC_REPOSITORY"] = "rest:" + repoUri.Uri.AbsoluteUri;
-        psi.Environment["RESTIC_PASSWORD"] = cfg.RepoPassword; // env only — never written to disk
+        psi.Environment["RESTIC_PASSWORD"] = repoPassword; // env only — never written to disk
         psi.Environment["RESTIC_CACHE_DIR"] = CacheDir;
         psi.Environment["RESTIC_PROGRESS_FPS"] = "0.016"; // one status line a minute is plenty
         return psi;
     }
 
-    private sealed record RunResult(int ExitCode, List<string> StdoutLines, string Stderr);
+    /// <summary>
+    /// <paramref name="FileErrors"/> = restic's per-file JSON error lines (with --json they go to
+    /// STDERR, not stdout); <paramref name="FirstFileError"/> the first of them;
+    /// <paramref name="Fatal"/> the plain-text lines (e.g. "Fatal: …") that explain a failed run.
+    /// </summary>
+    private sealed record RunResult(int ExitCode, List<string> StdoutLines, string Stderr,
+        int FileErrors = 0, string? FirstFileError = null, string Fatal = "");
 
     private async Task<RunResult> RunAsync(ProcessStartInfo psi, TimeSpan timeout, CancellationToken ct)
     {
@@ -199,6 +264,9 @@ public sealed class BackupWorker : BackgroundService
         try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* already exited */ }
         var lines = new List<string>();
         var err = new StringBuilder();
+        var fatal = new StringBuilder();
+        var fileErrors = 0;
+        string? firstFileError = null;
         var outTask = Task.Run(async () =>
         {
             while (await p.StandardOutput.ReadLineAsync(ct) is { } l)
@@ -207,7 +275,16 @@ public sealed class BackupWorker : BackgroundService
         var errTask = Task.Run(async () =>
         {
             while (await p.StandardError.ReadLineAsync(ct) is { } l)
+            {
+                if (l.Contains("\"message_type\":\"error\""))
+                {
+                    fileErrors++;
+                    firstFileError ??= l;
+                    continue; // thousands of these must not push the real reason out of the buffer
+                }
+                if (fatal.Length < 4_000 && !string.IsNullOrWhiteSpace(l)) fatal.AppendLine(l);
                 if (err.Length < 16_000) err.AppendLine(l);
+            }
         }, ct);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeout);
@@ -219,10 +296,10 @@ public sealed class BackupWorker : BackgroundService
         {
             try { p.Kill(entireProcessTree: true); } catch { /* gone */ }
             if (ct.IsCancellationRequested) throw;
-            return new RunResult(-1, lines, "timed out after " + timeout);
+            return new RunResult(-1, lines, "timed out after " + timeout, fileErrors, firstFileError, "timed out after " + timeout);
         }
         try { await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(10), ct); } catch { /* drained enough */ }
-        return new RunResult(p.ExitCode, lines, err.ToString());
+        return new RunResult(p.ExitCode, lines, err.ToString(), fileErrors, firstFileError, fatal.ToString());
     }
 
     private async Task<bool> EnsureRepoAsync((string ServerUrl, string Token) auth, BackupConfig cfg, CancellationToken ct)
@@ -234,33 +311,82 @@ public sealed class BackupWorker : BackgroundService
         return false;
     }
 
-    internal static List<string> FixedDrives()
+    internal sealed record BackupDrive(string Root, bool Vss);
+
+    /// <summary>The present drives the admin chose ("C:\", "d:", "D" all mean D:\).</summary>
+    internal static List<BackupDrive> SelectDrives(IEnumerable<BackupDrive> present, IEnumerable<string>? chosen)
     {
-        var list = new List<string>();
+        if (chosen == null) return [];
+        var want = chosen.Select(c => c.Trim().TrimEnd('\\', '/').TrimEnd(':').ToUpperInvariant())
+            .Where(c => c.Length == 1).ToHashSet();
+        return present.Where(d => want.Contains(d.Root[..1].ToUpperInvariant())).ToList();
+    }
+
+    /// <summary>
+    /// Every internal partition with a drive letter (C:, D:, E: …), whatever its file system.
+    /// NTFS / ReFS are read through a VSS snapshot (open / locked files included); FAT32 / exFAT
+    /// have no VSS, so they are listed in <c>vss.exclude-volumes</c> and read directly.
+    /// USB sticks / external disks (Removable), network and CD drives are never backed up; a locked
+    /// BitLocker drive is not ready and is skipped. The system drive comes first.
+    /// </summary>
+    internal static List<BackupDrive> FixedDrives()
+    {
+        var list = new List<BackupDrive>();
         foreach (var d in DriveInfo.GetDrives())
         {
             try
             {
-                if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
-                var fs = d.DriveFormat;
-                if (!fs.Equals("NTFS", StringComparison.OrdinalIgnoreCase) &&
-                    !fs.Equals("ReFS", StringComparison.OrdinalIgnoreCase)) continue; // VSS needs NTFS / ReFS
-                list.Add(d.RootDirectory.FullName); // "C:\"
+                if (d.DriveType != DriveType.Fixed || !d.IsReady || d.TotalSize <= 0) continue;
+                var fs = d.DriveFormat ?? "";
+                var vss = fs.Equals("NTFS", StringComparison.OrdinalIgnoreCase) ||
+                          fs.Equals("ReFS", StringComparison.OrdinalIgnoreCase);
+                list.Add(new BackupDrive(d.RootDirectory.FullName, vss)); // "C:\"
             }
             catch { /* drive vanished */ }
         }
-        return list;
+        var sys = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        return list.OrderBy(x => !x.Root.Equals(sys, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(x => x.Root, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// The web skip list as restic exclude-file lines. restic expands $VARIABLES in exclude files,
+    /// so "$Recycle.Bin" became ".Bin" and never matched — every '$' is written as "$$" (a literal $).
+    /// </summary>
+    internal static IEnumerable<string> ExcludeFileLines(IEnumerable<string>? excludes) =>
+        (excludes ?? []).Select(e => e.Trim()).Where(e => e.Length > 0).Select(e => e.Replace("$", "$$"));
+
+    /// <summary>restic arguments for one backup run (pure, unit-tested).</summary>
+    internal static List<string> BackupArgs(IReadOnlyList<BackupDrive> drives, string excludeFile, int uploadKbps, string host)
+    {
+        var args = new List<string> { "backup", "--json", "--iexclude-file", excludeFile,
+            "--exclude-caches", "--tag", "alpha", "--host", host };
+        if (drives.Any(d => d.Vss))
+        {
+            args.Add("--use-fs-snapshot");
+            // A busy PC with several volumes can need longer than restic's 2-minute default.
+            args.Add("-o"); args.Add("vss.timeout=10m");
+            var noVss = drives.Where(d => !d.Vss).Select(d => d.Root).ToList();
+            if (noVss.Count > 0) { args.Add("-o"); args.Add("vss.exclude-volumes=" + string.Join(';', noVss)); }
+        }
+        if (uploadKbps > 0) { args.Add("--limit-upload"); args.Add(uploadKbps.ToString()); }
+        args.AddRange(drives.Select(d => d.Root));
+        return args;
     }
 
     private async Task BackupAsync((string ServerUrl, string Token) auth, BackupConfig cfg, CancellationToken ct)
     {
         var started = DateTimeOffset.UtcNow;
-        var drives = FixedDrives();
+        var present = FixedDrives();
+        var drives = SelectDrives(present, cfg.Drives);
         if (drives.Count == 0)
         {
-            await ReportAsync(auth, Failed(started, "No fixed NTFS / ReFS drive found"), ct);
+            await ReportAsync(auth, Failed(started, cfg.Drives is { Length: > 0 }
+                ? "The chosen drive(s) " + string.Join(" ", cfg.Drives) + " are not on this PC any more — choose drives again on the web"
+                : "No drives chosen for this PC"), ct);
             return;
         }
+        var driveList = string.Join(" ", drives.Select(d => d.Root));
         if (!await EnsureRepoAsync(auth, cfg, ct))
         {
             _lastFailureAt = DateTimeOffset.UtcNow;
@@ -270,30 +396,42 @@ public sealed class BackupWorker : BackgroundService
 
         var excludeFile = Path.Combine(DlpDataPaths.DlpRoot, "backup", "excludes.txt");
         Directory.CreateDirectory(Path.GetDirectoryName(excludeFile)!);
-        await File.WriteAllLinesAsync(excludeFile, cfg.Excludes ?? [], ct);
+        await File.WriteAllLinesAsync(excludeFile, ExcludeFileLines(cfg.Excludes), ct);
 
-        var args = new List<string> { "backup", "--json", "--use-fs-snapshot", "--iexclude-file", excludeFile,
-            "--exclude-caches", "--tag", "alpha", "--host", Environment.MachineName };
-        if (cfg.UploadKbps > 0) { args.Add("--limit-upload"); args.Add(cfg.UploadKbps.ToString()); }
-        args.AddRange(drives);
+        var args = BackupArgs(drives, excludeFile, cfg.UploadKbps, Environment.MachineName);
 
-        _log.LogInformation("Backup: starting ({Drives})", string.Join(" ", drives));
+        _log.LogInformation("Backup: starting ({Drives})", driveList);
         await ReportAsync(auth, new { status = "running", startedAt = started }, ct);
-        var r = await RunAsync(Restic(auth, cfg, args), MaxRun, ct);
+        RunResult r;
+        try
+        {
+            r = await RunAsync(Restic(auth, cfg, args), MaxRun, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Service stopping (update, restart, shutdown): say so, or the web shows "running" forever.
+            using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await ReportAsync(auth, Failed(started, "Interrupted: the Alpha service stopped (update, restart or shutdown). It starts again on the next check."), quick.Token);
+            throw;
+        }
 
         // Exit 0 = done, 3 = snapshot made but some files could not be read, else = failed.
         var summary = r.StdoutLines.Select(TryParse).LastOrDefault(e => e?.GetProperty("message_type").GetString() == "summary");
-        var fileErrors = r.StdoutLines.Count(l => l.Contains("\"message_type\":\"error\""));
-        var firstError = r.StdoutLines.Select(TryParse).FirstOrDefault(e => e?.GetProperty("message_type").GetString() == "error");
+        var fileErrors = r.FileErrors;
+        var firstError = r.FirstFileError == null ? null : TryParse(r.FirstFileError);
         string status = r.ExitCode switch { 0 => "ok", 3 => "partial", _ => "failed" };
         if (summary == null && status != "failed") status = "failed";
 
         if (status == "failed")
         {
             _lastFailureAt = DateTimeOffset.UtcNow;
-            var msg = Trim(r.Stderr);
-            _log.LogWarning("Backup failed ({Code}): {Err}", r.ExitCode, msg);
-            await ReportAsync(auth, Failed(started, string.IsNullOrWhiteSpace(msg) ? $"restic exit {r.ExitCode}" : msg), ct);
+            var reason = Trim(r.Fatal);
+            if (string.IsNullOrWhiteSpace(reason))
+                reason = summary == null && r.ExitCode is 0 or 3 ? "restic finished without a summary" : "no message from restic";
+            var msg = $"restic exit {r.ExitCode}: {reason}" +
+                      (fileErrors > 0 ? $" — also {fileErrors} unreadable file(s){ErrText(firstError)}" : "");
+            _log.LogWarning("Backup failed: {Err}", msg);
+            await ReportAsync(auth, Failed(started, msg), ct);
             return;
         }
 
@@ -311,8 +449,10 @@ public sealed class BackupWorker : BackgroundService
             bytesAdded = L("data_added_packed") > 0 ? L("data_added_packed") : L("data_added"),
             bytesTotal = L("total_bytes_processed"),
             errors = fileErrors,
-            drives = string.Join(" ", drives),
-            error = status == "partial" ? $"{fileErrors} file(s) could not be read" + ErrText(firstError) : "",
+            drives = driveList,
+            error = status != "partial" ? ""
+                : fileErrors > 0 ? $"{fileErrors} file(s) could not be read" + ErrText(firstError)
+                : "Some items could not be read: " + Trim(r.Fatal),
         };
         _lastFailureAt = DateTimeOffset.MinValue;
         _log.LogInformation("Backup {Status}: snapshot {Snap}, {Added} new bytes, {Errors} unreadable file(s)",
@@ -358,7 +498,20 @@ public sealed class BackupWorker : BackgroundService
         {
             var original = WindowsPathOf(r.Path);
             if (original == null) return "Invalid path " + r.Path;
-            var name = Path.GetFileName(original.TrimEnd('\\'));
+            var isDrive = original.Length == 3; // "D:\"
+            var sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+            if (isDrive && r.Target == "original" && original.Equals(sysRoot, StringComparison.OrdinalIgnoreCase))
+                return "The Windows drive cannot be restored over itself while Windows is running — restore it to a folder " +
+                       "(e.g. D:\\Restore) and copy back what is needed";
+            if (isDrive && r.Target == "original" && !Directory.Exists(original))
+                return $"Drive {original} is not on this PC — restore to a folder instead";
+            var name = isDrive ? $"{original[0]}-drive" : Path.GetFileName(original.TrimEnd('\\'));
+            // Another PC's backup (Windows reinstalled → new machine): read it through the one-time
+            // read-only grant, with --no-lock so nothing is written into that repository.
+            var imported = !string.IsNullOrEmpty(r.RepoPath) && !string.IsNullOrEmpty(r.RepoPassword);
+            var repoPath = imported ? r.RepoPath! : cfg.RepoPath;
+            var repoPw = imported ? r.RepoPassword! : cfg.RepoPassword;
+            IEnumerable<string> A(params string[] a) => imported ? ["--no-lock", .. a] : a;
             string dest = r.Target switch
             {
                 "" or null => Path.Combine(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\",
@@ -372,7 +525,7 @@ public sealed class BackupWorker : BackgroundService
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 var tmp = dest + ".alpharestore";
-                var psi = Restic(auth, cfg, ["dump", r.SnapshotId, r.Path]);
+                var psi = Restic(auth, repoPath, repoPw, A("dump", r.SnapshotId, r.Path));
                 using var p = Process.Start(psi) ?? throw new InvalidOperationException("restic did not start");
                 var errTask = p.StandardError.ReadToEndAsync(ct);
                 await using (var fs = File.Create(tmp))
@@ -390,8 +543,8 @@ public sealed class BackupWorker : BackgroundService
 
             // Folder: "<snapshot>:<path>" restores the folder's contents straight into dest.
             Directory.CreateDirectory(dest);
-            var res = await RunAsync(Restic(auth, cfg, ["restore", $"{r.SnapshotId}:{r.Path}", "--target", dest]),
-                TimeSpan.FromHours(12), ct);
+            var res = await RunAsync(Restic(auth, repoPath, repoPw, A("restore", $"{r.SnapshotId}:{r.Path}", "--target", dest)),
+                TimeSpan.FromHours(23), ct);
             // Exit 1 with "ignoring error" lines = a few attributes not restored; the files are there.
             if (res.ExitCode != 0 && !res.Stderr.Contains("Summary: Restored", StringComparison.Ordinal))
                 return "restic restore failed: " + Trim(res.Stderr);
@@ -403,11 +556,11 @@ public sealed class BackupWorker : BackgroundService
         }
     }
 
-    /// <summary>/C/Users/bob → C:\Users\bob. Null for anything that is not under a drive.</summary>
+    /// <summary>/C/Users/bob → C:\Users\bob, /D → D:\ (a whole drive). Null for anything else.</summary>
     internal static string? WindowsPathOf(string snapPath)
     {
         var parts = snapPath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length < 2 || parts[0].Length != 1 || !char.IsLetter(parts[0][0])) return null;
+        if (parts.Length < 1 || parts[0].Length != 1 || !char.IsLetter(parts[0][0])) return null;
         if (parts.Any(p => p is "." or "..")) return null;
         return parts[0].ToUpperInvariant() + @":\" + string.Join('\\', parts[1..]);
     }
@@ -434,7 +587,9 @@ public sealed class BackupWorker : BackgroundService
 /// <summary>Hand-off between <see cref="MachineAccountWorker"/> (commands) and <see cref="BackupWorker"/>.</summary>
 internal static class BackupSignals
 {
-    internal sealed record RestoreRequest(string CommandId, string SnapshotId, string Path, string Type, string Target);
+    /// <summary>RepoPath / RepoPassword set = restore from ANOTHER PC's backup (one-time read-only grant).</summary>
+    internal sealed record RestoreRequest(string CommandId, string SnapshotId, string Path, string Type, string Target,
+        string? RepoPath = null, string? RepoPassword = null);
 
     private static readonly SemaphoreSlim Wake = new(0, 1);
     private static volatile bool _backupNow;
@@ -459,9 +614,12 @@ internal static class BackupSignals
             using var doc = JsonDocument.Parse(payload ?? "");
             var root = doc.RootElement;
             string S(string n) => root.TryGetProperty(n, out var v) ? v.GetString() ?? "" : "";
-            var req = new RestoreRequest(commandId, S("snapshotId"), S("path"), S("type"), S("target"));
-            if (req.SnapshotId.Length < 8 || BackupWorker.WindowsPathOf(req.Path) == null ||
-                req.Type is not ("file" or "dir"))
+            var req = new RestoreRequest(commandId, S("snapshotId"), S("path"), S("type"), S("target"),
+                S("repoPath") is { Length: > 0 } rp ? rp : null, S("repoPassword") is { Length: > 0 } pw ? pw : null);
+            var win = BackupWorker.WindowsPathOf(req.Path);
+            if (req.SnapshotId.Length < 8 || win == null || req.Type is not ("file" or "dir") ||
+                (win.Length == 3 && req.Type == "file") ||
+                (req.RepoPath != null && !req.RepoPath.StartsWith("/api/v1/backup/import/", StringComparison.Ordinal)))
             {
                 error = "invalid restore request";
                 return false;

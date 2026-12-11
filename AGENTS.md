@@ -3,6 +3,93 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-11: **PC Backup fixed — whole PC incl. Windows, every internal drive (server + web + DlpService).**
+>   Real runs on DESKTOP-FLOC7HB (0.0.48, 25 GB, 2 snapshots) showed: (1) the default skip list held
+>   `C:\Windows`, so Windows itself was never backed up — migration **114** removes it and skips only
+>   throw-away parts (`Windows\Temp`, `Prefetch`, `SoftwareDistribution\Download`, `Windows.old`,
+>   `$WINDOWS.~BT`, `$Windows.~WS`, crash dumps, `AppData\Local\Microsoft\WindowsApps` — app-alias links restic
+>   cannot read, which made every run "partial"); (2) restic EXPANDS `$VARS` in exclude files, so
+>   `$Recycle.Bin` / `$WinREAgent` were never skipped — the PC now writes `$` as `$$` (checked with real
+>   restic); (3) with `--json` restic writes per-file errors to STDERR, so "partial" always said "0 file(s)"
+>   and a failed run showed only error spam — errors are now counted from stderr and the "Fatal" text + exit
+>   code are reported; (4) only NTFS/ReFS drives were backed up — every fixed drive is now included (FAT32 /
+>   exFAT via `vss.exclude-volumes`, `vss.timeout=10m`), system drive first; (5) a run cut off by a service
+>   stop now reports "Interrupted" instead of "running" forever, and the nightly prune no longer skips a PC
+>   stuck in "running" > 24 h; (6) restic was not on the API host's PATH, so web browse / download / prune
+>   failed — the server now finds it (`RESTIC_PATH`, PATH, `tools/`, `bin/`, then
+>   `../client/publish/windows/Service/tools/restic.exe`). Still file-level: Windows can be restored file by
+>   file, not booted from a backup (bare-metal image = separate feature). Verified: `BackupWorkerArgsTests`
+>   10/10, `TestResticRESTBackend` with real restic, server restic opened the real PC repo, migration 114
+>   dry-run, `go build`/`go vet`, `npx tsc --noEmit`. Restart API (**114**); rebuild Windows Setup.
+>   **Part 2 — drives chosen per PC + whole-drive restore + restore onto another PC (migration 115).**
+>   The PC reports its internal drives (`POST /machines/self/backup/drives`: root, label, file system, size,
+>   free, system) → `machine_backups.drives_available`; the web **Drives** button on each /backups row ticks
+>   drives (`PUT /backups/:id/drives`, only reported drives) → `drives_selected`; NULL = not chosen = **no
+>   backup** (scheduled runs skip, "Backup now" is disabled / reports "choose drives first"). 115 keeps PCs
+>   that already had a good backup on the same drives. Restore: the snapshot browser's top level offers
+>   **Restore whole drive** (to `C:\AlphaRestore\<time>\C-drive`, a folder, or back onto the drive — the
+>   running Windows drive cannot be restored over itself); the Restore dialog can pick **another PC**
+>   (Windows reinstalled → new machine record): the server creates a one-time grant
+>   (`backup_import_grants`, 72 h) and the target PC reads the source repository through
+>   `/api/v1/backup/import/<grant>/*` — Basic auth = its own machine token, GET/HEAD only, restic
+>   `--no-lock`. Old PC builds ignore the drive choice (they keep backing up every drive). Verified:
+>   `TestResticReadOnlyImport` (real restic: whole-root restore + dump through a GET-only route, backup
+>   refused), client tests 13/13, migration 114+115 dry-run, `go vet`, DlpService build 0/0, `npx tsc`.
+>   NOT yet run on a real PC. Restart API (**114, 115**); rebuild Windows Setup.
+>
+> - 2026-12-11: **OS Deployment part 2 — Secure Boot stays ON + auto-install (server + web + ops).**
+>   `PXE_UEFI_MODE=signed` (default): UEFI PCs get Microsoft's signed boot manager (`bootmgfw.efi` =
+>   the ISO's `efi\boot\bootx64.efi`, Windows Production PCA 2011) + DHCP option 252 `\Boot\BCD`;
+>   the setup script builds `PXE_TFTP_DIR` (`bootmgfw.efi`, `Boot\BCD` RAM-disk entry with
+>   `ramdisktftpblocksize 1456` / `ramdisktftpwindowsize 16`, fonts, `Boot\boot.wim` = the ISO's
+>   boot.wim with `alpha-pe.exe` + `alpha-start.cmd` + `winpeshl.ini` injected by DISM). TFTP now
+>   serves any file under that root (no path escape), streams with ReadAt and supports RFC 7440
+>   windowsize (~60 MB/s locally). New `cmd/pe-agent` (**alpha-pe.exe**, Go, WinPE): reads disk 0
+>   layout (IOCTL) → `empty|data|none`, BIOS maker/model, asks public `GET /api/v1/pxe/pe` every
+>   10 s → `wait` | `install` (downloads install.cmd / autounattend.xml / SetupComplete.cmd) | `exit`
+>   (reboot → no DHCP answer → own disk). Migration **113**: `os_deploy_settings.auto_install_until`,
+>   `os_deploy_pcs.disk_state / disk_bytes / auto_approved`. **Auto-install** (web, 1–24 h, ends by
+>   itself): a waiting PC with an EMPTY disk is approved without a click when the server is ready;
+>   a disk with data is never auto-erased and, while waiting, its network boot is not answered (it
+>   starts its own Windows until an admin clicks Install). Status → `installing` when the helper
+>   fetches install.cmd (iPXE path still on boot.wim). iPXE stays for legacy BIOS. Verified: Go
+>   tests (windowed TFTP with a lost packet, path escape), live TFTP of the signed tree, PE endpoint.
+>   **NOT yet run on a real PC.** Rebuild `server/bin/alpha-pe.exe` + re-run the setup script when
+>   the server IP or the helper changes.
+>
+> - 2026-12-11: **OS Deployment — install Windows on new, empty PCs over the network with one click
+>   (server + web + ops).** The API is now also a network-boot (PXE) server. `internal/pxe`:
+>   **proxyDHCP** on UDP 67/4011 (answers only `PXEClient` requests, never hands out IPs — the router
+>   keeps doing DHCP) + read-only **TFTP** on UDP 69 (iPXE `snponly.efi` / `undionly.kpxe` only) +
+>   Wake-on-LAN. Flow: firmware → iPXE → `GET /api/v1/pxe/boot.ipxe` (public): **waiting** PCs show
+>   "approve me on the web" and re-ask every 15 s (S = boot from disk); **approved** PCs get wimboot +
+>   the ISO's `boot.wim` + generated `winpeshl.ini` / `install.cmd` / `autounattend.xml` /
+>   `SetupComplete.cmd` (`/api/v1/pxe/f/:token/:name`, random per-install token). WinPE connects the
+>   read-only SMB share of the extracted ISO, runs Setup `/noreboot` (wipes **disk 0**: UEFI EFI+MSR+C,
+>   or BIOS layout; edition by `/IMAGE/NAME`; local admin, no OOBE questions, TPM/Secure-Boot checks
+>   bypassed), copies SetupComplete.cmd and restarts. SetupComplete (SYSTEM) deletes the answer files
+>   (admin password), reports `GET /api/v1/pxe/r/:token`, downloads the newest Windows installer from
+>   `RELEASES_DIR` (`/api/v1/pxe/tracker/:token`) and runs it `/VERYSILENT`; retries every 15 min via
+>   a SYSTEM task until it works. **Safety:** network boot is OFF by default (web switch); PCs whose MAC
+>   is in `machines` / `device_hardware_info` are never answered; ignored / installing / finished PCs
+>   are not answered (they boot from disk — no reinstall loop: a PC turns `installing` once boot.wim is
+>   fully sent); only approved PCs receive files; the web asks to type ERASE. Migration **112**
+>   (`os_deploy_settings` — admin password sealed AES-GCM with the backup/CCTV/JWT key;
+>   `os_deploy_pcs` with status waiting → approved → installing → windows_ready → installed | failed |
+>   ignored and stage dhcp → tftp → ipxe → winpe → windows → tracker). JWT RBAC **`os-deployment`**
+>   (Monitoring, next to Device Specs): `GET /os-deploy/overview` (settings + readiness checklist +
+>   counts), `PUT /os-deploy/settings`, `GET /os-deploy/pcs`, `POST /os-deploy/pcs/install|ignore|wake`,
+>   `PATCH|DELETE /os-deploy/pcs/:id`. Web **Device Specs → OS Deployment** (`/os-deployment`): network
+>   boot switch, readiness checklist, tiles, URL filters, infinite scroll, "Install Windows on all
+>   waiting PCs", per-PC computer name, Power on, Ignore. Env `PXE_*` (server/.env). One-time setup
+>   `ops/os-deploy/setup-os-deploy.ps1` (copies the ISO, downloads iPXE + wimboot, read-only share +
+>   account, firewall). **Limits:** each PC needs network boot ON and **Secure Boot OFF** in its BIOS
+>   once (iPXE is not Microsoft-signed); wired network only; WinPE must have a driver for the NIC;
+>   the API must run as administrator with UDP 67 free (no other DHCP/WDS server on that PC). Verified:
+>   `go build`/`go vet`, `go test ./internal/pxe` (DHCP reply, TFTP transfer, path refusal), answer-file
+>   XML test, `npx tsc --noEmit`. **NOT yet run on a real PC.** Deploy: restart API (**112**), grant
+>   "OS Deployment" per role.
+>
 > - 2026-12-11: **"Block screenshots & screen recording" (0.0.45, server + web + DlpService + client).**
 >   Lab PC .240 (sohaib, 0.0.43): PrtScn / Win+Shift+S started Snipping Tool through the shell and
 >   AppLocker's packaged-app rules did NOT refuse it (no 8022 event); the 10 s app sweep closed it only

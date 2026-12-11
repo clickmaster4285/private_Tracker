@@ -72,6 +72,7 @@ var rbacCatalog = []moduleSeed{
 		Submodules: []submodulesSeed{
 			{Key: "employee-journey", Name: "Employee Journey", Route: "/employee-journey/timeline"},
 			{Key: "device-specs", Name: "Device Specs", Route: "/device-specs"},
+			{Key: "os-deployment", Name: "OS Deployment (network install)", Route: "/os-deployment"},
 			{Key: "screenshots", Name: "Screenshots", Route: "/screenshots"},
 			{Key: "logs", Name: "Logs", Route: "/logs/comprehensive"},
 			{Key: "charts", Name: "Charts", Route: "/charts/productivity"},

@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search, Loader2, HardDrive, CheckCircle2, XCircle, Clock, Database, Play, FolderOpen, Folder,
-  File as FileIcon, Download, RotateCcw, ChevronRight, Settings2, ArrowLeft,
+  File as FileIcon, Download, RotateCcw, ChevronRight, Settings2, ArrowLeft, AlertTriangle,
 } from 'lucide-react';
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -122,8 +122,9 @@ function SettingsDialog({ open, onOpenChange, initial }: {
           </div>
           <label className="block space-y-1">
             <span className="text-xs text-muted-foreground">
-              Skip these (one per line). A full path like <code>C:\Windows</code> skips that folder; a name like{' '}
-              <code>pagefile.sys</code> or <code>AppData\Local\Temp</code> skips it wherever it appears.
+              Skip these (one per line). A full path like <code>D:\Games</code> skips that folder; a name like{' '}
+              <code>pagefile.sys</code> or <code>AppData\Local\Temp</code> skips it wherever it appears. Everything
+              else on every internal drive is backed up — Windows itself, programs and all user files.
             </span>
             <textarea rows={9} value={excludes} onChange={(e) => setExcludes(e.target.value)}
               className="w-full bg-background border border-border rounded-md px-2 py-1.5 font-mono text-xs" />
@@ -155,8 +156,20 @@ function RestoreDialog({ machine, snapshotId, entry, onClose }: {
 }) {
   const [mode, setMode] = useState<'safe' | 'original' | 'custom'>('safe');
   const [custom, setCustom] = useState('D:\\Restore');
+  const [targetPc, setTargetPc] = useState(machine.id);
   const [done, setDone] = useState('');
-  useEffect(() => { setMode('safe'); setDone(''); }, [entry]);
+  useEffect(() => { setMode('safe'); setDone(''); setTargetPc(machine.id); }, [entry, machine.id]);
+  // Whole drive = a top-level entry ("/C").
+  const isDrive = !!entry && entry.path.split('/').filter(Boolean).length === 1;
+  const driveLetter = isDrive ? entry!.path.replace(/\//g, '').toUpperCase() : '';
+  const pcs = useQuery({
+    queryKey: ['backup-target-pcs'],
+    queryFn: () => backupsApi.list({ perPage: 100 }),
+    enabled: !!entry,
+    staleTime: 60_000,
+  });
+  const otherPc = targetPc !== machine.id;
+  const targetName = (pcs.data?.data.find((p) => p.id === targetPc)?.hostname) || machine.hostname;
   const restore = useMutation({
     mutationFn: () =>
       backupsApi.restore(machine.id, {
@@ -164,27 +177,54 @@ function RestoreDialog({ machine, snapshotId, entry, onClose }: {
         path: entry!.path,
         type: entry!.type === 'dir' ? 'dir' : 'file',
         target: mode === 'safe' ? '' : mode === 'original' ? 'original' : custom.trim(),
+        targetMachineId: otherPc ? targetPc : undefined,
       }),
-    onSuccess: () => setDone('Restore sent to the PC. It runs as soon as the PC is online; the PC list shows when it has finished.'),
+    onSuccess: () => setDone(`Restore sent to ${targetName}. It runs as soon as that PC is online; the PC list shows when it has finished.`),
   });
   return (
     <Dialog open={!!entry} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Restore to {machine.hostname}</DialogTitle>
-          <DialogDescription className="break-all">{entry?.path}</DialogDescription>
+          <DialogTitle>{isDrive ? `Restore the whole ${driveLetter}: drive` : 'Restore'} from {machine.hostname}</DialogTitle>
+          <DialogDescription className="break-all">{isDrive ? `All files of drive ${driveLetter}: in this backup` : entry?.path}</DialogDescription>
         </DialogHeader>
         {done ? (
           <p className="text-sm text-success">{done}</p>
         ) : (
           <div className="space-y-2 text-sm">
+            <label className="block space-y-1">
+              <span className="text-xs text-muted-foreground">Restore onto this PC</span>
+              <select value={targetPc} onChange={(e) => setTargetPc(e.target.value)}
+                className="w-full bg-background border border-border rounded-md px-2 py-1.5">
+                <option value={machine.id}>{machine.hostname} (the PC this backup came from)</option>
+                {(pcs.data?.data ?? []).filter((p) => p.id !== machine.id).map((p) => (
+                  <option key={p.id} value={p.id}>{p.hostname || p.id}{p.online ? '' : ' — offline'}</option>
+                ))}
+              </select>
+              {otherPc && (
+                <span className="block text-xs text-muted-foreground">
+                  Use this after Windows was reinstalled (the PC comes back as a new PC) or to move data to a new PC.
+                  That PC gets read-only access to this backup for 3 days.
+                </span>
+              )}
+            </label>
+            {isDrive && (
+              <p className="flex gap-2 items-start text-xs text-warning">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                A whole drive can be large and takes a long time. The Windows drive (usually C:) cannot be restored over
+                itself while Windows runs — restore it to a folder and copy back what is needed.
+              </p>
+            )}
             <label className="flex gap-2 items-start">
               <input type="radio" checked={mode === 'safe'} onChange={() => setMode('safe')} className="mt-1" />
               <span>To a new folder <code>C:\AlphaRestore\&lt;date&gt;</code> — nothing on the PC is overwritten (recommended)</span>
             </label>
             <label className="flex gap-2 items-start">
               <input type="radio" checked={mode === 'original'} onChange={() => setMode('original')} className="mt-1" />
-              <span>Back to where it was — <b className="text-destructive">overwrites the current files</b></span>
+              <span>
+                {isDrive ? `Back onto drive ${driveLetter}: ` : 'Back to where it was '}
+                — <b className="text-destructive">overwrites the current files</b>{otherPc ? ` on ${targetName}` : ''}
+              </span>
             </label>
             <label className="flex gap-2 items-start">
               <input type="radio" checked={mode === 'custom'} onChange={() => setMode('custom')} className="mt-1" />
@@ -204,7 +244,7 @@ function RestoreDialog({ machine, snapshotId, entry, onClose }: {
           {!done && (
             <button type="button" disabled={restore.isPending}
               onClick={() => {
-                if (mode === 'original' && !window.confirm('Overwrite the current files on the PC with the backup copy?')) return;
+                if (mode === 'original' && !window.confirm(`Overwrite the current files on ${targetName} with the backup copy?`)) return;
                 restore.mutate();
               }}
               className="px-3 py-1.5 rounded-md text-sm bg-primary text-primary-foreground disabled:opacity-50">
@@ -273,6 +313,11 @@ function Browser({ machine, snapshot, onBack }: { machine: BackupMachine; snapsh
                 <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{e.type === 'dir' ? '' : formatBytes(e.size)}</td>
                 <td className="px-3 py-2 text-xs text-muted-foreground whitespace-nowrap">{e.mtime ? formatDateTime(e.mtime) : ''}</td>
                 <td className="px-3 py-2 text-right whitespace-nowrap">
+                  {path === '/' && e.type === 'dir' && (
+                    <button type="button" onClick={() => setRestoreEntry(e)} className="inline-flex items-center gap-1 text-xs text-primary">
+                      <RotateCcw className="w-3.5 h-3.5" /> Restore whole drive
+                    </button>
+                  )}
                   {path !== '/' && (
                     <>
                       <a href={backupsApi.downloadUrl(machine.id, snapshot.snapshotId, e.path, e.type === 'dir')}
@@ -367,6 +412,72 @@ function SnapshotsDialog({ machine, onClose }: { machine: BackupMachine | null; 
   );
 }
 
+// ─── Drives dialog ──────────────────────────────────────────────────────────
+
+function DrivesDialog({ machine, onClose }: { machine: BackupMachine | null; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [picked, setPicked] = useState<string[]>([]);
+  useEffect(() => {
+    if (!machine) return;
+    // Not chosen yet → suggest every drive ticked; the admin still has to press Save.
+    setPicked(machine.drivesSelected ?? machine.drivesAvailable.map((d) => d.root));
+  }, [machine]);
+  const save = useMutation({
+    mutationFn: () => backupsApi.setDrives(machine!.id, picked),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['backups'] }); onClose(); },
+  });
+  const drives = machine?.drivesAvailable ?? [];
+  const chosenBytes = drives.filter((d) => picked.includes(d.root)).reduce((n, d) => n + (d.totalBytes - d.freeBytes), 0);
+  return (
+    <Dialog open={!!machine} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Drives to back up — {machine?.hostname}</DialogTitle>
+          <DialogDescription>
+            Tick the drives this PC backs up. Each backup is a full copy of the ticked drives (Windows, programs and files);
+            after the first one only changes are uploaded.
+          </DialogDescription>
+        </DialogHeader>
+        {drives.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            This PC has not reported its drives yet. It does within 15 minutes of being online with this tracker version.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {drives.map((d) => (
+              <label key={d.root} className="flex items-center gap-3 border border-border rounded-lg px-3 py-2 cursor-pointer hover:bg-muted/30">
+                <input type="checkbox" checked={picked.includes(d.root)}
+                  onChange={(e) => setPicked((p) => (e.target.checked ? [...p, d.root] : p.filter((x) => x !== d.root)))} />
+                <HardDrive className="w-5 h-5 text-primary shrink-0" />
+                <span className="flex-1 text-sm">
+                  <span className="font-medium">{d.root.replace('\\', '')}</span>
+                  {d.label ? ` ${d.label}` : ''}
+                  {d.system && <span className="ml-2 px-1.5 py-0.5 rounded bg-primary/10 text-primary text-[10px]">Windows</span>}
+                  <span className="block text-xs text-muted-foreground">
+                    {formatBytes(d.totalBytes - d.freeBytes)} used of {formatBytes(d.totalBytes)} · {d.fileSystem}
+                  </span>
+                </span>
+              </label>
+            ))}
+            <p className="text-xs text-muted-foreground">
+              About {formatBytes(chosenBytes)} for the first backup (less after the skip list).
+              {picked.length === 0 && ' Nothing ticked: this PC will not be backed up.'}
+            </p>
+          </div>
+        )}
+        {save.isError && <p className="text-xs text-destructive">{(save.error as Error).message}</p>}
+        <DialogFooter>
+          <button type="button" onClick={onClose} className="px-3 py-1.5 rounded-md text-sm border border-border">Cancel</button>
+          <button type="button" disabled={save.isPending || drives.length === 0} onClick={() => save.mutate()}
+            className="px-3 py-1.5 rounded-md text-sm bg-primary text-primary-foreground disabled:opacity-50">
+            {save.isPending ? 'Saving…' : 'Save'}
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ─── Page ────────────────────────────────────────────────────────────────────
 
 function BackupNowButton({ m }: { m: BackupMachine }) {
@@ -375,10 +486,12 @@ function BackupNowButton({ m }: { m: BackupMachine }) {
     mutationFn: () => backupsApi.backupNow(m.id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['backups'] }),
   });
-  const busy = m.lastStatus === 'running' || m.pendingCommand === 'backup_now' || run.isPending;
+  const noDrives = !m.drivesSelected || m.drivesSelected.length === 0;
+  const busy = noDrives || m.lastStatus === 'running' || m.pendingCommand === 'backup_now' || run.isPending;
   return (
     <button type="button" disabled={busy} onClick={() => run.mutate()}
-      title={m.online ? 'Start a backup on this PC now' : 'The PC is offline — the backup starts when it comes online'}
+      title={noDrives ? 'Choose the drives to back up first'
+        : m.online ? 'Start a backup on this PC now' : 'The PC is offline — the backup starts when it comes online'}
       className="inline-flex items-center gap-1 text-xs text-primary disabled:text-muted-foreground mr-3">
       <Play className="w-3.5 h-3.5" /> {m.pendingCommand === 'backup_now' ? 'Queued' : 'Backup now'}
     </button>
@@ -392,6 +505,7 @@ function BackupsInner() {
     { debounceMs: 300 },
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [drivesPcId, setDrivesPcId] = useState('');
 
   const query = useInfiniteQuery({
     queryKey: ['backups', filters.search, filters.status],
@@ -422,6 +536,7 @@ function BackupsInner() {
   const summary = pages?.[0]?.summary;
   const settings = pages?.[0]?.settings;
   const openMachine = rows.find((r) => r.id === filters.pc) ?? null;
+  const drivesMachine = rows.find((r) => r.id === drivesPcId) ?? null;
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -430,7 +545,7 @@ function BackupsInner() {
           <h1 className="text-xl font-display font-semibold text-foreground">PC Backups</h1>
           <p className="text-sm text-muted-foreground mt-1">
             {settings?.enabled
-              ? `Every PC backs up all its drives to this server every ${settings.intervalDays} day(s). After the first backup only changes are uploaded.`
+              ? `Every PC backs up the drives chosen for it (Drives button) to this server every ${settings.intervalDays} day(s). After the first backup only changes are uploaded.`
               : 'Backups are switched off. Turn them on in Settings.'}
           </p>
         </div>
@@ -501,6 +616,13 @@ function BackupsInner() {
                       {m.hostname || m.id}
                     </div>
                     {m.employees.length > 0 && <div className="text-xs text-muted-foreground">{m.employees.join(', ')}</div>}
+                    <button type="button" onClick={() => setDrivesPcId(m.id)}
+                      className={`mt-1 inline-flex items-center gap-1 text-xs ${m.drivesSelected?.length ? 'text-primary' : 'text-warning'}`}>
+                      <HardDrive className="w-3.5 h-3.5" />
+                      {m.drivesSelected?.length
+                        ? `Drives: ${m.drivesSelected.map((d) => d.replace('\\', '')).join(' ')}`
+                        : m.drivesAvailable.length ? 'Choose drives to back up' : 'Drives: waiting for the PC'}
+                    </button>
                   </td>
                   <td className="px-4 py-3">
                     <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${st.cls}`}>{st.label}</span>
@@ -549,6 +671,7 @@ function BackupsInner() {
 
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} initial={settings} />
       <SnapshotsDialog machine={openMachine} onClose={() => setFilters({ pc: '' })} />
+      <DrivesDialog machine={drivesMachine} onClose={() => setDrivesPcId('')} />
     </div>
   );
 }

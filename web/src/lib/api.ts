@@ -3030,6 +3030,20 @@ export interface BackupMachine {
   snapshotCount: number;
   overdue: boolean;
   pendingCommand: '' | 'backup_now' | 'backup_restore';
+  /** Internal drives the PC reported. */
+  drivesAvailable: BackupDrive[];
+  /** Drives chosen for backup; null = not chosen yet (the PC does not back up). */
+  drivesSelected: string[] | null;
+  drivesReportedAt: string | null;
+}
+
+export interface BackupDrive {
+  root: string; // "C:\"
+  label: string;
+  fileSystem: string;
+  totalBytes: number;
+  freeBytes: number;
+  system: boolean;
 }
 
 export interface BackupListResponse {
@@ -3086,8 +3100,89 @@ export const backupsApi = {
     `${API_BASE}/backups/${machineId}/snapshots/${snapshotId}/download?path=${encodeURIComponent(path)}${isDir ? '&dir=1' : ''}`,
   backupNow: (machineId: string) =>
     request<{ status: string }>(`/backups/${machineId}/backup-now`, { method: 'POST' }),
-  restore: (machineId: string, body: { snapshotId: string; path: string; type: 'file' | 'dir'; target: string }) =>
+  /** machineId = the PC the backup belongs to; targetMachineId = restore onto another PC (empty = same PC). */
+  restore: (machineId: string, body: { snapshotId: string; path: string; type: 'file' | 'dir'; target: string; targetMachineId?: string }) =>
     request<{ status: string }>(`/backups/${machineId}/restore`, { method: 'POST', body }),
+  setDrives: (machineId: string, drives: string[]) =>
+    request<{ drives: string[] }>(`/backups/${machineId}/drives`, { method: 'PUT', body: { drives } }),
+};
+
+// ──────────────────────────
+// OS Deployment — network boot (PXE) + unattended Windows install on new PCs
+// ──────────────────────────
+
+export type OsDeployStatus =
+  | 'waiting' | 'approved' | 'installing' | 'windows_ready' | 'installed' | 'failed' | 'ignored';
+
+export interface OsDeploySettings {
+  enabled: boolean;
+  adminUser: string;
+  hasPassword: boolean;
+  computerPrefix: string;
+  edition: string;
+  productKey: string;
+  timeZone: string;
+  autoInstallUntil: string | null;
+  updatedAt: string;
+}
+
+export interface OsDeployReadiness {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface OsDeployOverview {
+  settings: OsDeploySettings;
+  readiness: OsDeployReadiness[];
+  counts: Partial<Record<OsDeployStatus, number>>;
+  serverIp: string;
+}
+
+export interface OsDeployPc {
+  id: number;
+  mac: string;
+  platform: '' | 'efi' | 'pcbios';
+  manufacturer: string;
+  product: string;
+  serial: string;
+  ip: string;
+  hostname: string;
+  computerName: string;
+  status: OsDeployStatus;
+  stage: 'dhcp' | 'tftp' | 'ipxe' | 'winpe' | 'windows' | 'tracker';
+  lastError: string;
+  diskState: '' | 'empty' | 'data' | 'none';
+  diskBytes: number;
+  autoApproved: boolean;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  approvedAt: string | null;
+  installStartedAt: string | null;
+  installedAt: string | null;
+}
+
+export const osDeployApi = {
+  overview: () => request<OsDeployOverview>('/os-deploy/overview'),
+  updateSettings: (
+    body: Partial<Omit<OsDeploySettings, 'hasPassword' | 'updatedAt' | 'autoInstallUntil'>> & {
+      adminPassword?: string;
+      autoInstallHours?: number;
+    },
+  ) =>
+    request<OsDeployOverview>('/os-deploy/settings', { method: 'PUT', body }),
+  list: (params?: { search?: string; status?: string; page?: number; perPage?: number }) =>
+    request<{ data: OsDeployPc[]; page: number; perPage: number; total: number; totalPages: number }>('/os-deploy/pcs', {
+      params: params as Record<string, string | number | undefined>,
+    }),
+  install: (body: { ids?: number[]; allWaiting?: boolean }) =>
+    request<{ approved: number }>('/os-deploy/pcs/install', { method: 'POST', body }),
+  ignore: (ids: number[]) => request<{ updated: number }>('/os-deploy/pcs/ignore', { method: 'POST', body: { ids } }),
+  wake: (ids: number[]) => request<{ sent: number }>('/os-deploy/pcs/wake', { method: 'POST', body: { ids } }),
+  rename: (id: number, hostname: string) =>
+    request<{ hostname: string }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body: { hostname } }),
+  remove: (id: number) => request<void>(`/os-deploy/pcs/${id}`, { method: 'DELETE' }),
 };
 
 export { ApiError };

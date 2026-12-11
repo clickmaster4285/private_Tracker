@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -60,6 +61,9 @@ type Config struct {
 
 	// Backup: per-PC restic repositories (migration 108).
 	Backup BackupConfig
+
+	// OSDeploy: network boot (PXE) + unattended Windows install on new PCs (migration 112).
+	OSDeploy OSDeployConfig
 
 	// CameraAttendance: camera_worker detections → attendance + internet gate on the PC.
 	CameraAttendance CameraAttendanceConfig
@@ -124,6 +128,24 @@ type ScreenGuardConfig struct {
 
 // WallpaperConfig: the org desktop wallpaper is stored as MediaDir/<sha256>.jpg|.png and downloaded
 // by every PC (GET /api/v1/machines/self/wallpaper/:sha256, machine token).
+// OSDeployConfig: the API answers PXE network boot requests (proxyDHCP on UDP 67/4011 + TFTP 69)
+// and serves iPXE → wimboot → Windows Setup to PCs an admin approved on /os-deployment.
+type OSDeployConfig struct {
+	Enabled      bool   // PXE_ENABLED (false) — start the DHCP-proxy / TFTP listeners at all
+	ServerIP     string // PXE_SERVER_IP (SERVER_HOST when it is an IP) — address PCs boot from
+	HTTPBase     string // PXE_HTTP_BASE (http://PXE_SERVER_IP:SERVER_PORT) — iPXE downloads (plain HTTP)
+	BootDir      string // PXE_BOOT_DIR (media/pxe/boot) — snponly.efi, ipxe.efi, undionly.kpxe, wimboot
+	SourceDir    string // PXE_SOURCE_DIR (media/pxe/windows) — the Windows ISO copied out (local path of the share)
+	SMBShare     string // PXE_SMB_SHARE (\\server\AlphaDeploy) — the same folder shared read-only for Windows Setup
+	SMBUser      string // PXE_SMB_USER (SERVER\AlphaDeploy)
+	SMBPassword  string // PXE_SMB_PASSWORD
+	UEFIBootFile string // PXE_UEFI_BOOTFILE (snponly.efi)
+	BIOSBootFile string // PXE_BIOS_BOOTFILE (undionly.kpxe)
+	Language     string // PXE_LANGUAGE (en-US) — language of the Windows ISO (setup / display language)
+	TFTPDir      string // PXE_TFTP_DIR (media/pxe/tftp) — signed boot tree: bootmgfw.efi, Boot\BCD, Boot\boot.wim
+	UEFIMode     string // PXE_UEFI_MODE (signed) — signed = Microsoft boot manager (Secure Boot on); ipxe = iPXE
+}
+
 // BackupConfig: PC Backup (restic REST backend served by the API, migration 108).
 type BackupConfig struct {
 	Dir           string // BACKUP_DIR (media/backups) — one restic repository per PC under it
@@ -420,6 +442,21 @@ func Load() (*Config, error) {
 			CredentialKey: strings.TrimSpace(getEnv("BACKUP_CREDENTIAL_KEY", "")),
 			PruneHourUTC:  getEnvInt("BACKUP_PRUNE_HOUR_UTC", 2),
 		},
+		OSDeploy: OSDeployConfig{
+			Enabled:      getEnvBool("PXE_ENABLED", false),
+			ServerIP:     strings.TrimSpace(getEnv("PXE_SERVER_IP", "")),
+			HTTPBase:     strings.TrimRight(strings.TrimSpace(getEnv("PXE_HTTP_BASE", "")), "/"),
+			BootDir:      strings.TrimSpace(getEnv("PXE_BOOT_DIR", "media/pxe/boot")),
+			SourceDir:    strings.TrimSpace(getEnv("PXE_SOURCE_DIR", "media/pxe/windows")),
+			SMBShare:     strings.TrimSpace(getEnv("PXE_SMB_SHARE", "")),
+			SMBUser:      strings.TrimSpace(getEnv("PXE_SMB_USER", "")),
+			SMBPassword:  getEnv("PXE_SMB_PASSWORD", ""),
+			UEFIBootFile: strings.TrimSpace(getEnv("PXE_UEFI_BOOTFILE", "snponly.efi")),
+			BIOSBootFile: strings.TrimSpace(getEnv("PXE_BIOS_BOOTFILE", "undionly.kpxe")),
+			Language:     strings.TrimSpace(getEnv("PXE_LANGUAGE", "en-US")),
+			TFTPDir:      strings.TrimSpace(getEnv("PXE_TFTP_DIR", "media/pxe/tftp")),
+			UEFIMode:     strings.ToLower(strings.TrimSpace(getEnv("PXE_UEFI_MODE", "signed"))),
+		},
 		Wallpaper: WallpaperConfig{
 			MediaDir:              strings.TrimSpace(getEnv("WALLPAPER_MEDIA_DIR", "media/wallpaper")),
 			MaxUploadBytes:        getEnvInt64("WALLPAPER_MAX_UPLOAD_BYTES", 10<<20),
@@ -481,6 +518,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.Face.EmbeddingKeySecret == "" {
 		cfg.Face.EmbeddingKeySecret = cfg.JWT.Secret
+	}
+	if cfg.OSDeploy.ServerIP == "" && net.ParseIP(cfg.Server.Host).To4() != nil && cfg.Server.Host != "0.0.0.0" {
+		cfg.OSDeploy.ServerIP = cfg.Server.Host
+	}
+	if cfg.OSDeploy.HTTPBase == "" && cfg.OSDeploy.ServerIP != "" {
+		cfg.OSDeploy.HTTPBase = fmt.Sprintf("http://%s:%d", cfg.OSDeploy.ServerIP, cfg.Server.Port)
 	}
 
 	return cfg, nil
