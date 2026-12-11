@@ -2,8 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Info, Loader2 } from 'lucide-react';
-import { useRouter } from 'next/navigation';
+import { Info, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { WallpaperCard } from '@/components/settings/WallpaperCard';
@@ -250,7 +249,6 @@ const LABELS = Object.fromEntries(
 ) as Record<FlagKey, string>;
 
 export default function RuntimePoliciesPage() {
-  const router = useRouter();
   const qc = useQueryClient();
   const { data, isLoading, error } = useQuery({
     queryKey: ['runtime-settings'],
@@ -324,12 +322,6 @@ export default function RuntimePoliciesPage() {
     <div className="w-full animate-fade-in space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
-          <button
-            onClick={() => router.push('/settings')}
-            className="flex items-center gap-2 text-sm text-primary hover:underline mb-3"
-          >
-            <ArrowLeft className="w-4 h-4" /> Back to Settings
-          </button>
           <h2 className="font-display font-bold text-xl text-foreground">Runtime Policies</h2>
           <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
             Switch features on or off for every PC and set one desktop wallpaper for all of them. A change
