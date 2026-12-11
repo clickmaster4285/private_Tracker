@@ -182,6 +182,9 @@ public class AppConfig
     /// </summary>
     public bool WebcamEnabled { get; init; } = true;
     public int WebcamFps { get; init; } = 15;
+    /// <summary>Webcam picture size asked from the camera (ScreenGuard v3.1 handover: 1280x720). <c>ALPHA_WEBCAM_WIDTH</c> / <c>_HEIGHT</c>.</summary>
+    public int WebcamWidth { get; init; } = 1280;
+    public int WebcamHeight { get; init; } = 720;
     /// <summary>false (default) = webcam on for the whole shift, off outside it; true = on 24/7 while logged in.</summary>
     public bool WebcamAlwaysOn { get; init; } = false;
     /// <summary>Split view: webcam inset width as % of the frame (screen fills the rest).</summary>
@@ -243,6 +246,9 @@ public class AppConfig
     /// no "is it pointed at the screen" score, no streak. <c>ALPHA_SCREENGUARD_LOCK_ON_ANY_PHONE</c>.
     /// </summary>
     public bool ScreenGuardLockOnAnyPhone { get; init; } = true;
+    /// <summary>v3.1 handover phone rule: every phone that is not a mouse is a PHONE hit (no desk / ear rules, no
+    /// capture score); the alert fires after STREAK_ON hits in a row. <c>ALPHA_SCREENGUARD_MERGED_PHONE</c> (default true).</summary>
+    public bool ScreenGuardMergedPhone { get; init; } = true;
     public double ScreenGuardSnapshotCooldownSec { get; init; } = 3.0;
     public double ScreenGuardPrimaryMinHFrac { get; init; } = 0.14;
     public double ScreenGuardAbsentGraceSec { get; init; } = 1.5;
@@ -377,6 +383,9 @@ public class AppConfig
             StreamDefaultSource = (GetEnv("ALPHA_STREAM_DEFAULT_SOURCE") ?? "split").Trim().ToLowerInvariant(),
             WebcamEnabled = GetEnv("ALPHA_WEBCAM_ENABLED") is not ("0" or "false" or "False"),
             WebcamFps = Math.Clamp(int.TryParse(GetEnv("ALPHA_WEBCAM_FPS"), out var camFps) ? camFps : 15, 5, 30),
+            // 0 = the largest size the camera gives, up to 1920x1080.
+            WebcamWidth = int.TryParse(GetEnv("ALPHA_WEBCAM_WIDTH"), out var camW) && camW <= 0 ? 0 : Math.Clamp(camW == 0 ? 1280 : camW, 320, 1920),
+            WebcamHeight = int.TryParse(GetEnv("ALPHA_WEBCAM_HEIGHT"), out var camH) && camH <= 0 ? 0 : Math.Clamp(camH == 0 ? 720 : camH, 240, 1080),
             WebcamAlwaysOn = GetEnv("ALPHA_WEBCAM_ALWAYS_ON") is "1" or "true" or "True",
             StreamSplitCamPercent = Math.Clamp(int.TryParse(GetEnv("ALPHA_STREAM_SPLIT_CAM_PERCENT"), out var camPct) ? camPct : 25, 10, 50),
             ScreenGuardEnabled = GetEnv("ALPHA_SCREENGUARD_ENABLED") is not ("0" or "false" or "False"),
@@ -411,6 +420,7 @@ public class AppConfig
             ScreenGuardMaxCpuDuty = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_CPU_DUTY"), 0.5), 0.1, 1.0),
             ScreenGuardLockOnAlert = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ALERT") is not ("0" or "false" or "False"),
             ScreenGuardLockOnAnyPhone = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ANY_PHONE") is not ("0" or "false" or "False"),
+            ScreenGuardMergedPhone = GetEnv("ALPHA_SCREENGUARD_MERGED_PHONE") is not ("0" or "false" or "False"),
             ScreenGuardOpenCvThreads = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_OPENCV_THREADS"), out var sgCv) ? sgCv : 1, 1, 8),
             ScreenGuardAlertHoldSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_ALERT_HOLD_SEC"), 0), 0, 30),
             ScreenGuardStreakOff = Math.Clamp(int.TryParse(GetEnv("ALPHA_SCREENGUARD_STREAK_OFF"), out var sgOff) ? sgOff : 3, 1, 20),

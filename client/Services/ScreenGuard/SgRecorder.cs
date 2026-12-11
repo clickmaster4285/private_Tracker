@@ -190,7 +190,13 @@ public sealed class SgRecorder : IDisposable
             var o = det.Outcomes[i];
             Scalar col;
             string lbl;
-            if (o.Status == "ACTIVE")
+            if (o.Status == "PHONE")
+            {
+                // v3.1 merged phone class: red while the alert is on, orange while the streak builds.
+                col = alertActive ? new Scalar(40, 40, 245) : new Scalar(0, 180, 255);
+                lbl = $"PHONE {o.P:0.00} ({Math.Min(posStreak, streakOn)}/{streakOn})";
+            }
+            else if (o.Status == "ACTIVE")
             {
                 col = alertActive ? new Scalar(40, 40, 245) : new Scalar(0, 180, 255);
                 lbl = $"PHONE CAPTURE {o.P:0.00} ({Math.Min(posStreak, streakOn)}/{streakOn})";

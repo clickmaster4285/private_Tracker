@@ -88,6 +88,8 @@ public sealed record ScreenGuardOptions
     public double LoginFaceThreshold { get; init; } = 0.45;
     /// <summary>Any detected phone = alert on the first phone check (no capture score, no streak).</summary>
     public bool LockOnAnyPhone { get; init; }
+    /// <summary>v3.1 handover phone rule: any non-mouse phone is a PHONE hit, alert after StreakOn hits.</summary>
+    public bool MergedPhone { get; init; }
 
     public static ScreenGuardOptions FromConfig(AppConfig c) => new()
     {
@@ -128,6 +130,7 @@ public sealed record ScreenGuardOptions
         RequireLoginFace = c.ScreenGuardUseLoginFace,
         CaptureDuty = c.ScreenGuardMaxCpuDuty,
         LockOnAnyPhone = c.ScreenGuardLockOnAnyPhone,
+        MergedPhone = c.ScreenGuardMergedPhone,
     };
 }
 
@@ -663,7 +666,8 @@ public sealed class SgEngine : IDisposable
             // screen" score, no waiting for a streak of slow CPU checks).
             // A phone box the mouse model vetoed is a computer mouse, never a phone in view.
             phoneSeen = _opt.LockOnAnyPhone && det.Outcomes.Any(o => o.Tag != "SAFE: MOUSE");
-            if (maxP >= _capture.AlertThresh || phoneSeen)
+            var phoneHit = _opt.MergedPhone ? maxP > 0.0 : maxP >= _capture.AlertThresh;
+            if (phoneHit || phoneSeen)
             {
                 PosStreak++;
                 _safeStreak = 0;
@@ -694,7 +698,7 @@ public sealed class SgEngine : IDisposable
                 if (o.Tag == "SAFE: DESK REST") _statSafeDesk++;
                 else if (o.Tag == "SAFE: EAR CALL") _statSafeEar++;
                 else if (o.Status == "PASSIVE") _statPassive++;
-                else if (o.Status == "ACTIVE") _statActive++;
+                else if (o.Status is "ACTIVE" or "PHONE") _statActive++;
             }
             _statMaxP = Math.Max(_statMaxP, maxP);
         }
@@ -727,7 +731,7 @@ public sealed class SgEngine : IDisposable
         if (fresh) EmitGadgetAlerts(det, annotated, activePid, frontS, mono);
 
         var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS,
-            phoneAlert: fresh && phoneSeen);
+            phoneAlert: fresh && (phoneSeen || (_opt.MergedPhone && maxP > 0.0)));
 
         var status = new JsonObject
         {

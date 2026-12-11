@@ -48,7 +48,7 @@ func TestScreenGuardWearableAlertsAreInboxAlertsWithoutLock(t *testing.T) {
 
 func TestScreenGuardModelAllowlistIsV31Flat(t *testing.T) {
 	want := map[string]bool{"detector_model.onnx": true, "fusion_model.onnx": true, "fusion_config.json": true,
-		"pose_model.onnx": true, "mouse_model.onnx": true, "yunet.onnx": true, "sface_model.onnx": true}
+		"pose_model.onnx": true, "mouse_model.onnx": true}
 	if len(ScreenGuardModelNames) != len(want) {
 		t.Fatalf("allowlist = %v", ScreenGuardModelNames)
 	}

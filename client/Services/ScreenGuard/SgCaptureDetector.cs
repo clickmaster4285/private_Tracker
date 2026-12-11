@@ -95,12 +95,15 @@ public sealed class SgCaptureDetector : IDisposable
         _wristZoomConf = opt.WristZoomConf;
         MouseVeto = opt.MouseVeto;
         WristZoom = opt.WristZoom;
+        MergedPhone = opt.MergedPhone;
         AlertThresh = Math.Max(opt.Threshold, ckptTau);
     }
 
     public double AlertThresh { get; set; }
     public bool MouseVeto { get; set; }
     public bool WristZoom { get; set; }
+    /// <summary>v3.1 handover: every non-mouse phone = PHONE (p = Stage 1 confidence); no Stage 2 / Stage 3.</summary>
+    public bool MergedPhone { get; set; }
     public bool HasMouseModel => _mouse is not null;
     public int Stage1ImgSz => InputSize(_stage1, 640).H;
     public double WatchConf => _classConf[ClsWatch];
@@ -528,6 +531,13 @@ public sealed class SgCaptureDetector : IDisposable
                 vetoed++;
                 continue;
             }
+            if (MergedPhone)
+            {
+                // v3.1 single merged class: passive / calling / desk / active are all PHONE.
+                var cf = (double)mobiles[i].Conf;
+                outcomes[i] = new MobileOutcome("PHONE", $"PHONE {cf:0.00}", cf);
+                continue;
+            }
             var cand = SgGeometry.ToXywhn(mobiles[i], w, h);
             var safe = SgGeometry.Stage2SafeReason(cand, faceXywhns, w, h);
             if (safe is not null)
@@ -544,7 +554,7 @@ public sealed class SgCaptureDetector : IDisposable
             kinRaw.Add(raw);
         }
 
-        var frameMax = 0.0;
+        var frameMax = MergedPhone && outcomes.Count > 0 ? outcomes.Max(o => o.P) : 0.0;
         if (s3Idx.Count > 0)
         {
             var b = s3Idx.Count;

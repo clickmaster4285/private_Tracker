@@ -214,6 +214,32 @@ public sealed class WebcamCaptureService : BackgroundService
         CloseCamera("service_stopping");
     }
 
+    /// <summary>
+    /// Asks the camera for each size from 1920x1080 down and keeps the first one it really delivers
+    /// (a picture of that size). 4K is not asked: it would cost a lot of CPU for every reader.
+    /// </summary>
+    private void SelectLargestSize(VideoCapture cam)
+    {
+        var sizes = new (int W, int H)[] { (1920, 1080), (1600, 1200), (1600, 900), (1280, 960), (1280, 720), (640, 480) };
+        using var probe = new Mat();
+        foreach (var (w, h) in sizes)
+        {
+            try
+            {
+                cam.Set(VideoCaptureProperties.FrameWidth, w);
+                cam.Set(VideoCaptureProperties.FrameHeight, h);
+                var ok = false;
+                for (var i = 0; i < 5 && !ok; i++) ok = cam.Read(probe) && !probe.Empty();
+                if (ok && probe.Width >= w && probe.Height >= h)
+                {
+                    _logger.LogInformation("WebcamCaptureService: largest camera size {W}x{H}", probe.Width, probe.Height);
+                    return;
+                }
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "WebcamCaptureService: size {W}x{H} not accepted", w, h); }
+        }
+    }
+
     private bool TryOpenCamera()
     {
         try
@@ -237,16 +263,21 @@ public sealed class WebcamCaptureService : BackgroundService
                 return false;
             }
 
-            // Set capture dimensions
-            _cam.Set(VideoCaptureProperties.FrameWidth, 640);
-            _cam.Set(VideoCaptureProperties.FrameHeight, 480);
+            // Set capture dimensions. ScreenGuard v3.1 handover reads 1280x720 (small earbuds / watches need
+            // the pixels). ALPHA_WEBCAM_WIDTH/HEIGHT = 0: the largest size this camera gives, up to 1080p.
+            if (_config.WebcamWidth <= 0 || _config.WebcamHeight <= 0) SelectLargestSize(_cam);
+            else
+            {
+                _cam.Set(VideoCaptureProperties.FrameWidth, _config.WebcamWidth);
+                _cam.Set(VideoCaptureProperties.FrameHeight, _config.WebcamHeight);
+            }
             TryBoostCameraLowLight(_cam);
 
             _isWebcamAvailable = true;
             _isWebcamActive = true;
             ClosedOnPurpose = false;
             _lastError = null;
-            _logger.LogInformation("WebcamCaptureService: webcam opened successfully (DirectShow 640x480)");
+            _logger.LogInformation("WebcamCaptureService: webcam opened successfully (DirectShow {W}x{H})", _cam.Get(VideoCaptureProperties.FrameWidth), _cam.Get(VideoCaptureProperties.FrameHeight));
             return true;
         }
         catch (Exception ex)

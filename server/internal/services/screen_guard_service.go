@@ -18,15 +18,14 @@ import (
 
 // ScreenGuardModelNames is the allowlist served to PCs (DeviceAuth). The PC runs ONNX only.
 // ScreenGuard v3.1 (server/models, flat): 4-class detector (face, phone, wristwatch, earbuds),
-// fusion (active vs passive phone), pose, on-demand COCO mouse veto, YuNet + SFace.
+// fusion (active vs passive phone), pose, on-demand COCO mouse veto. Faces use the face lock's
+// det_10g + w600k_r50 (face package routes); YuNet + SFace were removed 2026-12-10.
 var ScreenGuardModelNames = []string{
 	"detector_model.onnx",
 	"fusion_model.onnx",
 	"fusion_config.json",
 	"pose_model.onnx",
 	"mouse_model.onnx",
-	"yunet.onnx",
-	"sface_model.onnx",
 }
 
 var ScreenGuardEventTypes = map[string]bool{

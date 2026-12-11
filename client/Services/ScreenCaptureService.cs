@@ -363,13 +363,21 @@ public sealed class ScreenCaptureService : BackgroundService
             return;
         }
 
-        if (!RuntimeFeatureFlags.LiveStream(_config))
+        if (!_config.StreamEnabled)
         {
             _logger.LogInformation("Screen capture parked (ALPHA_STREAM_ENABLED=false)");
             try { await Task.Delay(Timeout.Infinite, stoppingToken); }
             catch (OperationCanceledException) { }
             return;
         }
+
+        // Off in Runtime Policies: wait and start when the admin switches it back on (no restart needed).
+        try
+        {
+            while (!RuntimeFeatureFlags.LiveStream(_config))
+                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+        }
+        catch (OperationCanceledException) { return; }
 
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
         {

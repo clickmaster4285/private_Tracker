@@ -57,12 +57,26 @@ public sealed class LiveStreamClient : BackgroundService
             return;
         }
 
-        if (!RuntimeFeatureFlags.LiveStream(_config))
+        if (!_config.StreamEnabled)
         {
             _logger.LogInformation("LiveStreamClient parked (ALPHA_STREAM_ENABLED=false)");
             try { await Task.Delay(Timeout.Infinite, stoppingToken); }
             catch (OperationCanceledException) { }
             return;
+        }
+
+        // Live stream switched off in Runtime Policies: wait, and start as soon as the admin switches it
+        // back on (before, the tracker parked for good and needed a restart to stream again).
+        if (!RuntimeFeatureFlags.LiveStream(_config))
+        {
+            _logger.LogInformation("LiveStreamClient waiting: live stream is off in Runtime Policies");
+            try
+            {
+                while (!RuntimeFeatureFlags.LiveStream(_config))
+                    await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+            }
+            catch (OperationCanceledException) { return; }
+            _logger.LogInformation("LiveStreamClient: live stream switched on in Runtime Policies — starting");
         }
 
         var backoffSec = 2;
