@@ -67,6 +67,8 @@ internal sealed class ClientFlags
     /// <summary>ScreenGuard wristwatch / smartwatch and earbuds / handsfree alerts (null = older server → on).</summary>
     public bool? ScreenGuardWatch { get; init; }
     public bool? ScreenGuardEarbuds { get; init; }
+    /// <summary>Runtime Policies "Sync PC clock &amp; time zone" (null = older server → on).</summary>
+    public bool? ClockSync { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -263,6 +265,7 @@ internal static class PolicyBundleParser
             SingleSession = Optional(cf, "singleSession"),
             ScreenGuardWatch = Optional(cf, "screenguardWatch"),
             ScreenGuardEarbuds = Optional(cf, "screenguardEarbuds"),
+            ClockSync = Optional(cf, "clockSync"),
         };
 
         static bool? Optional(JsonElement o, string name) =>

@@ -40,6 +40,20 @@ public static class ScreenGuardPendingStore
     /// <summary>Desktop screenshot that rides with an event (sibling of the webcam .jpg).</summary>
     public static string ScreenPathFor(string jsonPath) => Path.ChangeExtension(jsonPath, ".screen.jpg");
 
+    // Set when an event is queued: the sync worker uploads at once instead of waiting for its next poll.
+    private static readonly SemaphoreSlim Queued = new(0, 1);
+
+    /// <summary>Waits until an event is queued or <paramref name="timeout"/> passes.</summary>
+    public static async Task WaitForQueuedAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        try { await Queued.WaitAsync(timeout, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+    }
+
+    /// <summary>Alert files carry ".a" before the extension so they upload ahead of presence events.</summary>
+    private static bool IsAlertFile(string jsonPath) =>
+        Path.GetFileNameWithoutExtension(jsonPath).EndsWith(".a", StringComparison.Ordinal);
+
     public static void Enqueue(SgEvent ev, string employeeId, string machineId, byte[]? screenJpeg = null)
     {
         ScreenGuardPaths.EnsureDirs();
@@ -62,7 +76,8 @@ public static class ScreenGuardPendingStore
                 ["machineId"] = machineId,
                 ["payload"] = ev.Payload.DeepClone(),
             };
-            var basePath = Path.Combine(ScreenGuardPaths.PendingDir, $"{ev.Timestamp.UtcTicks:D19}_{ev.Id}");
+            var alert = ev.Event.EndsWith("_ALERT", StringComparison.Ordinal);
+            var basePath = Path.Combine(ScreenGuardPaths.PendingDir, $"{ev.Timestamp.UtcTicks:D19}_{ev.Id}{(alert ? ".a" : "")}");
             if (ev.SnapshotJpeg is { Length: > 0 } jpg)
                 File.WriteAllBytes(basePath + ".jpg", jpg);
             if (screenJpeg is { Length: > 0 })
@@ -70,6 +85,7 @@ public static class ScreenGuardPendingStore
             var tmp = basePath + ".json.tmp";
             File.WriteAllText(tmp, doc.ToJsonString());
             File.Move(tmp, basePath + ".json", overwrite: true);
+            if (Queued.CurrentCount == 0) { try { Queued.Release(); } catch (SemaphoreFullException) { } }
         }
         catch
         {
@@ -81,7 +97,8 @@ public static class ScreenGuardPendingStore
     {
         if (!Directory.Exists(ScreenGuardPaths.PendingDir)) return new List<string>();
         return Directory.EnumerateFiles(ScreenGuardPaths.PendingDir, "*.json")
-            .OrderBy(p => Path.GetFileName(p), StringComparer.Ordinal)
+            .OrderBy(p => IsAlertFile(p) ? 0 : 1) // alerts first, then oldest first
+            .ThenBy(p => Path.GetFileName(p), StringComparer.Ordinal)
             .Take(max)
             .ToList();
     }

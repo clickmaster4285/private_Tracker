@@ -11,7 +11,7 @@ namespace client.Services.TimeDateWarning;
 /// On tracker start, then every hour: compare OS clock/timezone to server UTC and
 /// the location-derived IANA zone (IP geo, else shift schedule). When unhealthy,
 /// write <c>timedatewarning/state.json</c> and spawn <c>--timedatewarning</c>.
-/// Never changes the OS clock.
+/// Never changes the OS clock itself — the DLP service's ClockSyncWorker (SYSTEM) does that.
 /// </summary>
 public sealed class TimeDateWarningWorker : BackgroundService
 {

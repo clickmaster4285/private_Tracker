@@ -13,8 +13,12 @@ import (
 )
 
 type TimeAttendanceHandler struct {
-	service *services.TimeAttendanceService
+	service  *services.TimeAttendanceService
+	timezone string // org time zone (DEFAULT_SHIFT_TIMEZONE); PCs set their zone from it
 }
+
+// SetTimezone sets the org IANA zone returned by GET /server-time (PC clock sync).
+func (h *TimeAttendanceHandler) SetTimezone(tz string) { h.timezone = tz }
 
 func NewTimeAttendanceHandler(service *services.TimeAttendanceService) *TimeAttendanceHandler {
 	return &TimeAttendanceHandler{service: service}
@@ -38,7 +42,11 @@ func (h *TimeAttendanceHandler) GetMySchedule(c echo.Context) error {
 func (h *TimeAttendanceHandler) ServerTime(c echo.Context) error {
 	now := time.Now().UTC()
 	c.Response().Header().Set("Date", now.Format(http.TimeFormat))
-	return c.JSON(http.StatusOK, map[string]string{"nowUtc": now.Format(time.RFC3339Nano)})
+	out := map[string]string{"nowUtc": now.Format(time.RFC3339Nano)}
+	if h.timezone != "" {
+		out["timezone"] = h.timezone
+	}
+	return c.JSON(http.StatusOK, out)
 }
 
 func (h *TimeAttendanceHandler) ListHolidays(c echo.Context) error {

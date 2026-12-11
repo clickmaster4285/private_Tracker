@@ -3429,6 +3429,8 @@ export interface RuntimeSettings {
   screenguardWatch: boolean;
   /** ScreenGuard: alert when earbuds / a handsfree are seen on the employee (alert only). */
   screenguardEarbuds: boolean;
+  /** PC clock + time zone set from the server (install, then every 15 min). Default on. */
+  clockSync: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

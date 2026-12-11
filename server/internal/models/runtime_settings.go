@@ -31,7 +31,9 @@ type OrgRuntimeSettings struct {
 	// earbuds / handsfree. Need ScreenGuard on.
 	ScreenGuardWatch   bool      `json:"screenguardWatch"`
 	ScreenGuardEarbuds bool      `json:"screenguardEarbuds"`
-	UpdatedAt          time.Time `json:"updatedAt"`
+	// PC clock + time zone set from the API server (migration 110). Default on.
+	ClockSync bool      `json:"clockSync"`
+	UpdatedAt time.Time `json:"updatedAt"`
 	UpdatedBy          *string   `json:"updatedBy,omitempty"`
 }
 
@@ -59,11 +61,13 @@ type ClientFlagsWire struct {
 	// nil = a version published before migration 107: omitted, the PC uses its default (on).
 	ScreenGuardWatch   *bool `json:"screenguardWatch,omitempty"`
 	ScreenGuardEarbuds *bool `json:"screenguardEarbuds,omitempty"`
+	// nil = a version published before migration 110: omitted, the PC uses its default (on).
+	ClockSync *bool `json:"clockSync,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	port := s.PortBlock
-	watch, earbuds := s.ScreenGuardWatch, s.ScreenGuardEarbuds
+	watch, earbuds, clock := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync
 	return ClientFlagsWire{
 		UsbBlock:           s.UsbBlock,
 		FileTransferBlock:  s.DownloadBlock || s.UploadBlock,
@@ -85,5 +89,6 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		PortBlock:          &port,
 		ScreenGuardWatch:   &watch,
 		ScreenGuardEarbuds: &earbuds,
+		ClockSync:          &clock,
 	}
 }

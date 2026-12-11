@@ -39,7 +39,9 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
             return;
         }
 
-        try { await Task.Delay(Random.Shared.Next(3000, 9000), ct); } catch (OperationCanceledException) { return; }
+        // Short start-up spread only; an alert queued meanwhile wakes the loop at once.
+        await ScreenGuardPendingStore.WaitForQueuedAsync(TimeSpan.FromMilliseconds(Random.Shared.Next(3000, 9000)), ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested) return;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -52,8 +54,9 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
             {
                 _logger.LogDebug(ex, "ScreenGuard sync pass failed");
             }
-            try { await Task.Delay(TimeSpan.FromSeconds(_config.ScreenGuardSyncPollSec), ct); }
-            catch (OperationCanceledException) { break; }
+            // Upload the moment an event is queued; the poll interval is only the fallback.
+            await ScreenGuardPendingStore.WaitForQueuedAsync(TimeSpan.FromSeconds(_config.ScreenGuardSyncPollSec), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested) break;
         }
     }
 

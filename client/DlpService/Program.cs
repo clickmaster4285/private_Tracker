@@ -74,6 +74,7 @@ builder.Services.AddHostedService<SessionSwitchWorker>();
 builder.Services.AddHostedService<LogonHoursWorker>();
 builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
+builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone from the API server (install, then every 15 min)
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
 builder.Services.AddHostedService<BackupWorker>();   // PC Backup: restic + VSS every X days (migration 108)

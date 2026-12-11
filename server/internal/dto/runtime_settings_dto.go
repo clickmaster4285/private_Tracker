@@ -31,4 +31,5 @@ type UpdateRuntimeSettingsRequest struct {
 	PortBlock          *bool `json:"portBlock"`
 	ScreenGuardWatch   *bool `json:"screenguardWatch"`
 	ScreenGuardEarbuds *bool `json:"screenguardEarbuds"`
+	ClockSync          *bool `json:"clockSync"`
 }

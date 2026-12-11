@@ -193,6 +193,19 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
       },
     ],
   },
+  {
+    title: 'Date & time',
+    hint: 'Correct time on every PC, so attendance, shifts and alerts are recorded at the right time.',
+    flags: [
+      {
+        key: 'clockSync',
+        label: 'Sync PC clock & time zone',
+        what: "Sets each PC's clock and time zone from the company server.",
+        on: 'Right after install, and every 15 minutes, a PC whose clock is off by more than 5 seconds — or that is on another time zone — is corrected automatically.',
+        off: "The PC's clock and time zone are left as they are.",
+      },
+    ],
+  },
 ];
 
 /**

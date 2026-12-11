@@ -78,7 +78,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		LiveStream: true, Antivirus: true, CameraGate: true, LoginReboot: true,
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
 		DownloadBlock: false, UploadBlock: false, PortBlock: true,
-		ScreenGuardWatch: true, ScreenGuardEarbuds: true,
+		ScreenGuardWatch: true, ScreenGuardEarbuds: true, ClockSync: true,
 	}
 }
 
@@ -211,6 +211,7 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("portBlock", req.PortBlock)
 	put("screenguardWatch", req.ScreenGuardWatch)
 	put("screenguardEarbuds", req.ScreenGuardEarbuds)
+	put("clockSync", req.ClockSync)
 
 	cascadeRuntimePatch(patch)
 

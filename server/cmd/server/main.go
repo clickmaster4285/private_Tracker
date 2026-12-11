@@ -144,6 +144,7 @@ func main() {
 	rbacHandler := handlers.NewRBACHandler(rbacService)
 	shiftHandler := handlers.NewShiftHandler(shiftService)
 	timeAttendanceHandler := handlers.NewTimeAttendanceHandler(timeAttendanceService)
+	timeAttendanceHandler.SetTimezone(cfg.DefaultShiftTimezone)
 	geofenceHandler := handlers.NewGeofenceHandler(geofenceService)
 
 	iceServers := make([]stream.ICEServerConfig, 0, 2)

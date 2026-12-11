@@ -79,6 +79,7 @@ internal static class ClientFlagsStore
         // Read by the tracker (RuntimeFeatureFlags): null = not published yet → detection on.
         public bool? ScreenGuardWatch { get; set; }
         public bool? ScreenGuardEarbuds { get; set; }
+        public bool? ClockSync { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -101,6 +102,7 @@ internal static class ClientFlagsStore
             UploadBlock = f.UploadBlock,
             ScreenGuardWatch = f.ScreenGuardWatch,
             ScreenGuardEarbuds = f.ScreenGuardEarbuds,
+            ClockSync = f.ClockSync,
         };
 
         public ClientFlags ToFlags() => new()
@@ -124,6 +126,7 @@ internal static class ClientFlagsStore
             UploadBlock = UploadBlock,
             ScreenGuardWatch = ScreenGuardWatch,
             ScreenGuardEarbuds = ScreenGuardEarbuds,
+            ClockSync = ClockSync,
         };
     }
 }

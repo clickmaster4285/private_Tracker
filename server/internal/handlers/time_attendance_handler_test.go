@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"strings"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -38,5 +39,21 @@ func TestServerTimeReturnsDateHeader(t *testing.T) {
 	}
 	if recorder.Header().Get("Date") == "" {
 		t.Fatal("Date header is missing")
+	}
+}
+
+func TestServerTimeIncludesOrgTimezone(t *testing.T) {
+	e := echo.New()
+	recorder := httptest.NewRecorder()
+	context := e.NewContext(httptest.NewRequest(http.MethodGet, "/api/v1/server-time", nil), recorder)
+	handler := NewTimeAttendanceHandler(nil)
+	handler.SetTimezone("Asia/Karachi")
+
+	if err := handler.ServerTime(context); err != nil {
+		t.Fatalf("ServerTime returned error: %v", err)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, `"timezone":"Asia/Karachi"`) || !strings.Contains(body, `"nowUtc"`) {
+		t.Fatalf("body = %s, want nowUtc and timezone", body)
 	}
 }
