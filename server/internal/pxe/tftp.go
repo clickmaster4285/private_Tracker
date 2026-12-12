@@ -36,6 +36,10 @@ type TFTP struct {
 	Root    string
 	Allowed map[string]bool                        // lower-case file names served from Dir
 	OnServe func(remote *net.UDPAddr, file string) // called when a transfer starts
+	// OnProgress (optional) reports a transfer that has delivered data: about once a second
+	// while it runs (state "running"), then once with "done" or "stopped" (client went silent
+	// or aborted part-way). Transfers that end before the first block (size probes) are not reported.
+	OnProgress func(remote *net.UDPAddr, file string, sent, total int64, state string)
 }
 
 func (t *TFTP) Run(ctx context.Context) error {
@@ -243,7 +247,30 @@ func (t *TFTP) transfer(ctx context.Context, to *net.UDPAddr, req []byte) {
 
 	base := int64(0) // first block not yet acknowledged
 	retries := 0
+	sentBytes := func() int64 {
+		if b := base * int64(blk); b < size {
+			return b
+		}
+		return size
+	}
+	lastReport := time.Time{}
+	if t.OnProgress != nil {
+		defer func() {
+			if base == 0 {
+				return // size probe / never started
+			}
+			state := "stopped"
+			if base >= total {
+				state = "done"
+			}
+			t.OnProgress(to, name, sentBytes(), size, state)
+		}()
+	}
 	for base < total {
+		if t.OnProgress != nil && base > 0 && time.Since(lastReport) >= time.Second {
+			lastReport = time.Now()
+			t.OnProgress(to, name, sentBytes(), size, "running")
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -277,7 +304,9 @@ func (t *TFTP) transfer(ctx context.Context, to *net.UDPAddr, req []byte) {
 		}
 		if progressed {
 			retries = 0
-		} else if retries++; retries > 8 {
+		} else if retries++; retries > 30 {
+			// ~60 s of silence (2 s per try). 8 tries (~18 s) dropped a 630 MB boot.wim
+			// three-quarters through on a lab PC that paused briefly.
 			log.Printf("[pxe] tftp: %s to %s timed out at block %d", name, to, base)
 			return
 		}

@@ -176,11 +176,12 @@ func (s *ProxyDHCP) Run(ctx context.Context) error {
 	if bind == "" {
 		bind = s.ServerIP.String()
 	}
-	c67, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(bind), Port: 67})
+	bindIP := net.ParseIP(bind)
+	c67, err := listenDHCP(ctx, bindIP, 67)
 	if err != nil {
 		return err
 	}
-	c4011, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(bind), Port: 4011})
+	c4011, err := listenDHCP(ctx, bindIP, 4011)
 	if err != nil {
 		c67.Close()
 		return err
@@ -225,7 +226,13 @@ func (s *ProxyDHCP) serve(ctx context.Context, conn *net.UDPConn, port4011 bool)
 		case !port4011 && mt == dhcpDiscover:
 			reply = dhcpOffer
 		case !port4011 && mt == dhcpRequest:
-			// Only when the client addressed us (option 54 = our IP).
+			// Only when the client addressed us (option 54 = our IP) and is not taking an
+			// address lease (option 50): a real DHCP server on this same machine (dnsmasq)
+			// shares our IP, and an ACK with yiaddr=0 to its lease REQUEST makes the PC
+			// DECLINE the address.
+			if _, lease := p.options[50]; lease {
+				break
+			}
 			if sid := p.options[54]; len(sid) == 4 && net.IP(sid).Equal(s.ServerIP) {
 				reply = dhcpAck
 			}

@@ -3161,6 +3161,13 @@ export interface OsDeployPc {
   approvedAt: string | null;
   installStartedAt: string | null;
   installedAt: string | null;
+  /** Live view, recomputed on every request. */
+  activity: string;
+  activityTone: 'active' | 'ok' | 'warn' | 'idle';
+  percent: number | null;
+  trackerVersion: string;
+  trackerLastSeenAt: string | null;
+  trackerOnline: boolean;
 }
 
 export const osDeployApi = {

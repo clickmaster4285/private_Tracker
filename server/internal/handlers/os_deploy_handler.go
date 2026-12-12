@@ -72,6 +72,15 @@ type OSDeployHandler struct {
 	dhcpUp   bool
 	tftpUp   bool
 	tftpMACs map[string]string // client IP → last MAC seen in DHCP (TFTP stage tracking)
+	boot     map[string]*bootProgress // client IP → live boot-image download (TFTP), in memory only
+}
+
+// bootProgress is the live state of a PC's boot-image download over TFTP.
+type bootProgress struct {
+	File        string
+	Sent, Total int64
+	State       string // running | done | stopped
+	At          time.Time
 }
 
 func NewOSDeployHandler(pool *pgxpool.Pool, cfg config.OSDeployConfig, credentialKey string,
@@ -86,7 +95,7 @@ func NewOSDeployHandler(pool *pgxpool.Pool, cfg config.OSDeployConfig, credentia
 		}
 	}
 	return &OSDeployHandler{pool: pool, cfg: cfg, key: key, access: access, releases: releases,
-		tftpMACs: map[string]string{}}, nil
+		tftpMACs: map[string]string{}, boot: map[string]*bootProgress{}}, nil
 }
 
 func normMAC(s string) string {
@@ -146,7 +155,8 @@ func (h *OSDeployHandler) Start(ctx context.Context) {
 			allowed[strings.ToLower(f)] = true
 		}
 	}
-	t := &pxe.TFTP{BindIP: ip.String(), Dir: h.cfg.BootDir, Root: h.cfg.TFTPDir, Allowed: allowed, OnServe: h.onTFTP}
+	t := &pxe.TFTP{BindIP: ip.String(), Dir: h.cfg.BootDir, Root: h.cfg.TFTPDir, Allowed: allowed, OnServe: h.onTFTP,
+		OnProgress: h.onTFTPProgress}
 	go func() {
 		h.setUp(false, true)
 		log.Printf("[os-deploy] TFTP on %s:69 from %s", ip, h.cfg.BootDir)
@@ -187,6 +197,35 @@ func (h *OSDeployHandler) onTFTP(remote *net.UDPAddr, file string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		h.advanceStage(ctx, mac, "tftp", remote.IP.String())
+	}
+}
+
+// onTFTPProgress keeps the live boot-image download state per PC (big files only: boot.wim).
+// A download that stops part-way is also saved as the PC's last error, so the page says what to do.
+func (h *OSDeployHandler) onTFTPProgress(remote *net.UDPAddr, file string, sent, total int64, state string) {
+	if total < 8<<20 {
+		return // boot manager, BCD, fonts: too small to matter
+	}
+	ip := remote.IP.String()
+	h.mu.Lock()
+	prev := h.boot[ip]
+	h.boot[ip] = &bootProgress{File: file, Sent: sent, Total: total, State: state, At: time.Now()}
+	h.mu.Unlock()
+	if state == "running" && prev != nil && prev.State == "running" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	switch state {
+	case "running": // a new download started: clear an earlier "stopped" message
+		_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET last_error = '', last_seen_at = NOW(), updated_at = NOW()
+			WHERE ip = $1 AND status IN ('waiting', 'approved') AND last_error LIKE 'Boot download stopped%'`, ip)
+	case "stopped":
+		pct := sent * 100 / total
+		log.Printf("[os-deploy] boot download to %s stopped at %d%% (%s)", ip, pct, file)
+		_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET last_error = $2, updated_at = NOW()
+			WHERE ip = $1 AND status IN ('waiting', 'approved')`, ip,
+			fmt.Sprintf("Boot download stopped at %d%%. Restart the PC and choose network boot (F12).", pct))
 	}
 }
 
@@ -901,6 +940,84 @@ type osDeployPC struct {
 	ApprovedAt       *time.Time `json:"approvedAt"`
 	InstallStartedAt *time.Time `json:"installStartedAt"`
 	InstalledAt      *time.Time `json:"installedAt"`
+	// Live view (computed on every request; the page refreshes every 5 s).
+	Activity          string     `json:"activity"`     // what the PC is doing right now, in plain words
+	ActivityTone      string     `json:"activityTone"` // active | ok | warn | idle
+	Percent           *int       `json:"percent"`      // boot-image download progress, when downloading
+	TrackerVersion    string     `json:"trackerVersion"`
+	TrackerLastSeenAt *time.Time `json:"trackerLastSeenAt"`
+	TrackerOnline     bool       `json:"trackerOnline"`
+}
+
+// liveActivity fills the live fields of p (raw MAC in mac).
+func (h *OSDeployHandler) liveActivity(ctx context.Context, p *osDeployPC, mac string) {
+	now := time.Now()
+	var ver string
+	var seen time.Time
+	if err := h.pool.QueryRow(ctx, `SELECT COALESCE(client_version, ''), last_seen_at FROM machines
+		WHERE regexp_replace(lower(mac_address), '[^0-9a-f]', '', 'g') LIKE '%' || $1 || '%'
+		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&ver, &seen); err == nil {
+		p.TrackerVersion = strings.TrimSuffix(ver, ".0")
+		p.TrackerLastSeenAt = &seen
+		p.TrackerOnline = now.Sub(seen) < 3*time.Minute
+		if p.TrackerOnline {
+			p.Activity, p.ActivityTone = "Windows running, tracker v"+p.TrackerVersion+" online", "ok"
+		} else {
+			p.Activity, p.ActivityTone = "Tracker v"+p.TrackerVersion+" offline (PC off or disconnected)", "idle"
+		}
+		return
+	}
+	var bp *bootProgress
+	if p.IP != "" {
+		h.mu.Lock()
+		if b := h.boot[p.IP]; b != nil && now.Sub(b.At) < 30*time.Minute {
+			c := *b
+			bp = &c
+		}
+		h.mu.Unlock()
+	}
+	quiet := now.Sub(p.LastSeenAt)
+	early := p.Stage == "dhcp" || p.Stage == "tftp" || p.Stage == "ipxe"
+	switch {
+	case p.Status == "ignored":
+		p.Activity, p.ActivityTone = "Ignored: starts from its own disk", "idle"
+	case p.Status == "failed":
+		p.Activity, p.ActivityTone = "Install failed: see the message under Status", "warn"
+	case p.Status == "installed":
+		p.Activity, p.ActivityTone = "Installed; the tracker has not reported yet", "idle"
+	case p.Status == "windows_ready":
+		p.Activity, p.ActivityTone = "Windows started, installing the tracker…", "active"
+	case p.Status == "installing" && !early:
+		mins := 0
+		if p.InstallStartedAt != nil {
+			mins = int(now.Sub(*p.InstallStartedAt).Minutes())
+		}
+		if mins <= 45 {
+			p.Activity, p.ActivityTone = fmt.Sprintf("Windows Setup is installing Windows (%d min so far, usually 10–25)", mins), "active"
+		} else {
+			p.Activity, p.ActivityTone = fmt.Sprintf("Windows Setup is taking longer than usual (%d min): check the PC's screen", mins), "warn"
+		}
+	case bp != nil && bp.State == "running" && now.Sub(bp.At) < 15*time.Second:
+		pct := int(bp.Sent * 100 / bp.Total)
+		p.Percent = &pct
+		p.Activity, p.ActivityTone = fmt.Sprintf("Downloading Windows Setup boot image: %d%% (%d of %d MB)", pct, bp.Sent>>20, bp.Total>>20), "active"
+	case bp != nil && bp.State == "running":
+		pct := int(bp.Sent * 100 / bp.Total)
+		p.Percent = &pct
+		p.Activity, p.ActivityTone = fmt.Sprintf("Boot image download paused at %d%%: waiting for the PC…", pct), "warn"
+	case bp != nil && bp.State == "stopped" && early:
+		p.Activity, p.ActivityTone = fmt.Sprintf("Boot download stopped at %d%%: restart the PC and choose network boot (F12)", bp.Sent*100/bp.Total), "warn"
+	case bp != nil && bp.State == "done" && early:
+		p.Activity, p.ActivityTone = "Boot image downloaded, starting Windows Setup…", "active"
+	case p.Status == "waiting":
+		p.Activity, p.ActivityTone = "Waiting for approval (click Install)", "idle"
+	case early && quiet > 2*time.Minute:
+		p.Activity, p.ActivityTone = "No signal from the PC: restart it and choose network boot (F12)", "warn"
+	case early:
+		p.Activity, p.ActivityTone = "PC is network-booting…", "active"
+	default:
+		p.Activity, p.ActivityTone = "Waiting for the PC", "idle"
+	}
 }
 
 // ListPCs handles GET /api/v1/os-deploy/pcs?search=&status=&page=&perPage=.
@@ -958,8 +1075,12 @@ func (h *OSDeployHandler) ListPCs(c echo.Context) error {
 			return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
 		}
 		p.ComputerName = computerName(s.ComputerPrefix, p.Hostname, p.MAC)
-		p.MAC = prettyMAC(p.MAC)
 		list = append(list, p)
+	}
+	rows.Close()
+	for i := range list {
+		h.liveActivity(ctx, &list[i], list[i].MAC)
+		list[i].MAC = prettyMAC(list[i].MAC)
 	}
 	totalPages := (total + per - 1) / per
 	return c.JSON(http.StatusOK, map[string]any{"data": list, "page": page, "perPage": per, "total": total, "totalPages": totalPages})

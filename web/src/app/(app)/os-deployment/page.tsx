@@ -29,6 +29,29 @@ const STATUS: Record<OsDeployStatus, { label: string; cls: string }> = {
   ignored: { label: 'Ignored', cls: 'bg-muted text-muted-foreground' },
 };
 
+// What the status chip says: the tracker reporting in beats the stored approval state
+// ("Install again" leaves an installed PC "approved", which read as "Starting install…").
+function statusOf(p: OsDeployPc): { label: string; cls: string } {
+  if (p.trackerVersion) {
+    return p.trackerOnline
+      ? { label: 'Installed · tracker online', cls: 'bg-success/15 text-success' }
+      : { label: 'Installed · tracker offline', cls: 'bg-muted text-muted-foreground' };
+  }
+  if (p.status === 'approved') {
+    if (p.activityTone === 'warn') return { label: 'Stopped: needs a restart', cls: 'bg-warning/15 text-warning' };
+    if (p.stage === 'dhcp') return { label: 'Approved: waiting for the PC', cls: 'bg-primary/15 text-primary' };
+    return { label: 'Starting Windows Setup…', cls: 'bg-primary/15 text-primary' };
+  }
+  return STATUS[p.status] ?? STATUS.waiting;
+}
+
+const TONE: Record<OsDeployPc['activityTone'], string> = {
+  active: 'text-primary',
+  ok: 'text-success',
+  warn: 'text-warning',
+  idle: 'text-muted-foreground',
+};
+
 const STAGE: Record<OsDeployPc['stage'], string> = {
   dhcp: 'Asked to boot',
   tftp: 'Boot program sent',
@@ -447,7 +470,7 @@ function OsDeploymentInner() {
           </thead>
           <tbody>
             {rows.map((p) => {
-              const st = STATUS[p.status] ?? STATUS.waiting;
+              const st = statusOf(p);
               const stuckBoot = p.status === 'waiting' && (p.stage === 'dhcp' || p.stage === 'tftp')
                 && Date.now() - new Date(p.lastSeenAt).getTime() > 90_000;
               return (
@@ -497,8 +520,24 @@ function OsDeploymentInner() {
                       </div>
                     )}
                   </td>
-                  <td className="px-4 py-3 text-xs text-muted-foreground">
-                    {STAGE[p.stage]}
+                  <td className="px-4 py-3 text-xs text-muted-foreground max-w-[280px]">
+                    {p.activity && (
+                      <div className={`font-medium mb-1 inline-flex items-start gap-1 ${TONE[p.activityTone] ?? ''}`}>
+                        {p.activityTone === 'active' && <Loader2 className="w-3 h-3 mt-0.5 shrink-0 animate-spin" />}
+                        {p.activityTone === 'warn' && <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />}
+                        {p.activityTone === 'ok' && <CheckCircle2 className="w-3 h-3 mt-0.5 shrink-0" />}
+                        <span>{p.activity}</span>
+                      </div>
+                    )}
+                    {p.percent != null && (
+                      <div className="h-1.5 w-full max-w-[200px] rounded bg-muted overflow-hidden mb-1">
+                        <div className="h-full bg-primary transition-all" style={{ width: `${p.percent}%` }} />
+                      </div>
+                    )}
+                    {p.trackerLastSeenAt && !p.trackerOnline && (
+                      <div title={formatDateTime(p.trackerLastSeenAt)}>Tracker last seen {formatRelative(p.trackerLastSeenAt)}</div>
+                    )}
+                    <div>Step: {STAGE[p.stage]}</div>
                     {p.installStartedAt && <div title={formatDateTime(p.installStartedAt)}>Started {formatRelative(p.installStartedAt)}</div>}
                     {p.installedAt && <div title={formatDateTime(p.installedAt)}>Done {formatRelative(p.installedAt)}</div>}
                   </td>
