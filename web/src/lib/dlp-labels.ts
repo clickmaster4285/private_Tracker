@@ -53,6 +53,7 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   disk_changed: 'Disk / volume changed',
   power_button: 'Power button / shutdown',
   power_suspend: 'Sleep / hibernate',
+  machine_disconnected: 'PC disconnected from server',
 };
 
 /** What the client actually did when it raised the alert. */

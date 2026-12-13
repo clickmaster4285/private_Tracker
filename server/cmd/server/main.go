@@ -515,6 +515,8 @@ func main() {
 	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
 	// Background loop: a removal with an end time comes back on by itself (one SQL statement / 60 s).
 	machineHandler.StartTrackingStopSweep(sweepCtx, time.Minute)
+	// Background loop: PC last_seen_at went quiet → open machine_disconnected on All Alerts.
+	machineHandler.StartDisconnectAlertSweep(sweepCtx, 30*time.Second)
 
 	// One desktop wallpaper for every PC (Settings → Runtime Policies; migration 104). The web
 	// uploads it (RBAC settings/tracking); PCs get {active, sha256, …} in /machines/self/sync and

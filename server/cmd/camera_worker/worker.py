@@ -32,7 +32,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 WORKER_DIR = Path(__file__).resolve().parent
+# Lives under server/camera_worker or server/cmd/camera_worker — find server/.env either way.
 SERVER_ROOT = WORKER_DIR.parent
+if not (SERVER_ROOT / ".env").is_file():
+    SERVER_ROOT = WORKER_DIR.parent.parent
 SERVER_DOTENV = SERVER_ROOT / ".env"
 FACE_WORKER_DIR = SERVER_ROOT / "face_worker"
 

@@ -391,6 +391,10 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	}
 
 	// Push to open web pages when this sync changed something or the PC came back online.
+	cameBack := !prevSeen.IsZero() && time.Since(prevSeen) > machineDisconnectAfter
+	if cameBack {
+		h.resolveDisconnectAlerts(ctx, mid)
+	}
 	if len(req.Reports) > 0 || len(req.CommandResults) > 0 || req.AdminStatus != nil ||
 		(len(req.Hardware) > 2 && string(req.Hardware) != "null") ||
 		(len(req.LocalAccounts) > 1 && string(req.LocalAccounts) != "null") ||
