@@ -113,8 +113,8 @@
 > - 2026-12-07: **Pakistan Customs / CAU lock-screen design (client).** The face lock
 >   (`--face-verify`), the ScreenGuard warning (`--screenguard-lock`) and the AlphaGate sign-in screen
 >   (`--face-gate`, blue banner, red on a refusal, admin key hint under the info bar) share one painted surface
->   (header "PAKISTAN CUSTOMS / GOVERNMENT OF PAKISTAN", "CAU — Powered by Alpha AI Monitoring", footer "Developed by
->   Clickmasters"; fonts Montserrat Bold/ExtraBold + Inter Regular/Medium/SemiBold/Bold, SIL OFL, embedded from
+>   (header "PAKISTAN CUSTOMS / GOVERNMENT OF PAKISTAN", "CAU — Powered by CIIS", scrolling footer "24X7 MONITORING ◆
+>   Powered by CIIS"; fonts Montserrat Bold/ExtraBold + Inter Regular/Medium/SemiBold/Bold, SIL OFL, embedded from
 >   `Assets/lock/fonts` with one private font collection per file — Inter Regular and Bold share a family name),
 >   `Services/FaceVerify/WinForms/CiisLockScreen.cs` (`CiisLockSurface` + `CiisLockView`): header (CIIS
 >   logo, "GOVERNMENT OF PAKISTAN", tagline, Alpha Monitoring, live clock), red warning banner (last
@@ -1846,13 +1846,13 @@ estic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
 >   raised; `AppAllowEnforcer.Clear` deletes `SrpV2` then NotConfigured. Elevated
 >   `WindowsTeardownCleanup` clears AppLocker + browser policies + firewall via **HNetCfg COM**
 >   (netsh often AppLocker-denied); SYSTEM task runs AppLocker clear. UAC elevate also triggers
->   when AppLocker still Enabled. Client **VERSION 1.4.7**. Lab: [`removeTracker.md`](removeTracker.md).
+>   when AppLocker still Enabled. Client **VERSION 1.4.7**. Lab: [`doc/removeTracker.md`](doc/removeTracker.md).
 >   Verified: `dotnet build` client + DlpService; teardown unit tests. Installer-Parity: next Windows
 >   installer.
 >
-> - 2026-11-11: **Lab playbook [`removeTracker.md`](removeTracker.md).** Windows leftover wipe +
+> - 2026-11-11: **Lab playbook [`doc/removeTracker.md`](doc/removeTracker.md).** Windows leftover wipe +
 >   diagnostics after protected uninstall (AppLocker/SRP/WDAC, hosts, `AlphaAI-DLP-*` FW/PIN via
->   COM, USBSTOR, delete-block ACL). Linked from `README.md` + `TESTING.md` §C. Use when
+>   COM, USBSTOR, delete-block ACL). Linked from `README.md` + `doc/TESTING.md` §C. Use when
 >   `pipeUnlock=False` / Error 1260 / apps still blocked after product remove.
 >
 > - 2026-11-11: **Silent apply — AppLocker updates path + pre-stop service (DlpService).** Staged
@@ -2706,7 +2706,7 @@ estic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
 >   `go build`/`go vet`/`go test` scale+stream ok; `npx tsc --noEmit` clean.
 >
 > - 2026-10-01: **Live stream V3.0 — safety + slow-network resilience (VPS/public internet).**
->   Implements [plan.md](./plan.md) Phase 0 + Phase 1 against the V2 WebRTC SFU. Deploy assumes
+>   Implements [doc/plan.md](./doc/plan.md) Phase 0 + Phase 1 against the V2 WebRTC SFU. Deploy assumes
 >   API on a public VPS domain (not LAN).
 >   - **Phase 0:** `ScreenVp8Encoder` wrap-only (no `VpxImgFree` on managed ptr); ICE `iceReady`
 >     always completed + session CT; web `track.stop()`/`video.pause()` + clear open timer;
@@ -3280,7 +3280,7 @@ estic.exe` (`publish/ensure-restic.sh`: pinned version + zip SHA-256, licence
 >   Change either file, rebuild, and the rail, window title, splash, footer, tray tooltip and installer
 >   filenames all follow — see §6 → *Branding-Single-Source Rule*. No installer-script change was needed:
 >   the embedded resource and the `Assets/**` glob both ship inside `client.dll`. New docs:
->   [FILE_HIERARCHY.md](./FILE_HIERARCHY.md), [WORKFLOW.md](./WORKFLOW.md),
+>   [doc/FILE_HIERARCHY.md](./doc/FILE_HIERARCHY.md), [doc/WORKFLOW.md](./doc/WORKFLOW.md),
 >   [client/UI_ARCHITECTURE.md](./client/UI_ARCHITECTURE.md).
 > - 2026-08-08 (round 2): **Journey noise flood fixed — AppData churn + feedback loop.** Fresh-DB
 >   test showed 374 junk rows appearing with NO user file ops: Chrome/Brave/Edge rewrite
@@ -3669,10 +3669,10 @@ flowchart LR
 
 | Doc | Answers |
 |---|---|
-| [FILE_HIERARCHY.md](./FILE_HIERARCHY.md) | *Where does this file live and who owns it?* — annotated node tree of all three services |
-| [WORKFLOW.md](./WORKFLOW.md) | *How do I do X?* — dev loop, adding a GUI page, re-branding, version bump, adding a runtime asset, release |
-| [TESTING.md](./TESTING.md) | *How do I prove it live?* — curl / Windows lab playbooks (DLP USB + removal code, orphan app-items, …) |
-| [plan.md](./plan.md) | *What is Security & DLP building?* — phased roadmap (P0–P7); P0+P1 shipped |
+| [doc/FILE_HIERARCHY.md](./doc/FILE_HIERARCHY.md) | *Where does this file live and who owns it?* — annotated node tree of all three services |
+| [doc/WORKFLOW.md](./doc/WORKFLOW.md) | *How do I do X?* — dev loop, adding a GUI page, re-branding, version bump, adding a runtime asset, release |
+| [doc/TESTING.md](./doc/TESTING.md) | *How do I prove it live?* — curl / Windows lab playbooks (DLP USB + removal code, orphan app-items, …) |
+| [doc/plan.md](./doc/plan.md) | *What is Security & DLP building?* — phased roadmap (P0–P7); P0+P1 shipped |
 | [client/UI_ARCHITECTURE.md](./client/UI_ARCHITECTURE.md) | *How is the desktop UI built?* — design tokens, style classes, the 6 pages, router, binding patterns |
 | [client/APP_IDENTIFIERS_README.md](./client/APP_IDENTIFIERS_README.md) | *How do I re-brand?* — every consumer of `APP_IDENTIFIERS` (incl. Windows service / DLP pipe names) |
 | [client/VERSION_README.md](./client/VERSION_README.md) | *How do I bump the version?* |
@@ -3954,7 +3954,7 @@ auth, DLP, Asynq workers, and streaming metadata all connect to that database.
 - Every process’s `DB_MAX_OPEN_CONNS` must be budgeted so **Σ pools + reserve ≤ `max_connections`**.
 - Scale by admission control, Redis cache/queue/presence, bounded workers, and optional extra **Go**
   processes — not by adding database servers.
-- Plan of record: [`newplan.md`](./newplan.md).
+- Plan of record: [`doc/newplan.md`](./doc/newplan.md).
 
 ### Scale / Admission Rule (mandatory since 2026-11-10)
 
@@ -4226,7 +4226,7 @@ Administrators offline.” Safe Mode / offline disk remains the IT break-glass p
 5. **Never store a forever plaintext uninstall password** in SQLite or on disk. Replay of a used or
    expired code fails.
 6. **Honesty.** Never claim “Admin cannot uninstall offline.” Document Safe Mode / offline disk in
-   the support runbook (`TESTING.md` / ops notes).
+   the support runbook (`doc/TESTING.md` / ops notes).
 
 ### Cross-Platform Analyzer Safety Rule (mandatory)
 

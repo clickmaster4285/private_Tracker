@@ -2,7 +2,7 @@
 
 How work actually moves through this repo — the loops you run daily, and the gates a change has to clear before it counts as done.
 
-Rules live in [AGENTS.md](./AGENTS.md) §6; this file is the *procedure* for obeying them. File locations: [FILE_HIERARCHY.md](./FILE_HIERARCHY.md).
+Rules live in [AGENTS.md](../AGENTS.md) §6; this file is the *procedure* for obeying them. File locations: [FILE_HIERARCHY.md](./FILE_HIERARCHY.md).
 
 *Last audited: 2026-11-14 — stack is plain HTTP only (TLS/HTTPS / mkcert / installer CA bake removed; see `certs.md`). Prior 2026-11-10: `ALPHA_DLP_DELETE_BLOCK` local switch joins other `ALPHA_DLP_*` keys in `.env` → `generate-windows-vars.sh` → Inno `service.env` / `install-service.ps1` / `EnvBootstrap`. Prior 2026-11-07: client auto-update from server `setup/`. Commands verified against `client/publish/*.sh`, `client/DlpService/install-service.ps1`, `server/Makefile`, `web/package.json`.*
 
@@ -260,5 +260,5 @@ Then the dashboard, if the data is meant to be visible: `web/src/lib/api.ts` fir
 - [ ] New env vars added to `.env` before `encrypt-config.sh`
 - [ ] No hardcoded product names in detection logic — classification comes from OS metadata ([AGENTS.md](./AGENTS.md) §6)
 - [ ] No new literal product name or version string — both come from `APP_IDENTIFIERS` / `VERSION`
-- [ ] Docs updated when the structure moved: [AGENTS.md](./AGENTS.md), [client/ARCHITECTURE.md](./client/ARCHITECTURE.md), [server/ARCHITECTURE.md](./server/ARCHITECTURE.md), [web/ARCHITECTURE.md](./web/ARCHITECTURE.md), [FILE_HIERARCHY.md](./FILE_HIERARCHY.md), [TESTING.md](./TESTING.md) when a live playbook changed
+- [ ] Docs updated when the structure moved: [AGENTS.md](../AGENTS.md), [client/ARCHITECTURE.md](../client/ARCHITECTURE.md), [server/ARCHITECTURE.md](../server/ARCHITECTURE.md), [web/ARCHITECTURE.md](../web/ARCHITECTURE.md), [FILE_HIERARCHY.md](./FILE_HIERARCHY.md), [TESTING.md](./TESTING.md) when a live playbook changed
 - [ ] For DLP/Windows service: installed service starts, USBSTOR toggles under a published block rule, removal-code uninstall works (`ALPHA_DLP_ENABLED=false` leaves tracker identical to pre-DLP)

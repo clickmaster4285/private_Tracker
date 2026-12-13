@@ -285,10 +285,11 @@ func TestNormalizeWallpaperStyle(t *testing.T) {
 		in, want string
 		wantErr  bool
 	}{
-		{"", "fill", false},
-		{"  ", "fill", false},
+		{"", "fit", false},
+		{"  ", "fit", false},
 		{"fill", "fill", false},
 		{"FILL", "fill", false},
+		{"fit", "fit", false},
 		{" Fit ", "fit", false},
 		{"stretch", "stretch", false},
 		{"center", "center", false},
@@ -362,8 +363,8 @@ func TestWallpaperMachineWireFrom(t *testing.T) {
 
 	// A bad stored style never reaches the PC.
 	odd := WallpaperMachineWireFrom(models.OrgWallpaper{Sha256: sha, ContentType: "image/png", Bytes: 1, Style: "zoom", Version: 9})
-	if odd.Style != "fill" {
-		t.Fatalf("unknown style sent as %q, want fill", odd.Style)
+	if odd.Style != "fit" {
+		t.Fatalf("unknown style sent as %q, want fit", odd.Style)
 	}
 }
 

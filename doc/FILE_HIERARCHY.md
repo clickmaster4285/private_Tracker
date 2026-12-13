@@ -4,28 +4,29 @@ Annotated node tree for the whole monorepo. Every directory that holds source is
 
 **How to read it:** ⭐ marks an entry point or a single-source-of-truth file — start there. 🔒 marks a file with a rule attached; changing it without reading the rule breaks something in the field. Generated / vendored trees are marked and should never be edited by hand.
 
-*Last audited: 2026-11-13 (File Download / File Upload DLP rules). Previously 2026-11-11 (24/7 antivirus guard); before that 2026-10-30 (roaming Start/Stop UX through client 2.3.12 — `newplan.md`). Companion docs: [AGENTS.md](./AGENTS.md), [WORKFLOW.md](./WORKFLOW.md), [TESTING.md](./TESTING.md), [plan.md](./plan.md), [newplan.md](./newplan.md) (Fixed/Roaming), [doc/plan.md](./doc/plan.md), [client/ARCHITECTURE.md](./client/ARCHITECTURE.md), [client/UI_ARCHITECTURE.md](./client/UI_ARCHITECTURE.md), [server/ARCHITECTURE.md](./server/ARCHITECTURE.md), [web/ARCHITECTURE.md](./web/ARCHITECTURE.md).*
+*Last audited: 2026-12-13 (root docs moved into `doc/`). Companion docs: [AGENTS.md](../AGENTS.md), [WORKFLOW.md](./WORKFLOW.md), [TESTING.md](./TESTING.md), [plan.md](./plan.md), [newplan.md](./newplan.md), [client/ARCHITECTURE.md](../client/ARCHITECTURE.md), [client/UI_ARCHITECTURE.md](../client/UI_ARCHITECTURE.md), [server/ARCHITECTURE.md](../server/ARCHITECTURE.md), [web/ARCHITECTURE.md](../web/ARCHITECTURE.md).*
 
 ---
 
 ## Root
 
 ```
-Alpha-AI-TrackerV2.0/
+Alpha-AI-Tracker/
 ├── AGENTS.md              ⭐ repo constitution — rules, contracts, completion state. Read first.
-├── FILE_HIERARCHY.md         this file
-├── TESTING.md                live lab playbooks (DLP USB + removal code, orphan app-items, …)
-├── WORKFLOW.md               dev loop, rebrand, add-a-page, release pipeline, DLP installer knobs
-├── plan.md                   Security & DLP phased roadmap (P0+P1 shipped; P2 Web Blocker largely done)
-├── newplan.md                Fixed/Roaming + Start/Stop + hourly control (P0 spine shipped source-build)
-├── doc/plan.md               feature plans (historical; releases now use local setup/)
-├── newplan.md                Scale plan (~1000 agents / one Postgres / Asynq)
+├── README.md                 quick start
+├── doc/                      ⭐ all project docs (plans, workflow, testing, matrices, release notes)
+│   ├── FILE_HIERARCHY.md     this file
+│   ├── TESTING.md            live lab playbooks
+│   ├── WORKFLOW.md           dev loop, rebrand, release pipeline
+│   ├── plan.md               Security & DLP phased roadmap
+│   ├── newplan.md            scale / Fixed-Roaming archive
+│   └── …
 ├── client/                   .NET 10 / Avalonia desktop agent + Windows DlpService
 ├── server/                   Go API + Postgres + Redis (the collector of record)
 └── web/                      Next.js dashboard (the human-facing console)
 ```
 
-There is **no shared monorepo tooling** (no Turborepo/Nx). Each service builds independently; cross-service docs live at the root (plus `doc/` for feature plans), service-scoped docs inside the service.
+There is **no shared monorepo tooling** (no Turborepo/Nx). Each service builds independently; cross-service docs live in `doc/`, service-scoped docs inside the service.
 
 ---
 

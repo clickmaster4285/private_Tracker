@@ -1,6 +1,6 @@
 # Client UI Architecture
 
-**Scope:** the Avalonia desktop GUI only — design tokens, style classes, the six pages, the router, and the binding patterns that hold them together. For services, collectors, storage and the sync pipeline see [ARCHITECTURE.md](./ARCHITECTURE.md). For the repo-wide file tree see [../FILE_HIERARCHY.md](../FILE_HIERARCHY.md).
+**Scope:** the Avalonia desktop GUI only — design tokens, style classes, the six pages, the router, and the binding patterns that hold them together. For services, collectors, storage and the sync pipeline see [ARCHITECTURE.md](./ARCHITECTURE.md). For the repo-wide file tree see [../doc/FILE_HIERARCHY.md](../doc/FILE_HIERARCHY.md).
 
 *Last audited: 2026-11-10 — `--timedatewarning` sibling Avalonia window (clock/TZ health).*
 

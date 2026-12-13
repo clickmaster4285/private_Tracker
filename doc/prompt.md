@@ -37,10 +37,11 @@ known risks. Do not copy assumptions from this file when repository evidence is 
 
 Read only the references relevant to the task:
 
-- `WORKFLOW.md` for development and release procedures.
-- `FILE_HIERARCHY.md` for ownership and file placement.
-- `TESTING.md` for live lab playbooks (DLP USB / removal code, …).
-- `plan.md` for Security & DLP phased roadmap (P0+P1 shipped on `feature_dlp`).
+- `doc/WORKFLOW.md` for development and release procedures.
+- `doc/FILE_HIERARCHY.md` for ownership and file placement.
+- `doc/TESTING.md` for live lab playbooks (DLP USB / removal code, …).
+- `doc/plan.md` for Security & DLP phased roadmap (P0+P1 shipped on `feature_dlp`).
+- `doc/newplan.md` for scale / historical Fixed-Roaming notes.
 - `client/ARCHITECTURE.md`, `client/UI_ARCHITECTURE.md`, and `client/build.md` for client work.
 - `server/ARCHITECTURE.md` for server work.
 - `web/ARCHITECTURE.md` for web work.
@@ -132,7 +133,7 @@ Follow the full definitions in `AGENTS.md`. In particular:
   (`RELEASE_DOWNLOAD_MAX_CONCURRENT`, default 25) with `429` + `Retry-After`; Windows
   `SilentUpdateWorker` spreads starts with `ALPHA_UPDATE_DOWNLOAD_JITTER_SEC` (default 3600) and
   resumes Range after Retry-After — do not rely on per-IP limits alone for a fleet stampede.
-  Canonical plan: `newplan.md`.
+  Canonical plan: `doc/newplan.md`.
 
 ## Verification
 
@@ -172,10 +173,10 @@ Only update docs that the change actually affects — do not rewrite unrelated h
 | Desktop UI structure / pages / tokens | `client/UI_ARCHITECTURE.md` when UI architecture drifted |
 | Server API, migrations, jobs, auth, RBAC | `server/ARCHITECTURE.md` changelog (`Last audited`) |
 | Web routes, RBAC nav, API client shapes | `web/ARCHITECTURE.md` changelog (`Last audited`); route table if a page was added/removed |
-| New/moved ownership paths or key files | `FILE_HIERARCHY.md` |
-| Dev/release procedure, bake/installer gates | `WORKFLOW.md` (`Last audited` line or relevant section) |
-| Lab steps for a feature you changed | `TESTING.md` only when the playbook would otherwise lie |
-| Active phased plan you completed a slice of | `plan.md` / `newplan.md` / `doc/plan.md` status notes when that plan owns the work |
+| New/moved ownership paths or key files | `doc/FILE_HIERARCHY.md` |
+| Dev/release procedure, bake/installer gates | `doc/WORKFLOW.md` (`Last audited` line or relevant section) |
+| Lab steps for a feature you changed | `doc/TESTING.md` only when the playbook would otherwise lie |
+| Active phased plan you completed a slice of | `doc/plan.md` / `doc/newplan.md` status notes when that plan owns the work |
 
 **Do not** invent OpenAPI, fake “verified” claims, or edit branding/version READMEs unless the task
 changed those files’ subject matter.

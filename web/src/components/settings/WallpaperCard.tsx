@@ -29,8 +29,8 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const ACCEPT = 'image/jpeg,image/png';
 
 const STYLES: { value: WallpaperStyle; label: string; hint: string }[] = [
-  { value: 'fill', label: 'Fill (recommended)', hint: 'Covers the whole screen; edges may be cut off.' },
-  { value: 'fit', label: 'Fit', hint: 'The whole picture is visible; bars may show at the sides.' },
+  { value: 'fit', label: 'Fit (recommended)', hint: 'The whole picture is visible; bars may show at the sides.' },
+  { value: 'fill', label: 'Fill', hint: 'Covers the whole screen; edges may be cut off.' },
   { value: 'stretch', label: 'Stretch', hint: 'Stretched to the screen; may look distorted.' },
   { value: 'center', label: 'Center', hint: 'Original size in the middle of the screen.' },
   { value: 'tile', label: 'Tile', hint: 'Repeated across the screen.' },
@@ -83,7 +83,7 @@ export function WallpaperCard() {
 
   const upload = useMutation({
     // Replacing keeps the style that is set now.
-    mutationFn: (file: File) => wallpaperApi.upload(file, data?.active ? data.style : 'fill'),
+    mutationFn: (file: File) => wallpaperApi.upload(file, data?.active ? data.style : 'fit'),
     onSuccess: (resp) => saved(resp, 'Wallpaper published', 'PCs apply it within seconds.'),
     onError: (e) => toast.error('Upload failed', { description: errorText(e) }),
   });

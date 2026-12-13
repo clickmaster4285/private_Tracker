@@ -49,7 +49,7 @@
 > - 2026-11-11: **Protected-uninstall AppLocker + pipe.** Teardown IPC not gated on DLP
 >   enable; longer ApplyTeardownGate timeouts; `AppAllowEnforcer.Clear` deletes SrpV2;
 >   `WindowsTeardownCleanup` AppLocker + FW COM + browser clear (SYSTEM task). **VERSION 1.4.7**.
-> - 2026-11-11: **Lab leftover wipe doc.** See repo [`removeTracker.md`](../removeTracker.md)
+> - 2026-11-11: **Lab leftover wipe doc.** See repo [`doc/removeTracker.md`](../doc/removeTracker.md)
 >   (AppLocker/SRP purge + hosts/FW after protected uninstall). Linked from TESTING §C.
 > - 2026-11-11: **Silent apply AppLocker + pre-stop.** SYSTEM-only allow
 >   `%ProgramData%\<mutex>\updates\*`; fingerprint `v7`; helper stops service before Inno;

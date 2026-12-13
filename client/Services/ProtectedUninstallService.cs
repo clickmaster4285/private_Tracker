@@ -374,7 +374,7 @@ public sealed class ProtectedUninstallService
             {
                 failedOp = "clear_applocker";
                 detail =
-                    "AppLocker Exe still Enabled — reboot may be required; see removeTracker.md";
+                    "AppLocker Exe still Enabled — reboot may be required; see doc/removeTracker.md";
             }
 
             Set(progress, "teardown", "Verifying remaining services");

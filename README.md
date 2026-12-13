@@ -10,11 +10,11 @@ DLP (USB / Web Blocker / alerts / protected uninstall).
 | **Server** | Go (Echo) + PostgreSQL + Redis | API, policy publish, auth, live-stream SFU |
 | **Web** | Next.js (React) | Admin console |
 
-Current client version: see [`client/VERSION`](./client/VERSION). Release history: [`RELEASE_NOTES.md`](./RELEASE_NOTES.md).
+Current client version: see [`client/VERSION`](./client/VERSION). Release history: [`doc/RELEASE_NOTES.md`](./doc/RELEASE_NOTES.md).
 
 **Public downloads:** drop installers in `server/setup/` (e.g. `v1.2.0.exe`; set `RELEASES_DIR` if needed). The API lists them on `GET /api/v1/releases` and streams them on `GET /api/v1/downloads/:assetId` (no GitHub). Publish with `bash client/publish/release.sh`. See `server/.env.example`.
 
-Deep docs: [`AGENTS.md`](./AGENTS.md) (rules) · [`WORKFLOW.md`](./WORKFLOW.md) · [`TESTING.md`](./TESTING.md) · [`removeTracker.md`](./removeTracker.md) (Windows AppLocker / DLP leftover cleanup) · [`plan.md`](./plan.md) · [`FILE_HIERARCHY.md`](./FILE_HIERARCHY.md).
+Deep docs: [`AGENTS.md`](./AGENTS.md) (rules) · [`doc/`](./doc/) (plans, workflow, testing, matrices) · [`doc/WORKFLOW.md`](./doc/WORKFLOW.md) · [`doc/TESTING.md`](./doc/TESTING.md) · [`doc/removeTracker.md`](./doc/removeTracker.md) · [`doc/plan.md`](./doc/plan.md) · [`doc/FILE_HIERARCHY.md`](./doc/FILE_HIERARCHY.md).
 
 ---
 
@@ -111,9 +111,9 @@ dotnet build
 dotnet run        # fast UI / collector iteration only
 ```
 
-> **`dotnet run` is not a release test.** Packaging, `config.enc`, and Installer-Parity gaps only show up from an **installed** build. See [`WORKFLOW.md`](./WORKFLOW.md) §0.
+> **`dotnet run` is not a release test.** Packaging, `config.enc`, and Installer-Parity gaps only show up from an **installed** build. See [`doc/WORKFLOW.md`](./doc/WORKFLOW.md) §0.
 
-**Windows DLP service (lab):** elevated `client/DlpService/install-service.ps1` — see `client/build.md` and [`TESTING.md`](./TESTING.md) §DLP / §F.
+**Windows DLP service (lab):** elevated `client/DlpService/install-service.ps1` — see `client/build.md` and [`doc/TESTING.md`](./doc/TESTING.md) §DLP / §F.
 
 ---
 
@@ -158,7 +158,7 @@ The script publishes, guards stale DLLs, bundles assets, runs **`encrypt-config.
 ## Release
 
 1. Bump [`client/VERSION`](./client/VERSION) (and brand in `client/APP_IDENTIFIERS` if needed).
-2. Update [`RELEASE_NOTES.md`](./RELEASE_NOTES.md) for that version.
+2. Update [`doc/RELEASE_NOTES.md`](./doc/RELEASE_NOTES.md) for that version.
 3. Confirm server/web deploy + migrations if the release needs them.
 4. Re-bake config: ensure `client/.env` has production `ALPHA_SERVER_URL` / `ALPHA_DLP_*` / stream knobs **before** the installer build.
 5. Ship-test at least one platform installer.
@@ -188,12 +188,9 @@ alpha-ai-tracker/
 ├── client/          Desktop agent + DlpService + publish/*.sh
 ├── server/          Go API + migrations/
 ├── web/             Next.js admin UI
+├── doc/             Plans, workflow, testing, matrices, release notes
 ├── AGENTS.md        Architecture + mandatory rules
-├── WORKFLOW.md      Daily loop, packaging, release procedure
-├── TESTING.md       Lab playbooks (DLP, USB, Web Blocker, …)
-├── removeTracker.md Windows protected-uninstall leftovers (AppLocker / hosts / FW / USB)
-├── plan.md          Security & DLP roadmap
-└── RELEASE_NOTES.md Version history
+└── README.md        Quick start
 ```
 
 ---
