@@ -3140,8 +3140,8 @@ export interface OsDeployReadiness {
 export interface OsDeployOverview {
   settings: OsDeploySettings;
   readiness: OsDeployReadiness[];
-  /** Per page tab: waiting | planned | installing | installed | failed | ignored. */
-  counts: Partial<Record<OsDeployStatus | 'planned', number>>;
+  /** Per page tab: waiting | planned | installing | installed | failed | ignored | withStaticIp. */
+  counts: Partial<Record<OsDeployStatus | 'planned' | 'withStaticIp', number>>;
   serverIp: string;
 }
 
@@ -3224,6 +3224,13 @@ export const osDeployApi = {
       body: body.all ? { allWaiting: true } : { ids: body.ids },
     }),
   wake: (ids: number[]) => request<{ sent: number }>('/os-deploy/pcs/wake', { method: 'POST', body: { ids } }),
+  /** Clear static IP(s) → DHCP. ids, or all: true = every PC that currently has a static IP.
+   *  Installed PCs with a registered tracker get apply_identity (releaseStatic) queued. */
+  releaseStaticIp: (body: { ids?: number[]; all?: boolean }) =>
+    request<{ released: number; queued: number; savedOnly: number }>(
+      '/os-deploy/pcs/release-static-ip',
+      { method: 'POST', body },
+    ),
   rename: (id: number, hostname: string) =>
     request<{ hostname: string }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body: { hostname } }),
   remove: (id: number) => request<void>(`/os-deploy/pcs/${id}`, { method: 'DELETE' }),

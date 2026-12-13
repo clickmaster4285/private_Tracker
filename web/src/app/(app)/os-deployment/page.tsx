@@ -5,7 +5,7 @@ import Link from 'next/link';
 import {
   Search, Loader2, CheckCircle2, XCircle, Clock, Settings2, Download, Power, Ban, Trash2, Pencil,
   MonitorDown, ServerCog, AlertTriangle, PlayCircle, Zap, HardDrive, KeyRound, Upload, Network, FileSpreadsheet,
-  ChevronDown, ChevronRight, Monitor, MoreHorizontal, Package,
+  ChevronDown, ChevronRight, Monitor, MoreHorizontal, Package, Unplug,
 } from 'lucide-react';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -258,6 +258,18 @@ function ImportPcsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: 
 
 // ─── Edit one PC: name, static IP, product key ───────────────────────────────
 
+function toastReleaseResult(r: { released: number; queued: number; savedOnly: number }) {
+  if (r.released === 0) {
+    toast.message('No static IPs to release');
+    return;
+  }
+  toast.success(`Released ${r.released} static IP(s)`, {
+    description: r.queued > 0
+      ? `${r.queued} PC(s) will switch to DHCP within seconds. ${r.savedOnly > 0 ? `${r.savedOnly} saved for next install.` : ''}`.trim()
+      : 'Saved — tracker not registered yet, or PC not installed; DHCP is applied at the next install / when the tracker comes online.',
+  });
+}
+
 function EditPcDialog({ pc, onClose, staticNetwork }: {
   pc: OsDeployPc | null; onClose: () => void; staticNetwork?: string;
 }) {
@@ -292,9 +304,19 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
     },
     onError: (e) => toast.error(errMsg(e)),
   });
+  const release = useMutation({
+    mutationFn: () => osDeployApi.releaseStaticIp({ ids: [pc!.id] }),
+    onSuccess: (r) => {
+      toastReleaseResult(r);
+      setIp('');
+      qc.invalidateQueries({ queryKey: ['os-deploy'] });
+    },
+    onError: (e) => toast.error(errMsg(e)),
+  });
   const choices = (keys.data?.data ?? []).filter((k) => !k.usedAt && (!k.pcId || k.pcId === pc?.id));
   const field = 'w-full bg-background border border-border rounded-md px-2 py-1.5';
   const installed = !!pc && (pc.status === 'installed' || pc.status === 'windows_ready' || !!pc.trackerVersion);
+  const hasStatic = !!(ip.trim() || pc?.staticIp);
   return (
     <Dialog open={!!pc} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-w-lg">
@@ -302,8 +324,8 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
           <DialogTitle>Edit PC {pc?.mac}</DialogTitle>
           <DialogDescription>
             {installed
-              ? 'On an installed PC with the tracker online, name and static IP are pushed within seconds (a rename reboots after ~45 s). Otherwise they are used at the next Windows install.'
-              : 'Applied when Windows is installed on this PC.'}
+              ? 'On an installed PC with the tracker online, name and static IP are pushed within seconds (a rename reboots after ~45 s). Clear the IP or click Release to switch the PC back to DHCP.'
+              : 'Applied when Windows is installed on this PC. Clear the static IP (or Release) to use DHCP at install.'}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3 text-sm">
@@ -313,9 +335,23 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
           </label>
           <label className="space-y-1 block">
             <span className="text-xs text-muted-foreground">
-              Static IP (empty = automatic / DHCP){staticNetwork ? ` · network ${staticNetwork}` : ''}
+              Static IP (empty = DHCP){staticNetwork ? ` · network ${staticNetwork}` : ''}
             </span>
-            <input value={ip} onChange={(e) => setIp(e.target.value.trim())} placeholder="e.g. 192.168.50.21" className={field} />
+            <div className="flex gap-2">
+              <input value={ip} onChange={(e) => setIp(e.target.value.trim())} placeholder="e.g. 192.168.50.21" className={field} />
+              <button type="button" disabled={!hasStatic || release.isPending || save.isPending}
+                onClick={() => {
+                  if (!window.confirm(`Release static IP on ${pc?.computerName || pc?.mac}? The PC will use DHCP.`)) return;
+                  release.mutate();
+                }}
+                className="inline-flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-md border border-border text-xs hover:bg-muted/40 disabled:opacity-50"
+                title="Clear static IP and restore DHCP on the PC">
+                <Unplug className="w-3.5 h-3.5" /> {release.isPending ? '…' : 'Release'}
+              </button>
+            </div>
+            <p className="text-[11px] text-muted-foreground mt-1">
+              To assign again later: type an IP here and Save, or use Edit on the PC row.
+            </p>
           </label>
           <label className="space-y-1 block">
             <span className="text-xs text-muted-foreground">Product key</span>
@@ -333,10 +369,12 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
             )}
           </label>
         </div>
-        {save.isError && <p className="text-xs text-destructive">{errMsg(save.error)}</p>}
+        {(save.isError || release.isError) && (
+          <p className="text-xs text-destructive">{errMsg(save.error || release.error)}</p>
+        )}
         <DialogFooter>
           <button type="button" onClick={onClose} className="px-3 py-2 rounded-lg border border-border text-sm">Cancel</button>
-          <button type="button" disabled={save.isPending} onClick={() => save.mutate()}
+          <button type="button" disabled={save.isPending || release.isPending} onClick={() => save.mutate()}
             className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm disabled:opacity-50">
             {save.isPending ? 'Saving…' : 'Save'}
           </button>
@@ -518,7 +556,10 @@ function OsDeploymentInner() {
   const ov = overview.data;
   const counts: Record<string, number | undefined> = ov?.counts ?? {};
   const waitingAll = (counts.waiting ?? 0) + (counts.planned ?? 0);
-  const total = Object.values(counts).reduce<number>((a, b) => a + (b ?? 0), 0);
+  const withStaticIp = counts.withStaticIp ?? 0;
+  const total = Object.entries(counts)
+    .filter(([k]) => k !== 'withStaticIp')
+    .reduce<number>((a, [, b]) => a + (b ?? 0), 0);
   const newTotal = total - (counts.installed ?? 0);
   const notReady = (ov?.readiness ?? []).filter((r) => !r.ok && r.key !== 'enabled');
   const refresh = () => qc.invalidateQueries({ queryKey: ['os-deploy'] });
@@ -548,8 +589,14 @@ function OsDeploymentInner() {
     onSuccess: (r) => { toast.success(`${r.updated} PC(s) back in the list`, { description: 'Waiting for approval.' }); refresh(); },
     onError: (e) => toast.error(errMsg(e)),
   });
+  const releaseStatic = useMutation({
+    mutationFn: (body: { ids?: number[]; all?: boolean }) => osDeployApi.releaseStaticIp(body),
+    onSuccess: (r) => { toastReleaseResult(r); setSelected(new Set()); refresh(); },
+    onError: (e) => toast.error(errMsg(e)),
+  });
 
   const selIds = [...selected];
+  const selWithStatic = rows.filter((r) => selected.has(r.id) && r.staticIp).map((r) => r.id);
   const allChecked = rows.length > 0 && rows.every((r) => selected.has(r.id));
   const readyCount = (ov?.readiness ?? []).filter((r) => r.ok).length;
   const onlineCount = rows.filter((r) => r.trackerOnline).length;
@@ -588,6 +635,17 @@ function OsDeploymentInner() {
           <button type="button" onClick={() => setSettingsOpen(true)}
             className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40">
             <Settings2 className="w-4 h-4" /> Settings
+          </button>
+          <button type="button" disabled={!withStaticIp || releaseStatic.isPending}
+            onClick={() => {
+              if (!window.confirm(
+                `Release all ${withStaticIp} static IP(s)? Those PCs switch to DHCP. You can assign a static IP again later from Edit on each PC.`,
+              )) return;
+              releaseStatic.mutate({ all: true });
+            }}
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40 disabled:opacity-50"
+            title="Clear every planned/assigned static IP and restore DHCP on installed PCs">
+            <Unplug className="w-4 h-4" /> Release all static IPs{withStaticIp > 0 ? ` (${withStaticIp})` : ''}
           </button>
           <button type="button" disabled={!waitingAll} onClick={() => setInstallTarget({ allWaiting: true, count: waitingAll })}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium shadow-sm hover:opacity-90 disabled:opacity-50">
@@ -712,6 +770,16 @@ function OsDeploymentInner() {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs">
               <Ban className="w-3.5 h-3.5" /> Ignore
             </button>
+            {selWithStatic.length > 0 && (
+              <button type="button" disabled={releaseStatic.isPending}
+                onClick={() => {
+                  if (!window.confirm(`Release static IP on ${selWithStatic.length} selected PC(s)? They will use DHCP.`)) return;
+                  releaseStatic.mutate({ ids: selWithStatic });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs disabled:opacity-50">
+                <Unplug className="w-3.5 h-3.5" /> Release static IP ({selWithStatic.length})
+              </button>
+            )}
             <button type="button" onClick={() => setSelected(new Set())} className="ml-auto text-xs text-muted-foreground hover:text-foreground">Clear</button>
           </div>
         )}
@@ -844,6 +912,16 @@ function OsDeploymentInner() {
                           <DropdownMenuItem onSelect={() => setEditPc(p)}>
                             <Pencil className="w-4 h-4 mr-2" /> Edit name, IP and key
                           </DropdownMenuItem>
+                          {!!p.staticIp && (
+                            <DropdownMenuItem
+                              disabled={releaseStatic.isPending}
+                              onSelect={() => {
+                                if (!window.confirm(`Release static IP ${p.staticIp} on ${p.computerName}? The PC will use DHCP.`)) return;
+                                releaseStatic.mutate({ ids: [p.id] });
+                              }}>
+                              <Unplug className="w-4 h-4 mr-2" /> Release static IP
+                            </DropdownMenuItem>
+                          )}
                           {p.status !== 'waiting' && (
                             <DropdownMenuItem onSelect={() => setInstallTarget({ ids: [p.id], count: 1 })}>
                               <Download className="w-4 h-4 mr-2" /> Install again

@@ -1036,6 +1036,9 @@ func (h *OSDeployHandler) Overview(c echo.Context) error {
 		}
 		rows.Close()
 	}
+	var withStatic int
+	_ = h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM os_deploy_pcs WHERE static_ip <> ''`).Scan(&withStatic)
+	counts["withStaticIp"] = withStatic
 	return c.JSON(http.StatusOK, map[string]any{
 		"settings":  s,
 		"readiness": h.readiness(s),
@@ -1471,14 +1474,72 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	return c.JSON(http.StatusOK, out)
 }
 
+// ReleaseStaticIP handles POST /api/v1/os-deploy/pcs/release-static-ip {ids | all}.
+// Clears static_ip in the DB and, for installed PCs with a registered tracker, queues
+// apply_identity with releaseStatic so Windows switches back to DHCP.
+func (h *OSDeployHandler) ReleaseStaticIP(c echo.Context) error {
+	if err := h.allowed(c); err != nil {
+		return err
+	}
+	var req struct {
+		IDs []int64 `json:"ids"`
+		All bool    `json:"all"` // every PC that currently has a static IP
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	if !req.All && (len(req.IDs) == 0 || len(req.IDs) > 1000) {
+		return apiErr(c, http.StatusBadRequest, "Select at least one PC")
+	}
+	ctx := c.Request().Context()
+	rows, err := h.pool.Query(ctx, `
+		SELECT id FROM os_deploy_pcs
+		WHERE static_ip <> '' AND ($2 OR id = ANY($1))
+		ORDER BY id`, req.IDs, req.All)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return c.JSON(http.StatusOK, map[string]any{"released": 0, "queued": 0, "savedOnly": 0})
+	}
+	if _, err := h.pool.Exec(ctx, `
+		UPDATE os_deploy_pcs SET static_ip = '', updated_at = NOW()
+		WHERE id = ANY($1) AND static_ip <> ''`, ids); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to clear static IPs")
+	}
+	queued, savedOnly := 0, 0
+	for _, id := range ids {
+		applied, _ := h.queueApplyIdentity(ctx, id)
+		if applied == "queued" {
+			queued++
+		} else {
+			savedOnly++
+		}
+	}
+	return c.JSON(http.StatusOK, map[string]any{
+		"released":  len(ids),
+		"queued":    queued,
+		"savedOnly": savedOnly,
+	})
+}
+
 // applyIdentitySecret is the JSON payload in machine_commands.secret for kind apply_identity.
 type applyIdentitySecret struct {
-	Hostname string   `json:"hostname"`
-	StaticIP string   `json:"staticIp"`
-	Prefix   int      `json:"prefix"`
-	Gateway  string   `json:"gateway"`
-	DNS      []string `json:"dns"`
-	MAC      string   `json:"mac"` // pretty MAC for Get-NetAdapter match
+	Hostname      string   `json:"hostname"`
+	StaticIP      string   `json:"staticIp"`
+	Prefix        int      `json:"prefix"`
+	Gateway       string   `json:"gateway"`
+	DNS           []string `json:"dns"`
+	MAC           string   `json:"mac"` // pretty MAC for Get-NetAdapter match
+	ReleaseStatic bool     `json:"releaseStatic"` // empty staticIp → enable DHCP on the PC
 }
 
 // queueApplyIdentity pushes hostname/static IP to an installed PC via the DLP service.
@@ -1519,6 +1580,7 @@ func (h *OSDeployHandler) queueApplyIdentity(ctx context.Context, pcID int64) (s
 	body, err := json.Marshal(applyIdentitySecret{
 		Hostname: hostname, StaticIP: staticIP, Prefix: prefix,
 		Gateway: s.StaticGateway, DNS: dns, MAC: prettyMAC(mac),
+		ReleaseStatic: staticIP == "",
 	})
 	if err != nil {
 		return "saved_only", "Saved, but the push payload failed"

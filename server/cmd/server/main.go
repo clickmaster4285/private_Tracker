@@ -589,6 +589,7 @@ func main() {
 	osDeployAdmin.POST("/pcs/ignore", osDeployHandler.Ignore)
 	osDeployAdmin.POST("/pcs/unignore", osDeployHandler.Unignore)
 	osDeployAdmin.POST("/pcs/wake", osDeployHandler.Wake)
+	osDeployAdmin.POST("/pcs/release-static-ip", osDeployHandler.ReleaseStaticIP)
 	osDeployAdmin.PATCH("/pcs/:id", osDeployHandler.UpdatePC)
 	osDeployAdmin.DELETE("/pcs/:id", osDeployHandler.DeletePC)
 	osDeployAdmin.GET("/keys", osDeployHandler.ListKeys)

@@ -19,6 +19,8 @@ internal static class OsIdentityApplier
         public string Gateway { get; set; } = "";
         public string[]? Dns { get; set; }
         public string Mac { get; set; } = "";
+        /// <summary>True when the admin cleared the static IP — enable DHCP on the NIC.</summary>
+        public bool ReleaseStatic { get; set; }
     }
 
     /// <summary>Parse the command secret JSON. Returns an error message or null.</summary>
@@ -50,7 +52,7 @@ internal static class OsIdentityApplier
         }
     }
 
-    /// <summary>Apply static IP (if set) and rename (if needed). Returns null on success.</summary>
+    /// <summary>Apply static IP / DHCP release and rename (if needed). Returns null on success.</summary>
     internal static string? Apply(Payload p, ILogger log)
     {
         if (!OperatingSystem.IsWindows())
@@ -63,6 +65,14 @@ internal static class OsIdentityApplier
             var ipErr = ApplyStaticIp(p, log);
             if (ipErr != null)
                 return ipErr;
+        }
+        else if (p.ReleaseStatic)
+        {
+            if (string.IsNullOrEmpty(p.Mac))
+                return "release static IP needs the PC MAC";
+            var dhcpErr = ApplyDhcp(p, log);
+            if (dhcpErr != null)
+                return dhcpErr;
         }
 
         var want = p.Hostname;
@@ -130,6 +140,31 @@ internal static class OsIdentityApplier
         if (exit != 0)
             return $"static IP failed (exit {exit}): {Trim(stderr + " " + stdout)}";
         log.LogInformation("OS identity: static IP {Ip}/{Prefix} on {Mac}", p.StaticIp, p.Prefix, p.Mac);
+        return null;
+    }
+
+    /// <summary>Remove static addresses on the NIC and turn DHCP back on (IPv4 + DNS).</summary>
+    private static string? ApplyDhcp(Payload p, ILogger log)
+    {
+        var ps =
+            "$a = Get-NetAdapter -Physical | Where-Object { $_.MacAddress -eq '" + EscapePs(p.Mac) +
+            "' } | Select-Object -First 1; " +
+            "if (-not $a) { throw 'adapter not found for MAC " + EscapePs(p.Mac) + "' }; " +
+            "Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | " +
+            "Where-Object { $_.PrefixOrigin -eq 'Manual' } | " +
+            "Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue; " +
+            "Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | " +
+            "Where-Object { $_.Protocol -eq 'NetMgmt' } | " +
+            "Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; " +
+            "Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -Dhcp Enabled; " +
+            "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses; " +
+            "try { ipconfig /renew $a.Name | Out-Null } catch {}; " +
+            "exit 0";
+
+        var (exit, stdout, stderr) = RunPowerShell(ps);
+        if (exit != 0)
+            return $"DHCP restore failed (exit {exit}): {Trim(stderr + " " + stdout)}";
+        log.LogInformation("OS identity: DHCP enabled on {Mac}", p.Mac);
         return null;
     }
 
