@@ -71,6 +71,10 @@ internal sealed class ClientFlags
     public bool? ClockSync { get; init; }
     /// <summary>Runtime Policies "Block screenshots &amp; screen recording" (null = older server → not blocked).</summary>
     public bool? ScreenCaptureBlock { get; init; }
+    /// <summary>Alert when a fixed disk is removed / added / changed (null = older server → on).</summary>
+    public bool? DiskChangeAlerts { get; init; }
+    /// <summary>Speaker siren for unusual activity while offline from the server (null = older server → on).</summary>
+    public bool? OfflineTamperSiren { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -269,6 +273,8 @@ internal static class PolicyBundleParser
             ScreenGuardEarbuds = Optional(cf, "screenguardEarbuds"),
             ClockSync = Optional(cf, "clockSync"),
             ScreenCaptureBlock = Optional(cf, "screenCaptureBlock"),
+            DiskChangeAlerts = Optional(cf, "diskChangeAlerts"),
+            OfflineTamperSiren = Optional(cf, "offlineTamperSiren"),
         };
 
         static bool? Optional(JsonElement o, string name) =>

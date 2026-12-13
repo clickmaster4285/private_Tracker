@@ -47,6 +47,12 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   // An admin removed / re-added the restrictions for one employee on one PC (audit entries)
   tracking_stopped: 'Restrictions removed (admin)',
   tracking_started: 'Restrictions re-added',
+  // Fixed disk / offline tamper (migration 121)
+  disk_added: 'Disk / volume added',
+  disk_removed: 'Disk / volume removed',
+  disk_changed: 'Disk / volume changed',
+  power_button: 'Power button / shutdown',
+  power_suspend: 'Sleep / hibernate',
 };
 
 /** What the client actually did when it raised the alert. */

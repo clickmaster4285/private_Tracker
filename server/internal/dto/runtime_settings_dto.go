@@ -33,4 +33,6 @@ type UpdateRuntimeSettingsRequest struct {
 	ScreenGuardEarbuds *bool `json:"screenguardEarbuds"`
 	ClockSync          *bool `json:"clockSync"`
 	ScreenCaptureBlock *bool `json:"screenCaptureBlock"`
+	DiskChangeAlerts   *bool `json:"diskChangeAlerts"`
+	OfflineTamperSiren *bool `json:"offlineTamperSiren"`
 }

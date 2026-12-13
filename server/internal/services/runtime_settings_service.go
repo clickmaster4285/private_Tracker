@@ -79,6 +79,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		LogonHours: true, PolicyGate: true, DlpEnabled: true,
 		DownloadBlock: false, UploadBlock: false, PortBlock: true,
 		ScreenGuardWatch: true, ScreenGuardEarbuds: true, ClockSync: true, ScreenCaptureBlock: true,
+		DiskChangeAlerts: true, OfflineTamperSiren: true,
 	}
 }
 
@@ -119,6 +120,8 @@ var RuntimeDependsOn = map[string][]string{
 	"policyGate":         {"dlpEnabled"},
 	"cameraGate":         {"dlpEnabled"},
 	"screenCaptureBlock": {"dlpEnabled"},
+	"diskChangeAlerts":   {"dlpEnabled"},
+	"offlineTamperSiren": {"dlpEnabled"},
 	"screenGuard":        {"webcam"},
 	// ScreenGuard v3.1 wearables: the PC's ScreenGuard does the detection.
 	"screenguardWatch":   {"screenGuard"},
@@ -214,6 +217,8 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("screenguardEarbuds", req.ScreenGuardEarbuds)
 	put("clockSync", req.ClockSync)
 	put("screenCaptureBlock", req.ScreenCaptureBlock)
+	put("diskChangeAlerts", req.DiskChangeAlerts)
+	put("offlineTamperSiren", req.OfflineTamperSiren)
 
 	cascadeRuntimePatch(patch)
 

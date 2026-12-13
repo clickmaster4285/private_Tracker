@@ -102,6 +102,8 @@ internal static class ClientFlagsStore
         public bool? ClockSync { get; set; }
         // Read by the tracker (ScreenCaptureKeyBlocker): null = not published → keys left alone.
         public bool? ScreenCaptureBlock { get; set; }
+        public bool? DiskChangeAlerts { get; set; }
+        public bool? OfflineTamperSiren { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -126,6 +128,8 @@ internal static class ClientFlagsStore
             ScreenGuardEarbuds = f.ScreenGuardEarbuds,
             ClockSync = f.ClockSync,
             ScreenCaptureBlock = f.ScreenCaptureBlock,
+            DiskChangeAlerts = f.DiskChangeAlerts,
+            OfflineTamperSiren = f.OfflineTamperSiren,
         };
 
         public ClientFlags ToFlags() => new()
@@ -151,6 +155,8 @@ internal static class ClientFlagsStore
             ScreenGuardEarbuds = ScreenGuardEarbuds,
             ClockSync = ClockSync,
             ScreenCaptureBlock = ScreenCaptureBlock,
+            DiskChangeAlerts = DiskChangeAlerts,
+            OfflineTamperSiren = OfflineTamperSiren,
         };
     }
 }

@@ -3593,6 +3593,10 @@ export interface RuntimeSettings {
   clockSync: boolean;
   /** Block screenshots & screen recording on the PCs (Snipping Tool, Game Bar, Print Screen, browser capture). */
   screenCaptureBlock: boolean;
+  /** Alert when a fixed disk / volume is removed, added, or changed. */
+  diskChangeAlerts: boolean;
+  /** Speaker siren for unusual activity while the PC cannot reach the server. */
+  offlineTamperSiren: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

@@ -34,7 +34,11 @@ type OrgRuntimeSettings struct {
 	// PC clock + time zone set from the API server (migration 110). Default on.
 	ClockSync bool `json:"clockSync"`
 	// Block screenshots & screen recording on the PCs (migration 111). Default on.
-	ScreenCaptureBlock bool      `json:"screenCaptureBlock"`
+	ScreenCaptureBlock bool `json:"screenCaptureBlock"`
+	// Alert when a fixed disk is removed / added / changed (migration 121). Default on.
+	DiskChangeAlerts bool `json:"diskChangeAlerts"`
+	// Speaker siren for unusual activity while the PC is offline from the server (migration 121). Default on.
+	OfflineTamperSiren bool      `json:"offlineTamperSiren"`
 	UpdatedAt          time.Time `json:"updatedAt"`
 	UpdatedBy          *string   `json:"updatedBy,omitempty"`
 }
@@ -67,11 +71,15 @@ type ClientFlagsWire struct {
 	ClockSync *bool `json:"clockSync,omitempty"`
 	// nil = a version published before migration 111: omitted, the PC leaves screen capture alone.
 	ScreenCaptureBlock *bool `json:"screenCaptureBlock,omitempty"`
+	// nil = published before migration 121: omitted, the PC uses its default (on).
+	DiskChangeAlerts   *bool `json:"diskChangeAlerts,omitempty"`
+	OfflineTamperSiren *bool `json:"offlineTamperSiren,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	port := s.PortBlock
 	watch, earbuds, clock, capture := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync, s.ScreenCaptureBlock
+	disk, siren := s.DiskChangeAlerts, s.OfflineTamperSiren
 	return ClientFlagsWire{
 		UsbBlock:           s.UsbBlock,
 		FileTransferBlock:  s.DownloadBlock || s.UploadBlock,
@@ -95,5 +103,7 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		ScreenGuardEarbuds: &earbuds,
 		ClockSync:          &clock,
 		ScreenCaptureBlock: &capture,
+		DiskChangeAlerts:   &disk,
+		OfflineTamperSiren: &siren,
 	}
 }

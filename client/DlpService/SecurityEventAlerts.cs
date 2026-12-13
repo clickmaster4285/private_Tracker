@@ -33,15 +33,21 @@ public sealed class UsbPlugAlertWorker : BackgroundService
                     _log.LogWarning("USB plugged in: {Name} {Id} blocked={Blocked}", d.Name, d.Id, blocked);
                     // Restrictions removed on the web for the employee at the screen: no monitoring.
                     if (!TrackingStop.Active)
+                    {
                         MachineAccountWorker.RaiseSecurityAlert("usb_plugged_in", blocked ? "high" : "medium", detail,
                             action: blocked || !d.Working ? "blocked" : "alerted");
+                        OfflineTamperGuard.OnUnusualActivity("USB storage plugged in");
+                    }
                 }
                 foreach (var d in known.Values.Where(d => !now.ContainsKey(d.Id)))
                 {
                     _log.LogWarning("USB unplugged: {Name} {Id}", d.Name, d.Id);
                     if (!TrackingStop.Active)
+                    {
                         MachineAccountWorker.RaiseSecurityAlert("usb_unplugged", blocked ? "medium" : "low",
                             $"USB storage device unplugged: {d.Name} ({Short(d.Id)}).", action: "alerted");
+                        OfflineTamperGuard.OnUnusualActivity("USB storage unplugged");
+                    }
                 }
                 known = now;
             }
