@@ -144,6 +144,8 @@ type OSDeployConfig struct {
 	Language     string // PXE_LANGUAGE (en-US) — language of the Windows ISO (setup / display language)
 	TFTPDir      string // PXE_TFTP_DIR (media/pxe/tftp) — signed boot tree: bootmgfw.efi, Boot\BCD, Boot\boot.wim
 	UEFIMode     string // PXE_UEFI_MODE (signed) — signed = Microsoft boot manager (Secure Boot on); ipxe = iPXE
+	DHCPRange    string // PXE_DHCP_RANGE ("") — first-last IP the LAN's DHCP server hands out; static IPs may not use it
+	DriversDir   string // PXE_DRIVERS_DIR (media/pxe/drivers) — vendor driver packages installed on first start
 }
 
 // BackupConfig: PC Backup (restic REST backend served by the API, migration 108).
@@ -456,6 +458,8 @@ func Load() (*Config, error) {
 			Language:     strings.TrimSpace(getEnv("PXE_LANGUAGE", "en-US")),
 			TFTPDir:      strings.TrimSpace(getEnv("PXE_TFTP_DIR", "media/pxe/tftp")),
 			UEFIMode:     strings.ToLower(strings.TrimSpace(getEnv("PXE_UEFI_MODE", "signed"))),
+			DHCPRange:    strings.TrimSpace(getEnv("PXE_DHCP_RANGE", "")),
+			DriversDir:   strings.TrimSpace(getEnv("PXE_DRIVERS_DIR", "media/pxe/drivers")),
 		},
 		Wallpaper: WallpaperConfig{
 			MediaDir:              strings.TrimSpace(getEnv("WALLPAPER_MEDIA_DIR", "media/wallpaper")),

@@ -20,7 +20,7 @@ internal sealed record WallpaperServerState(bool Active, string? Sha256, long By
 /// </summary>
 internal sealed record WallpaperDesired(bool Active, string Sha256, string ContentType, string Style, long Version, long Bytes)
 {
-    public static readonly WallpaperDesired Off = new(false, "", "", "fit", 0, 0);
+    public static readonly WallpaperDesired Off = new(false, "", "", "stretch", 0, 0);
 
     /// <summary>What is shown: picture + style ("off" when none).</summary>
     public string Key => Active ? $"{Sha256}|{Style}" : "off";
@@ -62,13 +62,13 @@ internal static class WallpaperPlan
 
     internal enum RestoreAction { Skip, DeleteValue, WritePrior }
 
-    /// <summary>Known style in lower case; anything else → "fit" (whole picture visible).</summary>
+    /// <summary>Known style in lower case; anything else → "stretch" (full screen, nothing cut).</summary>
     internal static string NormalizeStyle(string? style)
     {
         var s = (style ?? "").Trim().ToLowerInvariant();
         foreach (var known in Styles)
             if (known == s) return s;
-        return "fit";
+        return "stretch";
     }
 
     /// <summary>
@@ -463,7 +463,7 @@ internal sealed class WallpaperStateFile
     [JsonPropertyName("active")] public bool Active { get; set; }
     [JsonPropertyName("sha256")] public string Sha256 { get; set; } = "";
     [JsonPropertyName("contentType")] public string ContentType { get; set; } = "";
-    [JsonPropertyName("style")] public string Style { get; set; } = "fit";
+    [JsonPropertyName("style")] public string Style { get; set; } = "stretch";
     [JsonPropertyName("version")] public long Version { get; set; }
     [JsonPropertyName("bytes")] public long Bytes { get; set; }
     [JsonPropertyName("path")] public string Path { get; set; } = "";

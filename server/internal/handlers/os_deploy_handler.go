@@ -71,7 +71,7 @@ type OSDeployHandler struct {
 	tftpErr  string
 	dhcpUp   bool
 	tftpUp   bool
-	tftpMACs map[string]string // client IP → last MAC seen in DHCP (TFTP stage tracking)
+	tftpMACs map[string]string        // client IP → last MAC seen in DHCP (TFTP stage tracking)
 	boot     map[string]*bootProgress // client IP → live boot-image download (TFTP), in memory only
 }
 
@@ -89,7 +89,7 @@ func NewOSDeployHandler(pool *pgxpool.Pool, cfg config.OSDeployConfig, credentia
 	if err != nil {
 		return nil, fmt.Errorf("os deploy credential key: %w", err)
 	}
-	for _, d := range []*string{&cfg.BootDir, &cfg.SourceDir, &cfg.TFTPDir} {
+	for _, d := range []*string{&cfg.BootDir, &cfg.SourceDir, &cfg.TFTPDir, &cfg.DriversDir} {
 		if abs, err := filepath.Abs(*d); err == nil {
 			*d = abs
 		}
@@ -229,6 +229,18 @@ func (h *OSDeployHandler) onTFTPProgress(remote *net.UDPAddr, file string, sent,
 	}
 }
 
+// protectedMAC: a PC the tracker already knows is never network-installed — unless an admin
+// explicitly clicked "Install again" for it (status approved, not auto-approved).
+func (h *OSDeployHandler) protectedMAC(ctx context.Context, mac string) bool {
+	if !h.isTrackedMAC(ctx, mac) {
+		return false
+	}
+	var adminApproved bool
+	_ = h.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM os_deploy_pcs
+		WHERE mac = $1 AND status IN ('approved', 'installing') AND NOT auto_approved AND approved_by IS NOT NULL)`, mac).Scan(&adminApproved)
+	return !adminApproved
+}
+
 // isTrackedMAC: the tracker already knows this network card → it is an employee PC, never touch it.
 func (h *OSDeployHandler) isTrackedMAC(ctx context.Context, mac string) bool {
 	var known bool
@@ -255,17 +267,30 @@ func (h *OSDeployHandler) networkBootOn(ctx context.Context) bool {
 
 // decide is called for every PXE DHCP packet.
 func (h *OSDeployHandler) decide(ctx context.Context, c pxe.Client) string {
-	if c.MAC == "" || !h.networkBootOn(ctx) || h.isTrackedMAC(ctx, c.MAC) {
+	if c.MAC == "" || !h.networkBootOn(ctx) || h.protectedMAC(ctx, c.MAC) {
 		return ""
 	}
 	var status, disk string
 	err := h.pool.QueryRow(ctx, `INSERT INTO os_deploy_pcs (mac, platform) VALUES ($1, $2)
-		ON CONFLICT (mac) DO UPDATE SET last_seen_at = NOW(), updated_at = NOW(),
+		ON CONFLICT (mac) DO UPDATE SET last_seen_at = NOW(), updated_at = NOW(), boot_seen = TRUE,
 		    platform = CASE WHEN EXCLUDED.platform <> '' THEN EXCLUDED.platform ELSE os_deploy_pcs.platform END
 		RETURNING status, disk_state`, c.MAC, c.Platform()).Scan(&status, &disk)
 	if err != nil {
 		log.Printf("[os-deploy] record %s: %v", c.MAC, err)
 		return ""
+	}
+	if status == "installing" {
+		// Windows Setup started but the PC is network-booting again 30+ minutes later and Windows
+		// never reported starting: the install broke (power, network, server outage). Start over.
+		// A PC whose Windows started (status windows_ready / installed) is never served again.
+		tag, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET status = 'approved', token = $2,
+			last_error = 'Install restarted automatically: the previous attempt did not finish', updated_at = NOW()
+			WHERE mac = $1 AND status = 'installing' AND stage IN ('dhcp', 'tftp', 'ipxe', 'winpe')
+			  AND install_started_at < NOW() - INTERVAL '30 minutes'`, c.MAC, newDeployToken())
+		if err == nil && tag.RowsAffected() == 1 {
+			log.Printf("[os-deploy] %s: previous install did not finish, starting again", prettyMAC(c.MAC))
+			status = "approved"
+		}
 	}
 	if status != "waiting" && status != "approved" {
 		return "" // installing / finished / ignored / failed → boot from the disk
@@ -324,7 +349,7 @@ func (h *OSDeployHandler) BootScript(c echo.Context) error {
 			"&serial=${serial:uristring}\n")
 	}
 	ctx := c.Request().Context()
-	if !h.networkBootOn(ctx) || h.isTrackedMAC(ctx, mac) {
+	if !h.networkBootOn(ctx) || h.protectedMAC(ctx, mac) {
 		return ipxeText(c, ipxeBootDisk)
 	}
 	platform := c.QueryParam("platform")
@@ -406,6 +431,7 @@ type deployRow struct {
 	Hostname string
 	Status   string
 	Token    string
+	StaticIP string
 }
 
 func (h *OSDeployHandler) rowByToken(ctx context.Context, token string) (*deployRow, error) {
@@ -413,8 +439,8 @@ func (h *OSDeployHandler) rowByToken(ctx context.Context, token string) (*deploy
 		return nil, pgx.ErrNoRows
 	}
 	var r deployRow
-	err := h.pool.QueryRow(ctx, `SELECT id, mac, platform, hostname, status, token FROM os_deploy_pcs WHERE token = $1`,
-		token).Scan(&r.ID, &r.MAC, &r.Platform, &r.Hostname, &r.Status, &r.Token)
+	err := h.pool.QueryRow(ctx, `SELECT id, mac, platform, hostname, status, token, static_ip FROM os_deploy_pcs WHERE token = $1`,
+		token).Scan(&r.ID, &r.MAC, &r.Platform, &r.Hostname, &r.Status, &r.Token, &r.StaticIP)
 	if err != nil {
 		return nil, err
 	}
@@ -487,9 +513,20 @@ func (h *OSDeployHandler) File(c echo.Context) error {
 				install_started_at = NOW(), last_error = '', updated_at = NOW()
 				WHERE id = $1 AND status = 'approved'`, row.ID)
 		}
-		return c.Blob(http.StatusOK, "text/plain", []byte(renderInstallCmd(h.cfg.SMBShare, h.cfg.SMBUser, h.cfg.SMBPassword)))
+		return c.Blob(http.StatusOK, "text/plain", []byte(renderInstallCmd(h.cfg.SMBShare, h.cfg.SMBUser, h.cfg.SMBPassword, h.driverPackages())))
 	case "SetupComplete.cmd":
-		return c.Blob(http.StatusOK, "text/plain", []byte(renderSetupComplete(h.cfg.HTTPBase, row.Token)))
+		var sn *staticNet
+		if row.StaticIP != "" {
+			s, err := h.loadSettings(ctx)
+			if err != nil {
+				return c.NoContent(http.StatusInternalServerError)
+			}
+			sn = &staticNet{MAC: prettyMAC(row.MAC), IP: row.StaticIP, Prefix: s.StaticPrefix, Gateway: s.StaticGateway}
+			if s.StaticDNS != "" {
+				sn.DNS = strings.Split(s.StaticDNS, ",")
+			}
+		}
+		return c.Blob(http.StatusOK, "text/plain", []byte(renderSetupComplete(h.cfg.HTTPBase, row.Token, sn, h.driverPackages())))
 	case "autounattend.xml":
 		s, err := h.loadSettings(ctx)
 		if err != nil {
@@ -499,7 +536,10 @@ func (h *OSDeployHandler) File(c echo.Context) error {
 		if err != nil || pass == "" {
 			return c.NoContent(http.StatusServiceUnavailable)
 		}
-		key := s.ProductKey
+		key := h.keyForInstall(ctx, row.ID) // the PC's own key, or the next free one from the pool
+		if key == "" {
+			key = s.ProductKey
+		}
 		if key == "" {
 			key = genericKeys[strings.ToLower(s.Edition)]
 		}
@@ -551,6 +591,9 @@ func (h *OSDeployHandler) Report(c echo.Context) error {
 		return c.NoContent(http.StatusNotFound)
 	}
 	status := c.QueryParam("status")
+	if status == "drivers" {
+		return h.reportDrivers(c, row)
+	}
 	stage := map[string]string{"windows_ready": "windows", "installed": "tracker", "failed": ""}
 	st, ok := stage[status]
 	if !ok {
@@ -628,7 +671,13 @@ type osDeploySettings struct {
 	TimeZone       string     `json:"timeZone"`
 	AutoUntil      *time.Time `json:"autoInstallUntil"`
 	UpdatedAt      time.Time  `json:"updatedAt"`
+	StaticPrefix   int        `json:"staticPrefix"`  // subnet prefix for static IPs (24 = 255.255.255.0)
+	StaticGateway  string     `json:"staticGateway"` // "" = no default gateway (office LAN without internet)
+	StaticDNS      string     `json:"staticDns"`     // comma-separated, "" = none
 }
+
+// autoAlways is stored as auto_install_until for "always on" (no expiry).
+var autoAlways = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 
 func (s osDeploySettings) autoActive() bool {
 	return s.AutoUntil != nil && s.AutoUntil.After(time.Now())
@@ -637,9 +686,10 @@ func (s osDeploySettings) autoActive() bool {
 func (h *OSDeployHandler) loadSettings(ctx context.Context) (osDeploySettings, error) {
 	var s osDeploySettings
 	err := h.pool.QueryRow(ctx, `SELECT enabled, admin_user, admin_password IS NOT NULL, computer_prefix,
-		edition, product_key, timezone, auto_install_until, updated_at FROM os_deploy_settings WHERE id = 1`).
+		edition, product_key, timezone, auto_install_until, updated_at, static_prefix, static_gateway, static_dns
+		FROM os_deploy_settings WHERE id = 1`).
 		Scan(&s.Enabled, &s.AdminUser, &s.HasPassword, &s.ComputerPrefix, &s.Edition, &s.ProductKey, &s.TimeZone,
-			&s.AutoUntil, &s.UpdatedAt)
+			&s.AutoUntil, &s.UpdatedAt, &s.StaticPrefix, &s.StaticGateway, &s.StaticDNS)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if _, e := h.pool.Exec(ctx, `INSERT INTO os_deploy_settings (id) VALUES (1) ON CONFLICT DO NOTHING`); e != nil {
 			return s, e
@@ -691,7 +741,10 @@ func (h *OSDeployHandler) PutSettings(c echo.Context) error {
 		Edition        *string `json:"edition"`
 		ProductKey     *string `json:"productKey"`
 		TimeZone       *string `json:"timeZone"`
-		AutoHours      *int    `json:"autoInstallHours"` // 0 = off, 1..24 = auto-install empty disks for N hours
+		AutoHours      *int    `json:"autoInstallHours"` // 0 = off, 1..24 = auto-install empty disks for N hours, -1 = always
+		StaticPrefix   *int    `json:"staticPrefix"`
+		StaticGateway  *string `json:"staticGateway"`
+		StaticDNS      *string `json:"staticDns"`
 	}
 	if err := c.Bind(&req); err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
@@ -738,18 +791,52 @@ func (h *OSDeployHandler) PutSettings(c echo.Context) error {
 		}
 		s.TimeZone = v
 	}
+	if req.StaticPrefix != nil {
+		if *req.StaticPrefix < 8 || *req.StaticPrefix > 30 {
+			return apiErr(c, http.StatusBadRequest, "Subnet prefix must be 8 to 30 (24 = 255.255.255.0)")
+		}
+		s.StaticPrefix = *req.StaticPrefix
+	}
+	if req.StaticGateway != nil {
+		v := strings.TrimSpace(*req.StaticGateway)
+		if v != "" {
+			ip := net.ParseIP(v).To4()
+			if ip == nil {
+				return apiErr(c, http.StatusBadRequest, "Gateway must be an IPv4 address (or empty for none)")
+			}
+			v = ip.String()
+		}
+		s.StaticGateway = v
+	}
+	if req.StaticDNS != nil {
+		out := []string{}
+		for _, part := range strings.FieldsFunc(*req.StaticDNS, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+			ip := net.ParseIP(part).To4()
+			if ip == nil {
+				return apiErr(c, http.StatusBadRequest, "DNS servers: IPv4 addresses separated by commas (or empty)")
+			}
+			out = append(out, ip.String())
+		}
+		if len(out) > 3 {
+			return apiErr(c, http.StatusBadRequest, "At most 3 DNS servers")
+		}
+		s.StaticDNS = strings.Join(out, ",")
+	}
 	setAuto := false
 	var autoUntil *time.Time
 	if req.AutoHours != nil {
-		if *req.AutoHours < 0 || *req.AutoHours > 24 {
-			return apiErr(c, http.StatusBadRequest, "Auto-install time must be 0 to 24 hours")
+		if *req.AutoHours < -1 || *req.AutoHours > 24 {
+			return apiErr(c, http.StatusBadRequest, "Auto-install time must be 0 to 24 hours, or always")
 		}
 		setAuto = true
-		if *req.AutoHours > 0 {
+		if *req.AutoHours != 0 {
 			if !s.HasPassword && (req.AdminPassword == nil || *req.AdminPassword == "") {
 				return apiErr(c, http.StatusBadRequest, "Set the admin password in Settings first")
 			}
 			t := time.Now().Add(time.Duration(*req.AutoHours) * time.Hour)
+			if *req.AutoHours == -1 {
+				t = autoAlways // stays on until an admin turns it off
+			}
 			autoUntil = &t
 		}
 	}
@@ -774,9 +861,10 @@ func (h *OSDeployHandler) PutSettings(c echo.Context) error {
 		edition=$4, product_key=$5, timezone=$6, updated_at=NOW(), updated_by=$7::uuid,
 		admin_password = CASE WHEN $8 THEN $9 ELSE admin_password END,
 		admin_nonce = CASE WHEN $8 THEN $10 ELSE admin_nonce END,
-		auto_install_until = CASE WHEN $11 THEN $12 ELSE auto_install_until END
+		auto_install_until = CASE WHEN $11 THEN $12 ELSE auto_install_until END,
+		static_prefix = $13, static_gateway = $14, static_dns = $15
 		WHERE id = 1`, s.Enabled, s.AdminUser, s.ComputerPrefix, s.Edition, s.ProductKey, s.TimeZone, by,
-		setPassword, ct, nonce, setAuto, autoUntil)
+		setPassword, ct, nonce, setAuto, autoUntil, s.StaticPrefix, s.StaticGateway, s.StaticDNS)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to save settings")
 	}
@@ -881,11 +969,44 @@ func (h *OSDeployHandler) readiness(s osDeploySettings) []readinessItem {
 		true: name, false: "Put AlphaAITracker-Setup-x.y.z.exe in the server setup folder.",
 	}[p != ""])
 
+	if pk := h.driverPackages(); len(pk) > 0 {
+		var total int64
+		for _, p := range pk {
+			total += p.Size
+		}
+		missing := []string{}
+		for _, p := range pk {
+			if fi, err := os.Stat(filepath.Join(h.cfg.SourceDir, "alpha-drivers", strings.TrimSuffix(p.Name, ".exe"))); err != nil || !fi.IsDir() {
+				missing = append(missing, p.Name)
+			}
+		}
+		if len(missing) == 0 {
+			add("drivers", "Driver packages", true, strconv.Itoa(len(pk))+" package(s), "+strconv.FormatInt(total>>20, 10)+
+				" MB, added to Windows during setup (before its first start).")
+		} else {
+			add("drivers", "Driver packages", false, "Not unpacked yet: "+strings.Join(missing, ", ")+
+				". Run innoextract into "+filepath.Join(h.cfg.SourceDir, "alpha-drivers")+".")
+		}
+	} else {
+		add("drivers", "Driver packages", true, "None (optional). Put the vendor's driver .exe files in "+h.cfg.DriversDir+".")
+	}
+
 	add("enabled", "Network boot switched on", s.Enabled, map[bool]string{
 		true: "New PCs that start from the network will appear below.", false: "Switch it on at the top of this page.",
 	}[s.Enabled])
 	return out
 }
+
+// viewStatusSQL groups PCs the way the page shows them (tabs and counts): a PC whose tracker is
+// installed counts as installed even when "Install again" left it approved; a PC from an imported
+// list that never network-booted is "planned".
+const viewStatusSQL = `CASE
+	WHEN status = 'ignored' THEN 'ignored'
+	WHEN status = 'failed' THEN 'failed'
+	WHEN status = 'installed' OR stage = 'tracker' THEN 'installed'
+	WHEN status IN ('approved', 'installing', 'windows_ready') THEN 'installing'
+	WHEN NOT boot_seen THEN 'planned'
+	ELSE 'waiting' END`
 
 // Overview handles GET /api/v1/os-deploy/overview.
 func (h *OSDeployHandler) Overview(c echo.Context) error {
@@ -898,7 +1019,7 @@ func (h *OSDeployHandler) Overview(c echo.Context) error {
 		return apiErr(c, http.StatusInternalServerError, "Failed to load settings")
 	}
 	counts := map[string]int{}
-	rows, err := h.pool.Query(ctx, `SELECT status, COUNT(*) FROM os_deploy_pcs GROUP BY status`)
+	rows, err := h.pool.Query(ctx, `SELECT `+viewStatusSQL+`, COUNT(*) FROM os_deploy_pcs GROUP BY 1`)
 	if err == nil {
 		for rows.Next() {
 			var st string
@@ -947,6 +1068,18 @@ type osDeployPC struct {
 	TrackerVersion    string     `json:"trackerVersion"`
 	TrackerLastSeenAt *time.Time `json:"trackerLastSeenAt"`
 	TrackerOnline     bool       `json:"trackerOnline"`
+	StaticIP          string     `json:"staticIp"`
+	BootSeen          bool       `json:"bootSeen"` // false = added from an imported list, not connected yet
+	// Driver packages installed on the first start (0 total = none reported yet).
+	DriversTotal     int        `json:"driversTotal"`
+	DriversDone      int        `json:"driversDone"`
+	DriversCurrent   string     `json:"driversCurrent"` // display name of the package installing now
+	DriversFailed    []string   `json:"driversFailed"`  // "Intel graphics (exit 1)"
+	DriversUpdatedAt *time.Time `json:"driversUpdatedAt"`
+	driversFailedRaw string
+	KeyID            int64  `json:"keyId"`     // 0 = none assigned yet (the pool gives one at install)
+	KeyMasked        string `json:"keyMasked"` // *****-*****-*****-*****-ABCDE
+	KeyUsed          bool   `json:"keyUsed"`   // Windows Setup received it
 }
 
 // liveActivity fills the live fields of p (raw MAC in mac).
@@ -954,12 +1087,30 @@ func (h *OSDeployHandler) liveActivity(ctx context.Context, p *osDeployPC, mac s
 	now := time.Now()
 	var ver string
 	var seen time.Time
-	if err := h.pool.QueryRow(ctx, `SELECT COALESCE(client_version, ''), last_seen_at FROM machines
+	tracked := h.pool.QueryRow(ctx, `SELECT COALESCE(client_version, ''), last_seen_at FROM machines
 		WHERE regexp_replace(lower(mac_address), '[^0-9a-f]', '', 'g') LIKE '%' || $1 || '%'
-		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&ver, &seen); err == nil {
+		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&ver, &seen) == nil
+	if tracked {
 		p.TrackerVersion = strings.TrimSuffix(ver, ".0")
 		p.TrackerLastSeenAt = &seen
-		p.TrackerOnline = now.Sub(seen) < 3*time.Minute
+		p.TrackerOnline = now.Sub(seen) < 3*time.Minute && now.Sub(seen) > -time.Minute
+	}
+	// Drivers installing right now (first start, after the tracker): show that before anything else.
+	if p.DriversTotal > 0 && p.DriversDone < p.DriversTotal && p.DriversUpdatedAt != nil {
+		pct := p.DriversDone * 100 / p.DriversTotal
+		p.Percent = &pct
+		if now.Sub(*p.DriversUpdatedAt) < 45*time.Minute {
+			p.Activity = fmt.Sprintf("Installing drivers %d of %d", p.DriversDone+1, p.DriversTotal)
+			if p.DriversCurrent != "" {
+				p.Activity += ": " + p.DriversCurrent
+			}
+			p.ActivityTone = "active"
+		} else {
+			p.Activity, p.ActivityTone = fmt.Sprintf("Driver install stopped at %d of %d: check the PC", p.DriversDone, p.DriversTotal), "warn"
+		}
+		return
+	}
+	if tracked {
 		if p.TrackerOnline {
 			p.Activity, p.ActivityTone = "Windows running, tracker v"+p.TrackerVersion+" online", "ok"
 		} else {
@@ -979,6 +1130,8 @@ func (h *OSDeployHandler) liveActivity(ctx context.Context, p *osDeployPC, mac s
 	quiet := now.Sub(p.LastSeenAt)
 	early := p.Stage == "dhcp" || p.Stage == "tftp" || p.Stage == "ipxe"
 	switch {
+	case !p.BootSeen && (p.Status == "waiting" || p.Status == "approved"):
+		p.Activity, p.ActivityTone = "Planned (from your list): not connected yet. Start it with F12 → network boot", "idle"
 	case p.Status == "ignored":
 		p.Activity, p.ActivityTone = "Ignored: starts from its own disk", "idle"
 	case p.Status == "failed":
@@ -1040,12 +1193,16 @@ func (h *OSDeployHandler) ListPCs(c echo.Context) error {
 	args := []any{}
 	if search != "" {
 		args = append(args, "%"+search+"%", "%"+macHexRe.ReplaceAllString(search, "")+"%")
-		where = append(where, fmt.Sprintf(`(lower(hostname || ' ' || manufacturer || ' ' || product || ' ' || serial || ' ' || ip) LIKE $%d
+		where = append(where, fmt.Sprintf(`(lower(hostname || ' ' || manufacturer || ' ' || product || ' ' || serial || ' ' || ip || ' ' || static_ip) LIKE $%d
 			OR ($%d <> '%%%%' AND mac LIKE $%d))`, len(args)-1, len(args), len(args)))
 	}
-	if status != "" {
+	switch status {
+	case "":
+	case "new": // every PC that is not installed yet (the "New PCs" tab)
+		where = append(where, "("+viewStatusSQL+") <> 'installed'")
+	default:
 		args = append(args, status)
-		where = append(where, fmt.Sprintf("status = $%d", len(args)))
+		where = append(where, fmt.Sprintf("(%s) = $%d", viewStatusSQL, len(args)))
 	}
 	w := strings.Join(where, " AND ")
 	var total int
@@ -1056,7 +1213,8 @@ func (h *OSDeployHandler) ListPCs(c echo.Context) error {
 	args = append(args, per, (page-1)*per)
 	rows, err := h.pool.Query(ctx, fmt.Sprintf(`SELECT id, mac, platform, manufacturer, product, serial, ip, hostname,
 		status, stage, last_error, first_seen_at, last_seen_at, approved_at, install_started_at, installed_at,
-		disk_state, disk_bytes, auto_approved
+		disk_state, disk_bytes, auto_approved, static_ip, boot_seen,
+		drivers_total, drivers_done, drivers_current, drivers_failed, drivers_updated_at
 		FROM os_deploy_pcs WHERE %s
 		ORDER BY CASE status WHEN 'waiting' THEN 0 WHEN 'approved' THEN 1 WHEN 'installing' THEN 2
 		         WHEN 'windows_ready' THEN 3 WHEN 'failed' THEN 4 WHEN 'installed' THEN 5 ELSE 6 END,
@@ -1071,7 +1229,8 @@ func (h *OSDeployHandler) ListPCs(c echo.Context) error {
 		var p osDeployPC
 		if err := rows.Scan(&p.ID, &p.MAC, &p.Platform, &p.Manufacturer, &p.Product, &p.Serial, &p.IP, &p.Hostname,
 			&p.Status, &p.Stage, &p.LastError, &p.FirstSeenAt, &p.LastSeenAt, &p.ApprovedAt, &p.InstallStartedAt,
-			&p.InstalledAt, &p.DiskState, &p.DiskBytes, &p.AutoApproved); err != nil {
+			&p.InstalledAt, &p.DiskState, &p.DiskBytes, &p.AutoApproved, &p.StaticIP, &p.BootSeen,
+			&p.DriversTotal, &p.DriversDone, &p.DriversCurrent, &p.driversFailedRaw, &p.DriversUpdatedAt); err != nil {
 			return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
 		}
 		p.ComputerName = computerName(s.ComputerPrefix, p.Hostname, p.MAC)
@@ -1079,7 +1238,18 @@ func (h *OSDeployHandler) ListPCs(c echo.Context) error {
 	}
 	rows.Close()
 	for i := range list {
+		p := &list[i]
+		p.DriversFailed = []string{}
+		for _, f := range strings.Split(p.driversFailedRaw, ",") {
+			if name, code, ok := strings.Cut(f, ":"); ok {
+				p.DriversFailed = append(p.DriversFailed, h.driverLabel(name)+" (exit "+code+")")
+			}
+		}
+		if p.DriversCurrent != "" {
+			p.DriversCurrent = h.driverLabel(p.DriversCurrent)
+		}
 		h.liveActivity(ctx, &list[i], list[i].MAC)
+		list[i].KeyID, list[i].KeyMasked, list[i].KeyUsed = h.pcKeyInfo(ctx, list[i].ID)
 		list[i].MAC = prettyMAC(list[i].MAC)
 	}
 	totalPages := (total + per - 1) / per
@@ -1161,6 +1331,24 @@ func (h *OSDeployHandler) Install(c echo.Context) error {
 }
 
 // Ignore handles POST /api/v1/os-deploy/pcs/ignore {ids}: the PC is never answered again.
+// Unignore handles POST /api/v1/os-deploy/pcs/unignore {ids} or {allWaiting: true} = every ignored PC.
+// The PC goes back to "waiting": nothing is installed until an admin clicks Install.
+func (h *OSDeployHandler) Unignore(c echo.Context) error {
+	if err := h.allowed(c); err != nil {
+		return err
+	}
+	b, err := h.bindIDs(c)
+	if err != nil {
+		return err
+	}
+	tag, err := h.pool.Exec(c.Request().Context(), `UPDATE os_deploy_pcs SET status = 'waiting', last_error = '', updated_at = NOW()
+		WHERE status = 'ignored' AND ($2 OR id = ANY($1))`, b.IDs, b.All)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to update PCs")
+	}
+	return c.JSON(http.StatusOK, map[string]int64{"updated": tag.RowsAffected()})
+}
+
 func (h *OSDeployHandler) Ignore(c echo.Context) error {
 	if err := h.allowed(c); err != nil {
 		return err
@@ -1214,21 +1402,54 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	if err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid id")
 	}
+	// Every field is optional: only the ones sent are changed.
 	var req struct {
-		Hostname string `json:"hostname"`
+		Hostname *string `json:"hostname"`
+		StaticIP *string `json:"staticIp"` // "" = keep DHCP
+		KeyID    *int64  `json:"keyId"`    // 0 = no fixed key (the pool gives one at install)
 	}
 	if err := c.Bind(&req); err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
 	}
-	hn := strings.ToUpper(strings.TrimSpace(req.Hostname))
-	if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-		return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
-	}
-	tag, err := h.pool.Exec(c.Request().Context(), `UPDATE os_deploy_pcs SET hostname = $2, updated_at = NOW() WHERE id = $1`, id, hn)
-	if err != nil || tag.RowsAffected() == 0 {
+	ctx := c.Request().Context()
+	var exists bool
+	if err := h.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM os_deploy_pcs WHERE id = $1)`, id).Scan(&exists); err != nil || !exists {
 		return apiErr(c, http.StatusNotFound, "PC not found")
 	}
-	return c.JSON(http.StatusOK, map[string]string{"hostname": hn})
+	if req.Hostname != nil {
+		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
+		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
+			return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
+		}
+		if hn != "" {
+			var other string
+			if err := h.pool.QueryRow(ctx, `SELECT mac FROM os_deploy_pcs WHERE upper(hostname) = $1 AND id <> $2 LIMIT 1`, hn, id).Scan(&other); err == nil {
+				return apiErr(c, http.StatusConflict, "Another PC ("+prettyMAC(other)+") already uses the name "+hn)
+			}
+		}
+		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET hostname = $2, updated_at = NOW() WHERE id = $1`, id, hn); err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to save")
+		}
+	}
+	if req.StaticIP != nil {
+		s, err := h.loadSettings(ctx)
+		if err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to load settings")
+		}
+		ip, err := h.validStaticIP(ctx, *req.StaticIP, id, s.StaticPrefix, s.StaticGateway)
+		if err != nil {
+			return apiErr(c, http.StatusBadRequest, err.Error())
+		}
+		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE id = $1`, id, ip); err != nil {
+			return apiErr(c, http.StatusConflict, "That static IP is already set for another PC")
+		}
+	}
+	if req.KeyID != nil {
+		if err := h.assignKey(ctx, id, *req.KeyID); err != nil {
+			return apiErr(c, http.StatusConflict, err.Error())
+		}
+	}
+	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
 }
 
 // DeletePC handles DELETE /api/v1/os-deploy/pcs/:id (it reappears as "waiting" if it boots again).
@@ -1270,7 +1491,7 @@ func (h *OSDeployHandler) PE(c echo.Context) error {
 	if !h.networkBootOn(ctx) {
 		return exit("Network boot is switched off on the Alpha server.")
 	}
-	if h.isTrackedMAC(ctx, mac) {
+	if h.protectedMAC(ctx, mac) {
 		return exit("This PC is already managed by the Alpha tracker.")
 	}
 	disk := c.QueryParam("disk")

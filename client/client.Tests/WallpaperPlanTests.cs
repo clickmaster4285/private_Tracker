@@ -23,9 +23,9 @@ public class WallpaperPlanTests
     [InlineData("center", "center")]
     [InlineData("tile", "tile")]
     [InlineData("span", "span")]
-    [InlineData("centre", "fit")]
-    [InlineData("", "fit")]
-    [InlineData(null, "fit")]
+    [InlineData("centre", "stretch")]
+    [InlineData("", "stretch")]
+    [InlineData(null, "stretch")]
     public void NormalizeStyle_KnownOrFill(string? style, string expected) =>
         Assert.Equal(expected, WallpaperPlan.NormalizeStyle(style));
 
@@ -142,7 +142,7 @@ public class WallpaperPlanTests
 
     [Fact]
     public void FromServer_UnknownStyleIsFill() =>
-        Assert.Equal("fit", WallpaperPlan.FromServer(new WallpaperServerState(true, Sha, 10, "image/png", "mosaic", 1))!.Style);
+        Assert.Equal("stretch", WallpaperPlan.FromServer(new WallpaperServerState(true, Sha, 10, "image/png", "mosaic", 1))!.Style);
 
     [Theory]
     [InlineData("abc", "image/jpeg", 10L)]

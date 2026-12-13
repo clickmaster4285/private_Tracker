@@ -3124,6 +3124,10 @@ export interface OsDeploySettings {
   timeZone: string;
   autoInstallUntil: string | null;
   updatedAt: string;
+  /** Network used with every per-PC static IP. */
+  staticPrefix: number;
+  staticGateway: string;
+  staticDns: string;
 }
 
 export interface OsDeployReadiness {
@@ -3136,7 +3140,8 @@ export interface OsDeployReadiness {
 export interface OsDeployOverview {
   settings: OsDeploySettings;
   readiness: OsDeployReadiness[];
-  counts: Partial<Record<OsDeployStatus, number>>;
+  /** Per page tab: waiting | planned | installing | installed | failed | ignored. */
+  counts: Partial<Record<OsDeployStatus | 'planned', number>>;
   serverIp: string;
 }
 
@@ -3168,6 +3173,32 @@ export interface OsDeployPc {
   trackerVersion: string;
   trackerLastSeenAt: string | null;
   trackerOnline: boolean;
+  /** IPv4 the PC switches to at the end of setup ('' = keeps DHCP). */
+  staticIp: string;
+  /** false = added from an imported list and not connected yet. */
+  bootSeen: boolean;
+  /** Driver packages installed on the first start (0 total = none reported). */
+  driversTotal: number;
+  driversDone: number;
+  driversCurrent: string;
+  driversFailed: string[];
+  driversUpdatedAt: string | null;
+  /** Product key assigned to this PC (0 = none yet: the pool gives one at install). */
+  keyId: number;
+  keyMasked: string;
+  keyUsed: boolean;
+}
+
+export interface OsDeployKey {
+  id: number;
+  /** Masked: *****-*****-*****-*****-ABCDE */
+  key: string;
+  label: string;
+  pcId: number | null;
+  pcName: string;
+  pcMac: string;
+  usedAt: string | null;
+  createdAt: string;
 }
 
 export const osDeployApi = {
@@ -3186,10 +3217,33 @@ export const osDeployApi = {
   install: (body: { ids?: number[]; allWaiting?: boolean }) =>
     request<{ approved: number }>('/os-deploy/pcs/install', { method: 'POST', body }),
   ignore: (ids: number[]) => request<{ updated: number }>('/os-deploy/pcs/ignore', { method: 'POST', body: { ids } }),
+  /** ids, or all: true = every ignored PC. */
+  unignore: (body: { ids?: number[]; all?: boolean }) =>
+    request<{ updated: number }>('/os-deploy/pcs/unignore', {
+      method: 'POST',
+      body: body.all ? { allWaiting: true } : { ids: body.ids },
+    }),
   wake: (ids: number[]) => request<{ sent: number }>('/os-deploy/pcs/wake', { method: 'POST', body: { ids } }),
   rename: (id: number, hostname: string) =>
     request<{ hostname: string }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body: { hostname } }),
   remove: (id: number) => request<void>(`/os-deploy/pcs/${id}`, { method: 'DELETE' }),
+  /** Change any of: computer name, static IP ('' = DHCP), product key (0 = none / from the pool). */
+  updatePc: (id: number, body: { hostname?: string; staticIp?: string; keyId?: number }) =>
+    request<{ ok: boolean }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body }),
+  keys: () =>
+    request<{ data: OsDeployKey[]; free: number; assigned: number; used: number; total: number }>('/os-deploy/keys'),
+  importKeys: (text: string, label?: string) =>
+    request<{ found: number; added: number; duplicates: number }>('/os-deploy/keys/import', {
+      method: 'POST',
+      body: { text, label },
+    }),
+  deleteKey: (id: number) => request<void>(`/os-deploy/keys/${id}`, { method: 'DELETE' }),
+  /** PC plan from an Excel / CSV sheet: one row per PC. */
+  importPcs: (rows: { mac: string; hostname: string; staticIp: string; productKey: string }[]) =>
+    request<{
+      ok: number; added: number; failed: number;
+      results: { row: number; mac: string; ok: boolean; new: boolean; error?: string }[];
+    }>('/os-deploy/pcs/import', { method: 'POST', body: { rows } }),
 };
 
 export { ApiError };
@@ -3583,7 +3637,7 @@ export interface OrgWallpaper {
 
 export const wallpaperApi = {
   get: () => request<OrgWallpaper>('/settings/wallpaper'),
-  upload: (file: File, style: WallpaperStyle = 'fill') => {
+  upload: (file: File, style: WallpaperStyle = 'stretch') => {
     const f = new FormData();
     f.append('file', file);
     f.append('style', style);

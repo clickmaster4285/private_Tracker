@@ -1,10 +1,17 @@
 'use client';
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import {
   Search, Loader2, CheckCircle2, XCircle, Clock, Settings2, Download, Power, Ban, Trash2, Pencil,
-  MonitorDown, ServerCog, AlertTriangle, PlayCircle, Zap, HardDrive,
+  MonitorDown, ServerCog, AlertTriangle, PlayCircle, Zap, HardDrive, KeyRound, Upload, Network, FileSpreadsheet,
+  ChevronDown, ChevronRight, Monitor, MoreHorizontal, Package,
 } from 'lucide-react';
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Skeleton } from '@/components/ui/skeleton';
+import { toast } from 'sonner';
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -12,60 +19,22 @@ import {
 import { Switch } from '@/components/ui/switch';
 import {
   osDeployApi, ApiError,
-  type OsDeployOverview, type OsDeployPc, type OsDeployStatus,
+  type OsDeployOverview, type OsDeployPc,
 } from '@/lib/api';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { formatDateTime, formatRelative } from '@/lib/format';
+import {
+  MAC_RE, readSheetRows, rowsToPlan, downloadTemplate, type PlanRow,
+} from '@/components/os-deployment/sheet';
+import { statusOf, TONE } from '@/components/os-deployment/status';
 
 const PER_PAGE = 50;
 
-const STATUS: Record<OsDeployStatus, { label: string; cls: string }> = {
-  waiting: { label: 'Waiting for approval', cls: 'bg-warning/15 text-warning' },
-  approved: { label: 'Starting install…', cls: 'bg-primary/15 text-primary' },
-  installing: { label: 'Installing Windows…', cls: 'bg-primary/15 text-primary' },
-  windows_ready: { label: 'Windows ready, installing tracker…', cls: 'bg-primary/15 text-primary' },
-  installed: { label: 'Installed', cls: 'bg-success/15 text-success' },
-  failed: { label: 'Failed', cls: 'bg-destructive/15 text-destructive' },
-  ignored: { label: 'Ignored', cls: 'bg-muted text-muted-foreground' },
-};
-
-// What the status chip says: the tracker reporting in beats the stored approval state
-// ("Install again" leaves an installed PC "approved", which read as "Starting install…").
-function statusOf(p: OsDeployPc): { label: string; cls: string } {
-  if (p.trackerVersion) {
-    return p.trackerOnline
-      ? { label: 'Installed · tracker online', cls: 'bg-success/15 text-success' }
-      : { label: 'Installed · tracker offline', cls: 'bg-muted text-muted-foreground' };
-  }
-  if (p.status === 'approved') {
-    if (p.activityTone === 'warn') return { label: 'Stopped: needs a restart', cls: 'bg-warning/15 text-warning' };
-    if (p.stage === 'dhcp') return { label: 'Approved: waiting for the PC', cls: 'bg-primary/15 text-primary' };
-    return { label: 'Starting Windows Setup…', cls: 'bg-primary/15 text-primary' };
-  }
-  return STATUS[p.status] ?? STATUS.waiting;
-}
-
-const TONE: Record<OsDeployPc['activityTone'], string> = {
-  active: 'text-primary',
-  ok: 'text-success',
-  warn: 'text-warning',
-  idle: 'text-muted-foreground',
-};
-
-const STAGE: Record<OsDeployPc['stage'], string> = {
-  dhcp: 'Asked to boot',
-  tftp: 'Boot program sent',
-  ipxe: 'Waiting screen loaded',
-  winpe: 'Windows Setup running',
-  windows: 'Windows started',
-  tracker: 'Tracker installed',
-};
-
 const CHIPS = [
-  { key: '', label: 'All' },
+  { key: '', label: 'All new' },
   { key: 'waiting', label: 'Waiting' },
+  { key: 'planned', label: 'Planned' },
   { key: 'installing', label: 'Installing' },
-  { key: 'installed', label: 'Installed' },
   { key: 'failed', label: 'Failed' },
   { key: 'ignored', label: 'Ignored' },
 ];
@@ -89,10 +58,14 @@ function SettingsDialog({ open, onOpenChange, overview }: {
   const [edition, setEdition] = useState('Windows 11 Pro');
   const [productKey, setProductKey] = useState('');
   const [timeZone, setTimeZone] = useState('Pakistan Standard Time');
+  const [staticPrefix, setStaticPrefix] = useState('24');
+  const [staticGateway, setStaticGateway] = useState('');
+  const [staticDns, setStaticDns] = useState('');
   useEffect(() => {
     if (open && s) {
       setAdminUser(s.adminUser); setPrefix(s.computerPrefix); setEdition(s.edition);
       setProductKey(s.productKey); setTimeZone(s.timeZone); setPassword(''); setPassword2('');
+      setStaticPrefix(String(s.staticPrefix || 24)); setStaticGateway(s.staticGateway); setStaticDns(s.staticDns);
     }
   }, [open, s]);
 
@@ -100,6 +73,7 @@ function SettingsDialog({ open, onOpenChange, overview }: {
   const save = useMutation({
     mutationFn: () => osDeployApi.updateSettings({
       adminUser, computerPrefix: prefix, edition, productKey, timeZone,
+      staticPrefix: Number(staticPrefix), staticGateway, staticDns,
       ...(password ? { adminPassword: password } : {}),
     }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ['os-deploy'] }); onOpenChange(false); },
@@ -148,9 +122,26 @@ function SettingsDialog({ open, onOpenChange, overview }: {
           </label>
           <label className="space-y-1 col-span-2">
             <span className="text-xs text-muted-foreground">
-              Product key (optional — empty uses Microsoft&apos;s generic key for the edition; PCs with a key in the BIOS activate by themselves)
+              Fallback product key (optional). Each PC normally gets its own key from <b>Product keys</b>; this one is
+              used only when that list has no free key. Empty = Microsoft&apos;s generic key for the edition.
             </span>
             <input value={productKey} onChange={(e) => setProductKey(e.target.value.toUpperCase())} placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" className={field} />
+          </label>
+          <div className="col-span-2 pt-2 border-t border-border text-xs text-muted-foreground">
+            <b className="text-foreground">Static IP network</b>: used for PCs you give a static IP (Edit on a PC).
+            The PC installs with a temporary address and switches to its static IP at the very end.
+          </div>
+          <label className="space-y-1">
+            <span className="text-xs text-muted-foreground">Subnet prefix (24 = 255.255.255.0)</span>
+            <input type="number" min={8} max={30} value={staticPrefix} onChange={(e) => setStaticPrefix(e.target.value)} className={field} />
+          </label>
+          <label className="space-y-1">
+            <span className="text-xs text-muted-foreground">Gateway (empty = none)</span>
+            <input value={staticGateway} onChange={(e) => setStaticGateway(e.target.value.trim())} placeholder="e.g. 192.168.50.1" className={field} />
+          </label>
+          <label className="space-y-1 col-span-2">
+            <span className="text-xs text-muted-foreground">DNS servers, comma-separated (empty = none)</span>
+            <input value={staticDns} onChange={(e) => setStaticDns(e.target.value)} placeholder="e.g. 192.168.50.1, 8.8.8.8" className={field} />
           </label>
         </div>
         {mismatch && <p className="text-xs text-destructive">The passwords do not match.</p>}
@@ -168,49 +159,251 @@ function SettingsDialog({ open, onOpenChange, overview }: {
   );
 }
 
+// ─── Import a PC list (Excel / CSV) ──────────────────────────────────────────
+
+function ImportPcsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  const qc = useQueryClient();
+  const [plan, setPlan] = useState<PlanRow[]>([]);
+  const [fileName, setFileName] = useState('');
+  const [readErr, setReadErr] = useState('');
+  useEffect(() => { if (open) { setPlan([]); setFileName(''); setReadErr(''); run.reset(); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const run = useMutation({
+    mutationFn: () => osDeployApi.importPcs(plan),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['os-deploy'] }),
+  });
+  const onFile = async (f: File | undefined) => {
+    if (!f) return;
+    setReadErr(''); run.reset();
+    try {
+      const rows = await readSheetRows(f);
+      const p = rowsToPlan(rows);
+      setFileName(f.name);
+      setPlan(p);
+      if (p.length === 0) setReadErr('No PC rows found. Use the template: MAC address, Computer name, Static IP, Product key.');
+    } catch {
+      setReadErr('Could not read that file. Save it as .xlsx or .csv and try again.');
+    }
+  };
+  const errByRow = new Map((run.data?.results ?? []).filter((r) => !r.ok).map((r) => [r.row, r.error ?? '']));
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-4xl">
+        <DialogHeader>
+          <DialogTitle>Import PC list from Excel</DialogTitle>
+          <DialogDescription>
+            One row per PC: <b>MAC address</b> (required), <b>Computer name</b>, <b>Static IP</b>, <b>Product key</b>.
+            PCs that have not started from the network yet are added as <i>planned</i> and get these settings
+            when they do. Nothing is installed until you click Install.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex items-center gap-2 flex-wrap text-sm">
+          <label className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground cursor-pointer">
+            <Upload className="w-3.5 h-3.5" /> Choose Excel / CSV file
+            <input type="file" accept=".xlsx,.xls,.ods,.csv" className="hidden"
+              onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ''; }} />
+          </label>
+          <button type="button" onClick={downloadTemplate}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-border bg-card">
+            <FileSpreadsheet className="w-3.5 h-3.5" /> Download template
+          </button>
+          {fileName && <span className="text-xs text-muted-foreground">{fileName}: {plan.length} PC row(s)</span>}
+        </div>
+        {readErr && <p className="text-xs text-destructive">{readErr}</p>}
+        {run.data && (
+          <p className={`text-sm ${run.data.failed ? 'text-warning' : 'text-success'}`}>
+            {run.data.ok} PC(s) saved ({run.data.added} new){run.data.failed ? `, ${run.data.failed} row(s) need fixing (see below)` : ''}.
+          </p>
+        )}
+        {run.isError && <p className="text-xs text-destructive">{errMsg(run.error)}</p>}
+        {plan.length > 0 && (
+          <div className="max-h-[360px] overflow-y-auto border border-border rounded-lg">
+            <table className="w-full text-xs">
+              <thead className="sticky top-0 bg-card">
+                <tr className="border-b border-border text-left text-muted-foreground">
+                  <th className="px-2 py-1.5">#</th><th className="px-2 py-1.5">MAC address</th><th className="px-2 py-1.5">Computer name</th>
+                  <th className="px-2 py-1.5">Static IP</th><th className="px-2 py-1.5">Product key</th><th className="px-2 py-1.5">Result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {plan.map((r, i) => {
+                  const err = errByRow.get(i + 1);
+                  return (
+                    <tr key={i} className="border-b border-border last:border-0">
+                      <td className="px-2 py-1 text-muted-foreground">{i + 1}</td>
+                      <td className={`px-2 py-1 font-mono ${MAC_RE.test(r.mac) ? '' : 'text-destructive'}`}>{r.mac || 'missing'}</td>
+                      <td className="px-2 py-1">{r.hostname || <span className="text-muted-foreground">automatic</span>}</td>
+                      <td className="px-2 py-1 font-mono">{r.staticIp || <span className="text-muted-foreground font-sans">DHCP</span>}</td>
+                      <td className="px-2 py-1 font-mono">{r.productKey ? `*****-…-${r.productKey.slice(-5)}` : <span className="text-muted-foreground font-sans">from list</span>}</td>
+                      <td className={`px-2 py-1 ${err ? 'text-destructive' : run.data ? 'text-success' : 'text-muted-foreground'}`}>
+                        {err ?? (run.data ? 'Saved' : '—')}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <DialogFooter>
+          <button type="button" onClick={() => onOpenChange(false)} className="px-3 py-2 rounded-lg border border-border text-sm">Close</button>
+          <button type="button" disabled={plan.length === 0 || run.isPending} onClick={() => run.mutate()}
+            className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm disabled:opacity-50">
+            {run.isPending ? 'Importing…' : `Import ${plan.length} PC(s)`}
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ─── Edit one PC: name, static IP, product key ───────────────────────────────
+
+function EditPcDialog({ pc, onClose, staticNetwork }: {
+  pc: OsDeployPc | null; onClose: () => void; staticNetwork?: string;
+}) {
+  const qc = useQueryClient();
+  const [name, setName] = useState('');
+  const [ip, setIp] = useState('');
+  const [keyId, setKeyId] = useState(0);
+  const keys = useQuery({ queryKey: ['os-deploy', 'keys'], queryFn: osDeployApi.keys, enabled: !!pc });
+  useEffect(() => {
+    if (pc) { setName(pc.hostname); setIp(pc.staticIp); setKeyId(pc.keyId); }
+  }, [pc]);
+  const save = useMutation({
+    mutationFn: () => osDeployApi.updatePc(pc!.id, {
+      hostname: name.trim().toUpperCase(),
+      staticIp: ip.trim(),
+      ...(pc!.keyUsed ? {} : { keyId }),
+    }),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['os-deploy'] }); onClose(); },
+  });
+  const choices = (keys.data?.data ?? []).filter((k) => !k.usedAt && (!k.pcId || k.pcId === pc?.id));
+  const field = 'w-full bg-background border border-border rounded-md px-2 py-1.5';
+  const installed = !!pc && (pc.status === 'installed' || !!pc.trackerVersion);
+  return (
+    <Dialog open={!!pc} onOpenChange={(v) => !v && onClose()}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Edit PC {pc?.mac}</DialogTitle>
+          <DialogDescription>
+            Applied when Windows is installed on this PC.
+            {installed && ' This PC is already installed: changes take effect only if you install it again.'}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 text-sm">
+          <label className="space-y-1 block">
+            <span className="text-xs text-muted-foreground">Computer name (max 15 letters, digits or -; empty = automatic {pc?.computerName})</span>
+            <input value={name} onChange={(e) => setName(e.target.value.toUpperCase())} maxLength={15} className={field} />
+          </label>
+          <label className="space-y-1 block">
+            <span className="text-xs text-muted-foreground">
+              Static IP (empty = automatic / DHCP){staticNetwork ? ` · network ${staticNetwork}` : ''}
+            </span>
+            <input value={ip} onChange={(e) => setIp(e.target.value.trim())} placeholder="e.g. 192.168.50.21" className={field} />
+          </label>
+          <label className="space-y-1 block">
+            <span className="text-xs text-muted-foreground">Product key</span>
+            {pc?.keyUsed ? (
+              <div className="font-mono text-xs px-2 py-1.5 border border-border rounded-md bg-muted/30">
+                {pc.keyMasked} <span className="font-sans text-muted-foreground">(given to Windows Setup; cannot change)</span>
+              </div>
+            ) : (
+              <select value={keyId} onChange={(e) => setKeyId(Number(e.target.value))} className={field}>
+                <option value={0}>Automatic: next free key from the list ({keys.data?.free ?? 0} free)</option>
+                {choices.map((k) => (
+                  <option key={k.id} value={k.id}>{k.key}{k.label ? ` · ${k.label}` : ''}{k.pcId ? ' (this PC)' : ''}</option>
+                ))}
+              </select>
+            )}
+          </label>
+        </div>
+        {save.isError && <p className="text-xs text-destructive">{errMsg(save.error)}</p>}
+        <DialogFooter>
+          <button type="button" onClick={onClose} className="px-3 py-2 rounded-lg border border-border text-sm">Cancel</button>
+          <button type="button" disabled={save.isPending} onClick={() => save.mutate()}
+            className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm disabled:opacity-50">
+            {save.isPending ? 'Saving…' : 'Save'}
+          </button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ─── Auto-install ────────────────────────────────────────────────────────────
 
 function AutoInstallCard({ overview, onChanged }: { overview?: OsDeployOverview; onChanged: () => void }) {
-  const [hours, setHours] = useState('4');
+  const [hours, setHours] = useState('-1');
   const until = overview?.settings.autoInstallUntil ? new Date(overview.settings.autoInstallUntil) : null;
   const active = !!until && until.getTime() > Date.now();
+  const always = active && until!.getFullYear() >= 9000;
   const save = useMutation({
     mutationFn: (h: number) => osDeployApi.updateSettings({ autoInstallHours: h }),
-    onSuccess: onChanged,
+    onSuccess: (_, h) => {
+      toast.success(h === 0 ? 'Automatic install switched off' : h === -1 ? 'Automatic install is always on' : `Automatic install on for ${h} hour(s)`);
+      onChanged();
+    },
+    onError: (e) => toast.error(errMsg(e)),
   });
+  const steps = ['Approve', 'Windows', 'Product key', 'Name & static IP', 'Tracker', 'Drivers'];
   return (
-    <div className={`rounded-xl border p-4 ${active ? 'border-primary bg-primary/5' : 'border-border bg-card'}`}>
+    <div className={`rounded-xl border p-5 shadow-card ${active ? 'border-primary/30 bg-primary/5' : 'border-border bg-card'}`}>
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div className="flex items-start gap-2">
-          <Zap className={`w-4 h-4 mt-0.5 ${active ? 'text-primary' : 'text-muted-foreground'}`} />
+        <div className="flex items-start gap-3">
+          <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${active ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
+            <Zap className="w-4 h-4" />
+          </div>
           <div>
-            <div className="text-sm font-semibold">
-              Install automatically {active ? <span className="text-primary">— ON until {until!.toLocaleTimeString()}</span> : <span className="text-muted-foreground">— off</span>}
+            <div className="text-sm font-semibold text-foreground flex items-center gap-2 flex-wrap">
+              Fully automatic install
+              {active ? (
+                <span className="px-2 py-0.5 rounded-full bg-success/10 text-success text-xs font-medium">
+                  {always ? 'On, always' : `On until ${until!.toLocaleString()}`}
+                </span>
+              ) : (
+                <span className="px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-xs font-medium">Off: each PC needs a click</span>
+              )}
             </div>
-            <p className="text-xs text-muted-foreground mt-0.5 max-w-2xl">
-              While on, every new PC with an <b>empty disk</b> that starts from the network installs by itself — no click.
-              A PC whose disk already has data is never erased automatically. It switches itself off after the chosen time.
+            <p className="text-xs text-muted-foreground mt-1 max-w-2xl">
+              Every new PC with an <b>empty disk</b> that starts from the network is installed with no click. A PC whose
+              disk already has data is never erased automatically: it waits for you to click Install.
             </p>
+            <div className="flex items-center gap-1 flex-wrap mt-2">
+              {steps.map((s, i) => (
+                <span key={s} className="inline-flex items-center gap-1 text-[11px]">
+                  <span className={`px-2 py-0.5 rounded-md ${active || i > 0 ? 'bg-card border border-border text-foreground' : 'bg-warning/10 text-warning border border-warning/20'}`}>
+                    {s}{i === 0 && !active ? ' (manual)' : ''}
+                  </span>
+                  {i < steps.length - 1 && <ChevronRight className="w-3 h-3 text-muted-foreground" />}
+                </span>
+              ))}
+            </div>
           </div>
         </div>
         <div className="flex items-center gap-2">
           {active ? (
-            <button type="button" disabled={save.isPending} onClick={() => save.mutate(0)}
-              className="px-3 py-2 rounded-lg border border-border bg-card text-sm">Turn off</button>
+            <>
+              {!always && (
+                <button type="button" disabled={save.isPending} onClick={() => save.mutate(-1)}
+                  className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium disabled:opacity-50">Keep always on</button>
+              )}
+              <button type="button" disabled={save.isPending} onClick={() => save.mutate(0)}
+                className="px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40">Turn off</button>
+            </>
           ) : (
             <>
               <select value={hours} onChange={(e) => setHours(e.target.value)}
-                className="bg-background border border-border rounded-md px-2 py-2 text-sm">
-                {[1, 2, 4, 8, 12, 24].map((h) => <option key={h} value={h}>{h} hour{h > 1 ? 's' : ''}</option>)}
+                className="bg-background border border-input rounded-lg px-2 py-2 text-sm">
+                <option value="-1">Always</option>
+                {[1, 2, 4, 8, 12, 24].map((h) => <option key={h} value={h}>For {h} hour{h > 1 ? 's' : ''}</option>)}
               </select>
               <button type="button" disabled={save.isPending || !overview?.settings.enabled}
                 onClick={() => save.mutate(Number(hours))}
-                className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm disabled:opacity-50">Turn on</button>
+                className="px-3 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium disabled:opacity-50">Turn on</button>
             </>
           )}
         </div>
       </div>
-      {save.isError && <p className="text-xs text-destructive mt-2">{errMsg(save.error)}</p>}
     </div>
   );
 }
@@ -260,14 +453,16 @@ function InstallDialog({ target, onClose, onDone }: {
 function OsDeploymentInner() {
   const qc = useQueryClient();
   const [filters, setFilters] = useUrlQueryState(
-    { search: {}, status: {} },
-    { search: '', status: '' },
+    { search: {}, status: {}, view: {} },
+    { search: '', status: '', view: 'new' },
     { debounceMs: 300 },
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [installTarget, setInstallTarget] = useState<{ ids?: number[]; allWaiting?: boolean; count: number } | null>(null);
-  const [notice, setNotice] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+  const [editPc, setEditPc] = useState<OsDeployPc | null>(null);
+  const keyCounts = useQuery({ queryKey: ['os-deploy', 'keys'], queryFn: osDeployApi.keys, refetchInterval: 30_000 });
 
   const overview = useQuery({
     queryKey: ['os-deploy', 'overview'],
@@ -275,10 +470,14 @@ function OsDeploymentInner() {
     refetchInterval: 10_000,
   });
 
+  const installedView = filters.view === 'installed';
+  // "New PCs" = everything not installed yet (optionally one sub-state); "Installed PCs" = finished.
+  const listStatus = installedView ? 'installed' : filters.status || 'new';
+
   const query = useInfiniteQuery({
-    queryKey: ['os-deploy', 'pcs', filters.search, filters.status],
+    queryKey: ['os-deploy', 'pcs', filters.search, listStatus],
     queryFn: ({ pageParam }) =>
-      osDeployApi.list({ search: filters.search || undefined, status: filters.status || undefined, page: pageParam, perPage: PER_PAGE }),
+      osDeployApi.list({ search: filters.search || undefined, status: listStatus, page: pageParam, perPage: PER_PAGE }),
     initialPageParam: 1,
     getNextPageParam: (last) => (last.page < last.totalPages ? last.page + 1 : undefined),
     placeholderData: keepPreviousData,
@@ -301,291 +500,502 @@ function OsDeploymentInner() {
 
   const rows = useMemo(() => query.data?.pages.flatMap((p) => p.data) ?? [], [query.data]);
   const ov = overview.data;
-  const counts = ov?.counts ?? {};
+  const counts: Record<string, number | undefined> = ov?.counts ?? {};
+  const waitingAll = (counts.waiting ?? 0) + (counts.planned ?? 0);
+  const total = Object.values(counts).reduce<number>((a, b) => a + (b ?? 0), 0);
+  const newTotal = total - (counts.installed ?? 0);
   const notReady = (ov?.readiness ?? []).filter((r) => !r.ok && r.key !== 'enabled');
   const refresh = () => qc.invalidateQueries({ queryKey: ['os-deploy'] });
 
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => osDeployApi.updateSettings({ enabled }),
     onSuccess: refresh,
+    onError: (e) => toast.error(errMsg(e)),
   });
-  const ignore = useMutation({ mutationFn: osDeployApi.ignore, onSuccess: () => { setSelected(new Set()); refresh(); } });
+  const ignore = useMutation({
+    mutationFn: osDeployApi.ignore,
+    onSuccess: (r) => { toast.success(`${r.updated} PC(s) ignored`); setSelected(new Set()); refresh(); },
+    onError: (e) => toast.error(errMsg(e)),
+  });
   const wake = useMutation({
     mutationFn: osDeployApi.wake,
-    onSuccess: (r) => setNotice(`Power-on signal sent to ${r.sent} PC(s). It only works when Wake-on-LAN is on in their BIOS.`),
+    onSuccess: (r) => toast.success(`Power-on signal sent to ${r.sent} PC(s)`, { description: 'Works only when Wake-on-LAN is on in their BIOS.' }),
+    onError: (e) => toast.error(errMsg(e)),
   });
-  const remove = useMutation({ mutationFn: osDeployApi.remove, onSuccess: refresh });
-  const rename = useMutation({
-    mutationFn: ({ id, name }: { id: number; name: string }) => osDeployApi.rename(id, name),
-    onSuccess: refresh,
-    onError: (e) => setNotice(errMsg(e)),
+  const remove = useMutation({
+    mutationFn: osDeployApi.remove,
+    onSuccess: () => { toast.success('PC removed from the list'); refresh(); },
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  const unignore = useMutation({
+    mutationFn: osDeployApi.unignore,
+    onSuccess: (r) => { toast.success(`${r.updated} PC(s) back in the list`, { description: 'Waiting for approval.' }); refresh(); },
+    onError: (e) => toast.error(errMsg(e)),
   });
 
   const selIds = [...selected];
   const allChecked = rows.length > 0 && rows.every((r) => selected.has(r.id));
+  const readyCount = (ov?.readiness ?? []).filter((r) => r.ok).length;
+  const onlineCount = rows.filter((r) => r.trackerOnline).length;
 
   return (
-    <div className="space-y-4 animate-fade-in">
+    <div className="space-y-6 animate-fade-in">
+      {/* Header */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
-          <h1 className="text-xl font-display font-semibold text-foreground">OS Deployment</h1>
-          <p className="text-sm text-muted-foreground mt-1 max-w-3xl">
-            New PCs with an empty disk start from the network (PXE), appear here, and get Windows plus the Alpha tracker
-            installed with one click. PCs the tracker already knows are never touched.
-          </p>
-        </div>
         <div className="flex items-center gap-3">
-          <label className="flex items-center gap-2 bg-card border border-border rounded-lg px-3 py-2 text-sm">
-            <span className="font-medium">Network boot</span>
-            <Switch checked={!!ov?.settings.enabled} disabled={toggle.isPending || !ov}
-              onCheckedChange={(v) => toggle.mutate(v)} />
-            <span className={ov?.settings.enabled ? 'text-success text-xs' : 'text-muted-foreground text-xs'}>
-              {ov?.settings.enabled ? 'On' : 'Off'}
+          <div className="w-10 h-10 rounded-xl bg-primary/10 flex items-center justify-center">
+            <MonitorDown className="w-5 h-5 text-primary" />
+          </div>
+          <div>
+            <h1 className="text-2xl font-display font-semibold text-foreground leading-tight">OS Deployment</h1>
+            <p className="text-sm text-muted-foreground">Install Windows, drivers and the Alpha tracker on new PCs over the network</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <label className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${ov?.settings.enabled ? 'border-success/30 bg-success/5' : 'border-border bg-card'}`}>
+            <span className="relative flex h-2 w-2">
+              {ov?.settings.enabled && <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-60" />}
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${ov?.settings.enabled ? 'bg-success' : 'bg-muted-foreground'}`} />
             </span>
+            <span className="font-medium">Network boot {ov?.settings.enabled ? 'on' : 'off'}</span>
+            <Switch checked={!!ov?.settings.enabled} disabled={toggle.isPending || !ov} onCheckedChange={(v) => toggle.mutate(v)} />
           </label>
+          <button type="button" onClick={() => setImportOpen(true)}
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40">
+            <FileSpreadsheet className="w-4 h-4" /> Import PC list
+          </button>
+          <Link href="/os-deployment/product-keys"
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40">
+            <KeyRound className="w-4 h-4" /> Product keys
+            {keyCounts.data && <span className="px-1.5 py-0.5 rounded-md bg-success/10 text-success text-[11px] font-medium">{keyCounts.data.free} free</span>}
+          </Link>
           <button type="button" onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm">
+            className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted/40">
             <Settings2 className="w-4 h-4" /> Settings
           </button>
+          <button type="button" disabled={!waitingAll} onClick={() => setInstallTarget({ allWaiting: true, count: waitingAll })}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium shadow-sm hover:opacity-90 disabled:opacity-50">
+            <PlayCircle className="w-4 h-4" /> Install all waiting ({waitingAll})
+          </button>
         </div>
+      </div>
+
+      {/* Stats */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-4">
+        <StatTile title="Waiting for approval" value={counts.waiting} icon={Clock} tone="bg-warning/10 text-warning" loading={overview.isLoading} />
+        <StatTile title="Planned" value={counts.planned} icon={FileSpreadsheet} tone="bg-accent text-accent-foreground" loading={overview.isLoading} hint="From your PC list" />
+        <StatTile title="Installing" value={counts.installing} icon={Loader2} tone="bg-primary/10 text-primary" loading={overview.isLoading} />
+        <StatTile title="Installed" value={counts.installed} icon={CheckCircle2} tone="bg-success/10 text-success" loading={overview.isLoading} />
+        <StatTile title="Failed" value={counts.failed} icon={XCircle} tone="bg-destructive/10 text-destructive" loading={overview.isLoading} />
       </div>
 
       {/* Readiness */}
-      <div className="bg-card rounded-xl border border-border p-4">
-        <div className="flex items-center gap-2 mb-3">
-          <ServerCog className="w-4 h-4 text-primary" />
-          <h2 className="text-sm font-semibold">Server readiness</h2>
-          {ov && (notReady.length === 0
-            ? <span className="text-xs text-success ml-2">Ready to install</span>
-            : <span className="text-xs text-warning ml-2">{notReady.length} item(s) to fix before installing</span>)}
-        </div>
-        <div className="grid md:grid-cols-2 gap-x-6 gap-y-2">
-          {(ov?.readiness ?? []).map((r) => (
-            <div key={r.key} className="flex items-start gap-2 text-sm">
-              {r.ok ? <CheckCircle2 className="w-4 h-4 text-success mt-0.5 shrink-0" /> : <XCircle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />}
-              <div className="min-w-0">
-                <div className="text-foreground">{r.label}</div>
-                <div className="text-xs text-muted-foreground break-words">{r.detail}</div>
-              </div>
+      <details className="group bg-card rounded-xl border border-border shadow-card" open={notReady.length > 0}>
+        <summary className="flex items-center gap-3 px-5 py-4 cursor-pointer list-none">
+          <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${notReady.length ? 'bg-warning/10' : 'bg-success/10'}`}>
+            <ServerCog className={`w-4 h-4 ${notReady.length ? 'text-warning' : 'text-success'}`} />
+          </div>
+          <div className="flex-1">
+            <div className="text-sm font-semibold text-foreground">Server readiness</div>
+            <div className="text-xs text-muted-foreground">
+              {overview.isLoading ? 'Checking…' : notReady.length === 0
+                ? `All ${readyCount} checks passed, ready to install`
+                : `${notReady.length} item${notReady.length === 1 ? '' : 's'} to fix before installing`}
             </div>
-          ))}
-          {overview.isLoading && <Loader2 className="w-4 h-4 animate-spin text-primary" />}
-          {overview.isError && <p className="text-sm text-destructive">{errMsg(overview.error)}</p>}
+          </div>
+          <ChevronDown className="w-4 h-4 text-muted-foreground transition-transform group-open:rotate-180" />
+        </summary>
+        <div className="px-5 pb-5 border-t border-border pt-4">
+          <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {(ov?.readiness ?? []).map((r) => (
+              <div key={r.key} className={`flex items-start gap-2.5 rounded-lg border p-3 ${r.ok ? 'border-border' : 'border-destructive/30 bg-destructive/5'}`}>
+                {r.ok ? <CheckCircle2 className="w-4 h-4 text-success mt-0.5 shrink-0" /> : <XCircle className="w-4 h-4 text-destructive mt-0.5 shrink-0" />}
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-foreground">{r.label}</div>
+                  <div className="text-xs text-muted-foreground break-words">{r.detail}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+          {overview.isError && <p className="text-sm text-destructive mt-2">{errMsg(overview.error)}</p>}
+          <div className="mt-4 rounded-lg bg-muted/40 p-3 text-xs text-muted-foreground">
+            <p className="font-medium text-foreground mb-1">Preparing a new PC</p>
+            <ol className="list-decimal ml-4 space-y-0.5">
+              <li>Connect it with a network cable (Wi-Fi cannot network-boot) and switch it on.</li>
+              <li>A PC with an empty disk starts from the network by itself; Secure Boot can stay on.</li>
+              <li>If it does not appear, press F12 at power-on and choose Network / IPv4.</li>
+              <li>A disk that already has data is never erased automatically: click Install, then restart it.</li>
+            </ol>
+          </div>
         </div>
-        <details className="mt-3 text-xs text-muted-foreground">
-          <summary className="cursor-pointer text-primary">How to prepare a new PC (once, in its BIOS)</summary>
-          <ol className="list-decimal ml-5 mt-2 space-y-1">
-            <li>Connect it with a network cable (Wi-Fi cannot network-boot) and press the power button.</li>
-            <li>A new PC with an empty disk starts from the network by itself — Secure Boot can stay on, nothing to change in the BIOS.</li>
-            <li>It appears below. With auto-install on it installs by itself; otherwise select it and click Install Windows.</li>
-            <li>Only if it does not appear: in its BIOS turn on <b>Network boot / PXE (UEFI IPv4)</b>, or press F12 at power-on and pick &quot;Network / IPv4&quot;.</li>
-            <li>A PC whose disk already has data is never erased automatically: click Install, then restart it.</li>
-          </ol>
-        </details>
-      </div>
+      </details>
 
       <AutoInstallCard overview={ov} onChanged={refresh} />
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-card rounded-xl border border-border p-4">
-          <div className="flex items-center gap-2 text-warning"><Clock className="w-4 h-4" /><span className="text-xs">Waiting for approval</span></div>
-          <p className="text-2xl font-display font-bold mt-1">{counts.waiting ?? 0}</p>
+      {/* PCs */}
+      <div className="bg-card rounded-xl border border-border shadow-card">
+        <div className="flex items-end gap-6 px-5 border-b border-border">
+          {([
+            { v: 'new', label: 'New PCs', n: newTotal, icon: MonitorDown },
+            { v: 'installed', label: 'Installed PCs', n: counts.installed ?? 0, icon: CheckCircle2 },
+          ] as const).map((t) => {
+            const on = (filters.view || 'new') === t.v;
+            return (
+              <button key={t.v} type="button" onClick={() => { setFilters({ view: t.v, status: '' }); setSelected(new Set()); }}
+                className={`inline-flex items-center gap-2 py-3.5 text-sm border-b-2 -mb-px transition-colors ${
+                  on ? 'border-primary text-foreground font-semibold' : 'border-transparent text-muted-foreground hover:text-foreground'}`}>
+                <t.icon className="w-4 h-4" /> {t.label}
+                <span className={`px-2 py-0.5 rounded-full text-xs tabular-nums ${on ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'}`}>{t.n}</span>
+              </button>
+            );
+          })}
         </div>
-        <div className="bg-card rounded-xl border border-border p-4">
-          <div className="flex items-center gap-2 text-primary"><MonitorDown className="w-4 h-4" /><span className="text-xs">Installing</span></div>
-          <p className="text-2xl font-display font-bold mt-1">{(counts.approved ?? 0) + (counts.installing ?? 0) + (counts.windows_ready ?? 0)}</p>
+        <div className="flex items-center justify-between gap-3 flex-wrap p-4 border-b border-border">
+          {!installedView ? (
+            <div className="inline-flex flex-wrap p-1 rounded-lg bg-muted/60">
+              {CHIPS.map((c) => (
+                <button key={c.key || 'all'} type="button" onClick={() => setFilters({ status: c.key })}
+                  className={`px-3 py-1.5 rounded-md text-sm transition-colors ${
+                    filters.status === c.key ? 'bg-card text-foreground shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground'}`}>
+                  {c.label}
+                  <span className="ml-1.5 text-xs tabular-nums opacity-70">{c.key ? counts[c.key] ?? 0 : newTotal}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-3 flex-wrap text-sm">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-success/10 text-success font-medium">
+                <span className="w-2 h-2 rounded-full bg-success" /> {onlineCount} online
+              </span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-muted text-muted-foreground font-medium">
+                <span className="w-2 h-2 rounded-full bg-muted-foreground/60" /> {rows.length - onlineCount} offline
+              </span>
+              <span className="text-xs text-muted-foreground">Online = the tracker reported in the last 3 minutes</span>
+            </div>
+          )}
+          <div className="relative">
+            <Search className="w-4 h-4 absolute left-3 top-2.5 text-muted-foreground" />
+            <input value={filters.search} onChange={(e) => setFilters({ search: e.target.value })}
+              placeholder="Search name, MAC, model, IP"
+              className="bg-background border border-input rounded-lg pl-9 pr-3 py-2 text-sm w-72 focus:outline-none focus:ring-2 focus:ring-ring" />
+          </div>
         </div>
-        <div className="bg-card rounded-xl border border-border p-4">
-          <div className="flex items-center gap-2 text-success"><CheckCircle2 className="w-4 h-4" /><span className="text-xs">Installed</span></div>
-          <p className="text-2xl font-display font-bold mt-1">{counts.installed ?? 0}</p>
-        </div>
-        <div className="bg-card rounded-xl border border-border p-4">
-          <div className="flex items-center gap-2 text-destructive"><XCircle className="w-4 h-4" /><span className="text-xs">Failed</span></div>
-          <p className="text-2xl font-display font-bold mt-1">{counts.failed ?? 0}</p>
-        </div>
-      </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <button type="button" disabled={!counts.waiting}
-          onClick={() => setInstallTarget({ allWaiting: true, count: counts.waiting ?? 0 })}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-medium disabled:opacity-50">
-          <PlayCircle className="w-4 h-4" /> Install Windows on all waiting PCs ({counts.waiting ?? 0})
-        </button>
         {selIds.length > 0 && (
-          <>
+          <div className="flex items-center gap-2 flex-wrap px-4 py-2.5 bg-primary/5 border-b border-border text-sm">
+            <span className="font-medium text-foreground">{selIds.length} selected</span>
             <button type="button" onClick={() => setInstallTarget({ ids: selIds, count: selIds.length })}
-              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-primary text-primary text-sm">
-              <Download className="w-4 h-4" /> Install on selected ({selIds.length})
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-medium">
+              <Download className="w-3.5 h-3.5" /> Install
             </button>
             <button type="button" onClick={() => wake.mutate(selIds)}
-              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm">
-              <Power className="w-4 h-4" /> Power on
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs">
+              <Power className="w-3.5 h-3.5" /> Power on
             </button>
             <button type="button" onClick={() => ignore.mutate(selIds)}
-              className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-border bg-card text-sm">
-              <Ban className="w-4 h-4" /> Ignore
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs">
+              <Ban className="w-3.5 h-3.5" /> Ignore
             </button>
-          </>
+            <button type="button" onClick={() => setSelected(new Set())} className="ml-auto text-xs text-muted-foreground hover:text-foreground">Clear</button>
+          </div>
         )}
-      </div>
-      {notice && (
-        <div className="flex items-start gap-2 text-sm bg-muted/40 border border-border rounded-lg px-3 py-2">
-          <AlertTriangle className="w-4 h-4 text-warning mt-0.5" />
-          <span className="flex-1">{notice}</span>
-          <button type="button" className="text-xs text-primary" onClick={() => setNotice('')}>Dismiss</button>
-        </div>
-      )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center bg-card border border-border rounded-lg px-3 py-2 gap-2 w-full sm:max-w-xs">
-          <Search className="w-4 h-4 text-muted-foreground" />
-          <input value={filters.search} onChange={(e) => setFilters({ search: e.target.value })}
-            placeholder="Search MAC, model, serial, IP..."
-            className="bg-transparent border-none outline-none text-sm flex-1 text-foreground placeholder:text-muted-foreground" />
-        </div>
-        {CHIPS.map((c) => (
-          <button key={c.key || 'all'} type="button" onClick={() => setFilters({ status: c.key })}
-            className={`px-3 py-1.5 rounded-full text-xs font-medium border ${
-              filters.status === c.key ? 'bg-primary text-primary-foreground border-primary' : 'bg-card text-muted-foreground border-border hover:bg-muted/40'
-            }`}>
-            {c.label}
-          </button>
-        ))}
-      </div>
+        {query.isError && <p className="px-4 pt-4 text-sm text-destructive">{errMsg(query.error)}</p>}
 
-      {query.isError && <p className="text-sm text-destructive">{errMsg(query.error)}</p>}
-
-      <div className="bg-card rounded-xl border border-border overflow-x-auto">
-        <table className="w-full min-w-[1000px]">
-          <thead>
-            <tr className="border-b border-border">
-              <th className="px-4 py-3 w-8">
-                <input type="checkbox" checked={allChecked}
-                  onChange={(e) => setSelected(e.target.checked ? new Set(rows.map((r) => r.id)) : new Set())} />
-              </th>
-              {['PC (network card)', 'Model', 'Computer name', 'Status', 'Progress', 'Last seen', 'Actions'].map((h) => (
-                <th key={h} className="text-left px-4 py-3 text-sm font-semibold text-muted-foreground">{h}</th>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[1150px] text-sm">
+            <thead>
+              <tr className="border-b border-border bg-muted/30">
+                <th className="px-4 py-2.5 w-10">
+                  <input type="checkbox" checked={allChecked} aria-label="Select all"
+                    onChange={(e) => setSelected(e.target.checked ? new Set(rows.map((r) => r.id)) : new Set())} />
+                </th>
+                {['PC', 'Connection', 'Status', 'Progress', 'Drivers', 'Network & licence', ''].map((h) => (
+                  <th key={h} className="text-left px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {query.isLoading && Array.from({ length: 4 }).map((_, i) => (
+                <tr key={i} className="border-b border-border last:border-0">
+                  {[16, 190, 90, 120, 230, 90, 130, 24].map((w, j) => (
+                    <td key={j} className="px-4 py-4"><Skeleton className="h-4" style={{ width: w }} /></td>
+                  ))}
+                </tr>
               ))}
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((p) => {
-              const st = statusOf(p);
-              const stuckBoot = p.status === 'waiting' && (p.stage === 'dhcp' || p.stage === 'tftp')
-                && Date.now() - new Date(p.lastSeenAt).getTime() > 90_000;
-              return (
-                <tr key={p.id} className="border-b border-border last:border-0 hover:bg-muted/30 align-top">
-                  <td className="px-4 py-3">
-                    <input type="checkbox" checked={selected.has(p.id)} onChange={(e) => {
-                      const n = new Set(selected);
-                      if (e.target.checked) n.add(p.id); else n.delete(p.id);
-                      setSelected(n);
-                    }} />
-                  </td>
-                  <td className="px-4 py-3 text-sm">
-                    <div className="font-mono text-foreground">{p.mac}</div>
-                    <div className="text-xs text-muted-foreground">
-                      {p.ip || 'no IP yet'} · {p.platform === 'pcbios' ? 'Legacy BIOS' : p.platform === 'efi' ? 'UEFI' : '—'}
+              {rows.map((p) => {
+                const st = statusOf(p);
+                const planned = !p.bootSeen && p.status === 'waiting';
+                const inFlow = p.status !== 'waiting' && p.status !== 'ignored';
+                const stuckBoot = p.status === 'waiting' && p.bootSeen && (p.stage === 'dhcp' || p.stage === 'tftp')
+                  && Date.now() - new Date(p.lastSeenAt).getTime() > 90_000;
+                return (
+                  <tr key={p.id} className={`border-b border-border last:border-0 align-top transition-colors ${selected.has(p.id) ? 'bg-primary/5' : 'hover:bg-muted/20'}`}>
+                    <td className="px-4 py-4">
+                      <input type="checkbox" checked={selected.has(p.id)} aria-label={`Select ${p.computerName}`} onChange={(e) => {
+                        const n = new Set(selected);
+                        if (e.target.checked) n.add(p.id); else n.delete(p.id);
+                        setSelected(n);
+                      }} />
+                    </td>
+                    <td className="px-4 py-4">
+                      <div className="flex items-start gap-3">
+                        <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${p.trackerOnline ? 'bg-success/10' : 'bg-muted'}`}>
+                          <Monitor className={`w-4 h-4 ${p.trackerOnline ? 'text-success' : 'text-muted-foreground'}`} />
+                        </div>
+                        <div className="min-w-0">
+                          <button type="button" onClick={() => setEditPc(p)} title="Edit name, static IP and product key"
+                            className="group/name inline-flex items-center gap-1.5 font-semibold text-foreground hover:text-primary">
+                            {p.computerName}
+                            <Pencil className="w-3 h-3 opacity-0 group-hover/name:opacity-100 transition-opacity" />
+                          </button>
+                          <div className="text-xs text-muted-foreground font-mono">{p.mac}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {[p.manufacturer, p.product].filter(Boolean).join(' ') || 'Model not reported yet'}
+                            {p.platform && <span> · {p.platform === 'pcbios' ? 'Legacy BIOS' : 'UEFI'}</span>}
+                          </div>
+                          {p.diskState && (
+                            <div className={`text-[11px] inline-flex items-center gap-1 mt-0.5 ${p.diskState === 'data' ? 'text-warning' : p.diskState === 'none' ? 'text-destructive' : 'text-muted-foreground'}`}>
+                              <HardDrive className="w-3 h-3" />
+                              {p.diskState === 'empty' ? 'Empty disk' : p.diskState === 'data' ? 'Disk has data' : 'No disk found'}
+                              {p.diskBytes > 0 && ` · ${Math.round(p.diskBytes / 1e9)} GB`}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-4 py-4"><ConnectionCell pc={p} /></td>
+                    <td className="px-4 py-4">
+                      <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${planned ? 'bg-accent text-accent-foreground' : st.cls}`}>
+                        {planned ? 'Planned' : st.label}
+                      </span>
+                      {p.autoApproved && p.status !== 'waiting' && <div className="text-[11px] text-muted-foreground mt-1">Started automatically</div>}
+                      {p.lastError && <div className="text-[11px] text-destructive mt-1 max-w-[220px] break-words">{p.lastError}</div>}
+                      {stuckBoot && (
+                        <div className="text-[11px] text-warning mt-1 max-w-[220px]">Asked to boot but did not load the boot menu. Check Secure Boot in its BIOS.</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-4 max-w-[300px]">
+                      {p.activity && (
+                        <div className={`flex items-start gap-1.5 text-xs font-medium ${TONE[p.activityTone] ?? ''}`}>
+                          {p.activityTone === 'active' && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />}
+                          {p.activityTone === 'warn' && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+                          {p.activityTone === 'ok' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+                          <span className="leading-snug">{p.activity}</span>
+                        </div>
+                      )}
+                      {p.percent != null && (
+                        <div className="h-1.5 w-full max-w-[220px] rounded-full bg-muted overflow-hidden mt-1.5">
+                          <div className="h-full bg-primary transition-all" style={{ width: `${p.percent}%` }} />
+                        </div>
+                      )}
+                      {inFlow && <Steps pc={p} />}
+                      {p.trackerLastSeenAt && !p.trackerOnline && (
+                        <div className="text-[11px] text-muted-foreground mt-1" title={formatDateTime(p.trackerLastSeenAt)}>
+                          Tracker last seen {formatRelative(p.trackerLastSeenAt)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-4"><DriversCell pc={p} /></td>
+                    <td className="px-4 py-4 text-xs">
+                      <div className="flex items-center gap-1.5 text-foreground">
+                        <Network className="w-3.5 h-3.5 text-muted-foreground" />
+                        {p.staticIp
+                          ? <span>Static <span className="font-mono">{p.staticIp}</span></span>
+                          : <span>DHCP{p.ip && <span className="text-muted-foreground font-mono"> · {p.ip}</span>}</span>}
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1 text-muted-foreground">
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {p.keyMasked
+                          ? <span><span className="font-mono">…{p.keyMasked.slice(-5)}</span>{p.keyUsed && <span className="text-success"> · activated</span>}</span>
+                          : <span>Next free key</span>}
+                      </div>
+                    </td>
+                    <td className="px-4 py-4 text-right whitespace-nowrap">
+                      {p.status === 'waiting' && (
+                        <button type="button" onClick={() => setInstallTarget({ ids: [p.id], count: 1 })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 mr-1 rounded-md bg-primary/10 text-primary text-xs font-medium hover:bg-primary/15">
+                          <Download className="w-3.5 h-3.5" /> Install
+                        </button>
+                      )}
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <button type="button" className="p-1.5 rounded-md hover:bg-muted text-muted-foreground" aria-label="PC actions">
+                            <MoreHorizontal className="w-4 h-4" />
+                          </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-52">
+                          <DropdownMenuItem onSelect={() => setEditPc(p)}>
+                            <Pencil className="w-4 h-4 mr-2" /> Edit name, IP and key
+                          </DropdownMenuItem>
+                          {p.status !== 'waiting' && (
+                            <DropdownMenuItem onSelect={() => setInstallTarget({ ids: [p.id], count: 1 })}>
+                              <Download className="w-4 h-4 mr-2" /> Install again
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuItem onSelect={() => wake.mutate([p.id])}>
+                            <Power className="w-4 h-4 mr-2" /> Power on (Wake-on-LAN)
+                          </DropdownMenuItem>
+                          {p.status !== 'ignored' ? (
+                            <DropdownMenuItem onSelect={() => ignore.mutate([p.id])}>
+                              <Ban className="w-4 h-4 mr-2" /> Ignore
+                            </DropdownMenuItem>
+                          ) : (
+                            <DropdownMenuItem onSelect={() => unignore.mutate({ ids: [p.id] })}>
+                              <CheckCircle2 className="w-4 h-4 mr-2" /> Un-ignore
+                            </DropdownMenuItem>
+                          )}
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem className="text-destructive focus:text-destructive"
+                            onSelect={() => { if (window.confirm('Remove this PC from the list? It reappears if it network-boots again.')) remove.mutate(p.id); }}>
+                            <Trash2 className="w-4 h-4 mr-2" /> Remove from list
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </td>
+                  </tr>
+                );
+              })}
+              {!query.isLoading && rows.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="px-4 py-16">
+                    <div className="flex flex-col items-center text-center">
+                      <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center mb-3">
+                        <MonitorDown className="w-5 h-5 text-muted-foreground" />
+                      </div>
+                      <p className="text-sm font-medium text-foreground">{filters.status || filters.search ? 'No PCs match' : 'No PCs yet'}</p>
+                      <p className="text-sm text-muted-foreground mt-1 max-w-md">
+                        {filters.status || filters.search
+                          ? 'Try another tab or search term.'
+                          : 'Switch network boot on and start a new PC from the network, or import your PC list from Excel.'}
+                      </p>
                     </div>
-                  </td>
-                  <td className="px-4 py-3 text-sm">
-                    <div>{[p.manufacturer, p.product].filter(Boolean).join(' ') || '—'}</div>
-                    {p.serial && <div className="text-xs text-muted-foreground">S/N {p.serial}</div>}
-                    {p.diskState && (
-                      <div className={`text-xs inline-flex items-center gap-1 ${p.diskState === 'data' ? 'text-warning' : p.diskState === 'none' ? 'text-destructive' : 'text-muted-foreground'}`}>
-                        <HardDrive className="w-3 h-3" />
-                        {p.diskState === 'empty' ? 'Empty disk' : p.diskState === 'data' ? 'Disk has data' : 'No disk found'}
-                        {p.diskBytes > 0 && ` · ${Math.round(p.diskBytes / 1e9)} GB`}
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-sm">
-                    <div className="inline-flex items-center gap-1">
-                      <span className="font-medium">{p.computerName}</span>
-                      <button type="button" title="Change computer name" onClick={() => {
-                        const v = window.prompt('Computer name for this PC (max 15 letters, digits or -). Empty = automatic.', p.hostname);
-                        if (v !== null) rename.mutate({ id: p.id, name: v });
-                      }}>
-                        <Pencil className="w-3 h-3 text-muted-foreground" />
-                      </button>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3">
-                    <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${st.cls}`}>{st.label}</span>
-                    {p.autoApproved && p.status !== 'waiting' && <div className="text-[11px] text-muted-foreground mt-1">Started automatically</div>}
-                    {p.lastError && <div className="text-[11px] text-destructive mt-1 max-w-[220px] break-words">{p.lastError}</div>}
-                    {stuckBoot && (
-                      <div className="text-[11px] text-warning mt-1 max-w-[240px]">
-                        The PC asked to boot but did not load the boot menu. Turn Secure Boot off in its BIOS.
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-muted-foreground max-w-[280px]">
-                    {p.activity && (
-                      <div className={`font-medium mb-1 inline-flex items-start gap-1 ${TONE[p.activityTone] ?? ''}`}>
-                        {p.activityTone === 'active' && <Loader2 className="w-3 h-3 mt-0.5 shrink-0 animate-spin" />}
-                        {p.activityTone === 'warn' && <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />}
-                        {p.activityTone === 'ok' && <CheckCircle2 className="w-3 h-3 mt-0.5 shrink-0" />}
-                        <span>{p.activity}</span>
-                      </div>
-                    )}
-                    {p.percent != null && (
-                      <div className="h-1.5 w-full max-w-[200px] rounded bg-muted overflow-hidden mb-1">
-                        <div className="h-full bg-primary transition-all" style={{ width: `${p.percent}%` }} />
-                      </div>
-                    )}
-                    {p.trackerLastSeenAt && !p.trackerOnline && (
-                      <div title={formatDateTime(p.trackerLastSeenAt)}>Tracker last seen {formatRelative(p.trackerLastSeenAt)}</div>
-                    )}
-                    <div>Step: {STAGE[p.stage]}</div>
-                    {p.installStartedAt && <div title={formatDateTime(p.installStartedAt)}>Started {formatRelative(p.installStartedAt)}</div>}
-                    {p.installedAt && <div title={formatDateTime(p.installedAt)}>Done {formatRelative(p.installedAt)}</div>}
-                  </td>
-                  <td className="px-4 py-3 text-sm text-muted-foreground" title={formatDateTime(p.lastSeenAt)}>
-                    {formatRelative(p.lastSeenAt)}
-                  </td>
-                  <td className="px-4 py-3 whitespace-nowrap text-xs space-x-3">
-                    <button type="button" className="text-primary inline-flex items-center gap-1"
-                      onClick={() => setInstallTarget({ ids: [p.id], count: 1 })}>
-                      <Download className="w-3.5 h-3.5" /> {p.status === 'waiting' ? 'Install' : 'Install again'}
-                    </button>
-                    <button type="button" className="text-muted-foreground inline-flex items-center gap-1" onClick={() => wake.mutate([p.id])}>
-                      <Power className="w-3.5 h-3.5" /> Power on
-                    </button>
-                    {p.status !== 'ignored' && (
-                      <button type="button" className="text-muted-foreground inline-flex items-center gap-1" onClick={() => ignore.mutate([p.id])}>
-                        <Ban className="w-3.5 h-3.5" /> Ignore
-                      </button>
-                    )}
-                    <button type="button" className="text-muted-foreground inline-flex items-center gap-1"
-                      onClick={() => { if (window.confirm('Remove this PC from the list? It reappears if it network-boots again.')) remove.mutate(p.id); }}>
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </td>
                 </tr>
-              );
-            })}
-            {!query.isLoading && rows.length === 0 && (
-              <tr>
-                <td colSpan={8} className="px-4 py-10 text-center text-sm text-muted-foreground">
-                  <MonitorDown className="w-6 h-6 mx-auto mb-2" />
-                  No PCs yet. Switch network boot on, then start a new PC from the network — it appears here within seconds.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-      {query.isLoading && <div className="flex justify-center py-6"><Loader2 className="w-6 h-6 animate-spin text-primary" /></div>}
-
-      <div ref={sentinelRef} className="h-8 flex items-center justify-center text-xs text-muted-foreground">
-        {query.isFetchingNextPage && <Loader2 className="w-4 h-4 animate-spin" />}
-        {!query.hasNextPage && rows.length > 0 && `Showing all ${query.data?.pages[0]?.total ?? rows.length}`}
+              )}
+            </tbody>
+          </table>
+        </div>
+        <div ref={sentinelRef} className="px-4 py-3 border-t border-border text-xs text-muted-foreground flex items-center gap-2">
+          {query.isFetchingNextPage && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+          {rows.length > 0 && `Showing ${rows.length} of ${query.data?.pages[0]?.total ?? rows.length} PC${rows.length === 1 ? '' : 's'} · updates live every 5 seconds`}
+        </div>
       </div>
 
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} overview={ov} />
+      <ImportPcsDialog open={importOpen} onOpenChange={setImportOpen} />
+      <EditPcDialog pc={editPc} onClose={() => setEditPc(null)}
+        staticNetwork={ov ? `/${ov.settings.staticPrefix}${ov.settings.staticGateway ? `, gateway ${ov.settings.staticGateway}` : ', no gateway'}` : undefined} />
       <InstallDialog target={installTarget} onClose={() => setInstallTarget(null)}
         onDone={() => { setSelected(new Set()); refresh(); }} />
+    </div>
+  );
+}
+
+// ─── Row pieces ──────────────────────────────────────────────────────────────
+
+function StatTile({ title, value, icon: Icon, tone, hint, loading }: {
+  title: string; value?: number; icon: typeof Clock; tone: string; hint?: string; loading?: boolean;
+}) {
+  return (
+    <div className="bg-card rounded-xl border border-border p-5 shadow-card hover:shadow-card-hover transition-shadow">
+      <div className="flex items-start justify-between">
+        <p className="text-sm font-medium text-muted-foreground">{title}</p>
+        <div className={`p-2 rounded-lg ${tone}`}><Icon className="w-4 h-4" /></div>
+      </div>
+      {loading ? <Skeleton className="h-8 w-12 mt-2" /> : (
+        <p className="text-3xl font-display font-bold text-foreground mt-1 tabular-nums">{value ?? 0}</p>
+      )}
+      {hint && <p className="text-xs text-muted-foreground mt-1">{hint}</p>}
+    </div>
+  );
+}
+
+const STEP_NAMES = ['Boot', 'Windows Setup', 'First start', 'Tracker', 'Drivers'];
+
+/** Where the PC is in the install: boot → Windows Setup → first start → tracker → drivers. */
+function Steps({ pc }: { pc: OsDeployPc }) {
+  const reached = { dhcp: 0, tftp: 0, ipxe: 0, winpe: 1, windows: 2, tracker: 4 }[pc.stage] ?? 0; // steps finished
+  const driversDone = pc.driversTotal > 0 && pc.driversDone >= pc.driversTotal;
+  const done = driversDone ? 5 : reached;
+  const warn = pc.status === 'failed' || pc.activityTone === 'warn';
+  return (
+    <div className="flex items-center gap-1 mt-2" aria-label="Install steps">
+      {STEP_NAMES.map((name, i) => (
+        <span key={name} title={name} className={`h-1.5 w-7 rounded-full ${
+          i < done ? 'bg-success' : i === done ? (warn ? 'bg-warning' : 'bg-primary animate-pulse') : 'bg-muted'}`} />
+      ))}
+      <span className="text-[11px] text-muted-foreground ml-1">{done >= 5 ? 'All steps done' : STEP_NAMES[done]}</span>
+    </div>
+  );
+}
+
+/** Online / offline: the tracker's last report for installed PCs, the network-boot contact before that. */
+function ConnectionCell({ pc }: { pc: OsDeployPc }) {
+  if (pc.trackerVersion) {
+    const seen = pc.trackerLastSeenAt;
+    return pc.trackerOnline ? (
+      <div>
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-success/10 text-success text-xs font-medium">
+          <span className="relative flex h-2 w-2">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-success opacity-60" />
+            <span className="relative inline-flex rounded-full h-2 w-2 bg-success" />
+          </span>
+          Online
+        </span>
+        <div className="text-[11px] text-muted-foreground mt-1">Tracker v{pc.trackerVersion}</div>
+      </div>
+    ) : (
+      <div>
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-muted text-muted-foreground text-xs font-medium">
+          <span className="w-2 h-2 rounded-full bg-muted-foreground/60" /> Offline
+        </span>
+        {seen && (
+          <div className="text-[11px] text-muted-foreground mt-1 whitespace-nowrap" title={formatDateTime(seen)}>
+            Last seen {formatRelative(seen)}
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (!pc.bootSeen) {
+    return <span className="text-xs text-muted-foreground">Not connected yet</span>;
+  }
+  const recent = Date.now() - new Date(pc.lastSeenAt).getTime() < 5 * 60_000;
+  return (
+    <div>
+      <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
+        recent ? 'bg-primary/10 text-primary' : 'bg-muted text-muted-foreground'}`}>
+        <span className={`w-2 h-2 rounded-full ${recent ? 'bg-primary' : 'bg-muted-foreground/60'}`} />
+        {recent ? 'On network' : 'Not seen'}
+      </span>
+      <div className="text-[11px] text-muted-foreground mt-1 whitespace-nowrap" title={formatDateTime(pc.lastSeenAt)}>
+        Last contact {formatRelative(pc.lastSeenAt)}
+      </div>
+    </div>
+  );
+}
+
+function DriversCell({ pc }: { pc: OsDeployPc }) {
+  if (!pc.driversTotal) {
+    const pending = pc.status !== 'ignored' && !pc.trackerVersion;
+    return <span className="text-xs text-muted-foreground">{pending ? 'After install' : 'Not via Alpha'}</span>;
+  }
+  const running = pc.driversDone < pc.driversTotal;
+  const failed = pc.driversFailed?.length ?? 0;
+  const ok = pc.driversDone - (running ? 0 : failed);
+  const pct = Math.round((pc.driversDone / pc.driversTotal) * 100);
+  return (
+    <div className="min-w-[120px]" title={failed ? `Failed: ${pc.driversFailed.join(', ')}` : undefined}>
+      <div className="flex items-center gap-1.5 text-xs font-medium">
+        <Package className={`w-3.5 h-3.5 ${running ? 'text-primary' : failed ? 'text-warning' : 'text-success'}`} />
+        <span className="tabular-nums text-foreground">{running ? pc.driversDone : ok} / {pc.driversTotal}</span>
+        <span className="text-muted-foreground font-normal">{running ? 'installing' : 'installed'}</span>
+      </div>
+      <div className="h-1.5 w-24 rounded-full bg-muted overflow-hidden mt-1">
+        <div className={`h-full transition-all ${running ? 'bg-primary' : failed ? 'bg-warning' : 'bg-success'}`} style={{ width: `${pct}%` }} />
+      </div>
+      {failed > 0 && <div className="text-[11px] text-warning mt-1">{failed} failed: hover to see which</div>}
     </div>
   );
 }

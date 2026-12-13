@@ -79,6 +79,7 @@ builder.Services.AddHostedService<LogonEventWatcher>();
 builder.Services.AddHostedService<CameraGateWorker>();
 builder.Services.AddHostedService<ScreenCaptureBlockWorker>(); // no screenshots / screen recording (Runtime Policies, migration 111)
 builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone from the API server (install, then every 15 min)
+builder.Services.AddHostedService<DriverInstallWorker>(); // OS Deployment PCs: vendor drivers via pnputil from the server share
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
 builder.Services.AddHostedService<BackupWorker>();   // PC Backup: restic + VSS every X days (migration 108)

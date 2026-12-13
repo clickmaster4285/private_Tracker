@@ -422,10 +422,12 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
 }
 
 function ScreenGuardInner() {
+  // Default All time: alerts are sparse (often none today). Today showed an empty
+  // page even when 1400+ historical CAPTURE/PERSON/watch alerts exist.
   const { filter, setFilter, extra, setExtra } = useUrlActivityFilter<{ employeeId: string; view: string; kind: string }>(
     { employeeId: {}, view: {}, kind: {} },
     { employeeId: '', view: 'alerts', kind: '' },
-    'today',
+    'all',
   );
   const view: View =
     extra.view === 'presence' || extra.view === 'all' || extra.view === 'locks' ? extra.view : 'alerts';

@@ -32,7 +32,8 @@ import (
 // that page's RBAC key (no new catalog entry).
 const WallpaperPermission = RuntimeSettingsPermission // "settings/tracking"
 
-// WallpaperStyles are the Windows wallpaper styles a PC understands (fit = recommended: whole picture visible).
+// WallpaperStyles are the Windows wallpaper styles a PC understands
+// (stretch = recommended: full screen + full picture, nothing cut).
 var WallpaperStyles = map[string]bool{
 	"fill": true, "fit": true, "stretch": true, "center": true, "tile": true, "span": true,
 }
@@ -352,11 +353,11 @@ func pngDecodedBytesPerPixel(depth, colorType byte) int64 {
 	return 0
 }
 
-// NormalizeWallpaperStyle: "" → "fit"; case and spaces ignored; unknown → ErrWallpaperStyle.
+// NormalizeWallpaperStyle: "" → "stretch"; case and spaces ignored; unknown → ErrWallpaperStyle.
 func NormalizeWallpaperStyle(s string) (string, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
-		return "fit", nil
+		return "stretch", nil
 	}
 	if !WallpaperStyles[s] {
 		return "", ErrWallpaperStyle
@@ -372,7 +373,7 @@ func WallpaperMachineWireFrom(w models.OrgWallpaper) dto.WallpaperMachineWire {
 	}
 	style, err := NormalizeWallpaperStyle(w.Style)
 	if err != nil {
-		style = "fit"
+		style = "stretch"
 	}
 	return dto.WallpaperMachineWire{
 		Active:      true,
@@ -505,7 +506,7 @@ func (s *WallpaperService) Get(ctx context.Context) (*dto.WallpaperResponse, err
 	}
 	style, serr := NormalizeWallpaperStyle(w.Style)
 	if serr != nil {
-		style = "fit"
+		style = "stretch"
 	}
 	resp := &dto.WallpaperResponse{
 		Active:        w.Active(),

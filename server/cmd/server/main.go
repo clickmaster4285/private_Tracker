@@ -19,7 +19,6 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/jobs"
 	"github.com/alpha-ai-tracker/server/internal/queue"
 	goredis "github.com/alpha-ai-tracker/server/internal/redis"
-	goredisv9 "github.com/redis/go-redis/v9"
 	"github.com/alpha-ai-tracker/server/internal/repository"
 	"github.com/alpha-ai-tracker/server/internal/router"
 	"github.com/alpha-ai-tracker/server/internal/scale"
@@ -27,6 +26,7 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/stream"
 	"github.com/alpha-ai-tracker/server/internal/ws"
 	"github.com/labstack/echo/v4"
+	goredisv9 "github.com/redis/go-redis/v9"
 
 	appMiddleware "github.com/alpha-ai-tracker/server/internal/middleware"
 )
@@ -487,7 +487,7 @@ func main() {
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
 	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled) // admin removed it via Control Panel
-	machineSelf.POST("/alerts", machineHandler.SecurityAlert) // camera off, phone at the screen, …
+	machineSelf.POST("/alerts", machineHandler.SecurityAlert)         // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).
 	alertFeed := handlers.NewAlertFeedHandler(pool, accessChecker)
@@ -574,16 +574,25 @@ func main() {
 	e.GET("/api/v1/pxe/f/:token/:name", osDeployHandler.File)
 	e.GET("/api/v1/pxe/r/:token", osDeployHandler.Report)
 	e.GET("/api/v1/pxe/tracker/:token", osDeployHandler.Tracker)
+	// /api/v1/pxe/driver/:token/:name is no longer served: drivers are added with DISM during setup.
+	// First-start scripts from before that change then skip each vendor installer instead of hanging.
 	e.GET("/api/v1/pxe/pe", osDeployHandler.PE)
 	osDeployAdmin := e.Group("/api/v1/os-deploy", appMiddleware.JWTAuth(authService))
 	osDeployAdmin.GET("/overview", osDeployHandler.Overview)
 	osDeployAdmin.PUT("/settings", osDeployHandler.PutSettings)
 	osDeployAdmin.GET("/pcs", osDeployHandler.ListPCs)
 	osDeployAdmin.POST("/pcs/install", osDeployHandler.Install)
+	osDeployAdmin.POST("/pcs/import", osDeployHandler.ImportPCs)
 	osDeployAdmin.POST("/pcs/ignore", osDeployHandler.Ignore)
+	osDeployAdmin.POST("/pcs/unignore", osDeployHandler.Unignore)
 	osDeployAdmin.POST("/pcs/wake", osDeployHandler.Wake)
 	osDeployAdmin.PATCH("/pcs/:id", osDeployHandler.UpdatePC)
 	osDeployAdmin.DELETE("/pcs/:id", osDeployHandler.DeletePC)
+	osDeployAdmin.GET("/keys", osDeployHandler.ListKeys)
+	osDeployAdmin.POST("/keys/import", osDeployHandler.ImportKeys)
+	osDeployAdmin.DELETE("/keys/:id", osDeployHandler.DeleteKey)
+	machineSelf.GET("/driver-plan", osDeployHandler.MachineDriverPlan) // tracker 0.0.50+: install drivers on running PCs
+	machineSelf.POST("/driver-report", osDeployHandler.MachineDriverReport)
 	osDeployHandler.Start(sweepCtx)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;

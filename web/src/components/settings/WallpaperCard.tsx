@@ -4,7 +4,7 @@
 // (every account, administrators included; people cannot change it). The server checks the
 // picture again; PCs download it with their own machine token and report back per PC.
 
-import { useRef, useState, type DragEvent } from 'react';
+import { useRef, useState, type CSSProperties, type DragEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ImageOff, ImagePlus, Loader2, RefreshCw, Trash2, TriangleAlert, Wallpaper } from 'lucide-react';
 import { toast } from 'sonner';
@@ -29,13 +29,55 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const ACCEPT = 'image/jpeg,image/png';
 
 const STYLES: { value: WallpaperStyle; label: string; hint: string }[] = [
-  { value: 'fit', label: 'Fit (recommended)', hint: 'The whole picture is visible; bars may show at the sides.' },
+  { value: 'stretch', label: 'Stretch (recommended)', hint: 'Full screen and full picture — nothing cut; may look a little stretched.' },
+  { value: 'fit', label: 'Fit', hint: 'The whole picture is visible; bars may show at the sides.' },
   { value: 'fill', label: 'Fill', hint: 'Covers the whole screen; edges may be cut off.' },
-  { value: 'stretch', label: 'Stretch', hint: 'Stretched to the screen; may look distorted.' },
   { value: 'center', label: 'Center', hint: 'Original size in the middle of the screen.' },
   { value: 'tile', label: 'Tile', hint: 'Repeated across the screen.' },
   { value: 'span', label: 'Span', hint: 'One picture across all monitors.' },
 ];
+
+/** CSS that matches how Windows paints each wallpaper style on a 16:9 desktop. */
+function previewStyle(style: WallpaperStyle, src: string): {
+  useImg: boolean;
+  imgClass: string;
+  boxStyle?: CSSProperties;
+} {
+  switch (style) {
+    case 'stretch':
+      // Full frame, full picture — may distort (WallpaperStyle=2).
+      return { useImg: true, imgClass: 'absolute inset-0 h-full w-full object-fill' };
+    case 'fit':
+      // Whole picture visible; letterbox bars (WallpaperStyle=6).
+      return { useImg: true, imgClass: 'absolute inset-0 h-full w-full object-contain' };
+    case 'fill':
+      // Cover screen; edges may crop (WallpaperStyle=10).
+      return { useImg: true, imgClass: 'absolute inset-0 h-full w-full object-cover' };
+    case 'span':
+      // Same as fill on one monitor preview.
+      return { useImg: true, imgClass: 'absolute inset-0 h-full w-full object-cover' };
+    case 'center':
+      // Natural size, centered; desktop shows around it.
+      return {
+        useImg: true,
+        imgClass: 'absolute left-1/2 top-1/2 max-h-[70%] max-w-[70%] -translate-x-1/2 -translate-y-1/2 object-contain',
+      };
+    case 'tile':
+      // Repeated across the desktop (TileWallpaper=1).
+      return {
+        useImg: false,
+        imgClass: '',
+        boxStyle: {
+          backgroundImage: `url(${src})`,
+          backgroundRepeat: 'repeat',
+          backgroundPosition: 'top left',
+          backgroundSize: 'auto',
+        },
+      };
+    default:
+      return { useImg: true, imgClass: 'absolute inset-0 h-full w-full object-fill' };
+  }
+}
 
 function formatBytes(n: number): string {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
@@ -83,14 +125,24 @@ export function WallpaperCard() {
 
   const upload = useMutation({
     // Replacing keeps the style that is set now.
-    mutationFn: (file: File) => wallpaperApi.upload(file, data?.active ? data.style : 'fit'),
+    mutationFn: (file: File) => wallpaperApi.upload(file, data?.active ? data.style : 'stretch'),
     onSuccess: (resp) => saved(resp, 'Wallpaper published', 'PCs apply it within seconds.'),
     onError: (e) => toast.error('Upload failed', { description: errorText(e) }),
   });
   const style = useMutation({
     mutationFn: (s: WallpaperStyle) => wallpaperApi.setStyle(s),
+    // Preview updates at once so the admin sees the PC view before the round-trip finishes.
+    onMutate: async (next) => {
+      await qc.cancelQueries({ queryKey: QUERY_KEY });
+      const prev = qc.getQueryData<OrgWallpaper>(QUERY_KEY);
+      if (prev?.active) qc.setQueryData(QUERY_KEY, { ...prev, style: next });
+      return { prev };
+    },
     onSuccess: (resp) => saved(resp, 'Wallpaper published', 'PCs apply it within seconds.'),
-    onError: (e) => toast.error('Could not change the style', { description: errorText(e) }),
+    onError: (e, _next, ctx) => {
+      if (ctx?.prev) qc.setQueryData(QUERY_KEY, ctx.prev);
+      toast.error('Could not change the style', { description: errorText(e) });
+    },
   });
   const remove = useMutation({
     mutationFn: () => wallpaperApi.remove(),
@@ -195,26 +247,53 @@ export function WallpaperCard() {
 
       {data && active && (
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-6">
-          <div
-            {...dropProps}
-            className={`relative rounded-lg overflow-hidden border ${dragOver ? 'border-primary ring-2 ring-primary/30' : 'border-border'}`}
-            title="Drop a picture here to replace it"
-          >
-            {data.fileMissing || brokenPreview === data.sha256 ? (
-              <div className="aspect-video w-full flex flex-col items-center justify-center gap-2 bg-muted/40 text-muted-foreground">
-                <ImageOff className="w-8 h-8" />
-                <span className="text-xs">Preview not available</span>
-              </div>
-            ) : (
-              // eslint-disable-next-line @next/next/no-img-element -- served by the API with the login cookie
-              <img
-                key={data.sha256}
-                src={wallpaperApi.imageSrc(data.sha256)}
-                alt="Current desktop wallpaper"
-                className="aspect-video w-full object-cover"
-                onError={() => setBrokenPreview(data.sha256)}
-              />
-            )}
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-baseline justify-between gap-2">
+              <p className="text-sm font-semibold text-foreground">How it looks on the PC</p>
+              <p className="text-[11px] text-muted-foreground truncate">
+                {STYLES.find((s) => s.value === data.style)?.label ?? data.style}
+              </p>
+            </div>
+            {/* 16:9 monitor frame — paints the same way Windows does for the chosen style. */}
+            <div
+              {...dropProps}
+              className={`relative rounded-lg overflow-hidden border bg-[#1a1a1a] ${
+                dragOver ? 'border-primary ring-2 ring-primary/30' : 'border-border'
+              }`}
+              title="Drop a picture here to replace it"
+            >
+              {data.fileMissing || brokenPreview === data.sha256 ? (
+                <div className="aspect-video w-full flex flex-col items-center justify-center gap-2 bg-muted/40 text-muted-foreground">
+                  <ImageOff className="w-8 h-8" />
+                  <span className="text-xs">Preview not available</span>
+                </div>
+              ) : (
+                (() => {
+                  const src = wallpaperApi.imageSrc(data.sha256);
+                  const prev = previewStyle(data.style, src);
+                  return (
+                    <div
+                      key={`${data.sha256}-${data.style}`}
+                      className="relative aspect-video w-full"
+                      style={prev.boxStyle}
+                    >
+                      {prev.useImg && (
+                        // eslint-disable-next-line @next/next/no-img-element -- served by the API with the login cookie
+                        <img
+                          src={src}
+                          alt="Desktop wallpaper as it appears on PCs"
+                          className={prev.imgClass}
+                          onError={() => setBrokenPreview(data.sha256)}
+                        />
+                      )}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+            <p className="text-[11px] text-muted-foreground">
+              Same view employees see after apply. Change the style below to compare.
+            </p>
           </div>
 
           <div className="space-y-4 min-w-0">

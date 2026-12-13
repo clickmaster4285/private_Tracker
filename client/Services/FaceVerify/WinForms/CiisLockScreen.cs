@@ -342,7 +342,7 @@ internal sealed class CiisLockSurface : Control
 
         DrawEye(g, RS(1080, 44, 58, 40));
         using (var f = F(30, Ty.MontBold)) DrawText(g, "CAU", f, Color.White, 1148, 30);
-        using (var f = F(12, Ty.InterMedium)) DrawText(g, "Powered by Alpha AI Monitoring", f, Color.FromArgb(205, 215, 232), 1150, 74);
+        using (var f = F(12, Ty.InterMedium)) DrawText(g, "Powered by CIIS", f, Color.FromArgb(205, 215, 232), 1150, 74);
 
         using (var path = Round(RF(1380, 24, 268, 84), 12 * Sf))
         using (var fill = new SolidBrush(Color.FromArgb(120, 5, 18, 42)))
@@ -617,7 +617,7 @@ internal sealed class CiisLockSurface : Control
         }
     }
 
-    /// <summary>One marquee segment ("Developed by TTECH ◆ Powered by ALPHA AI MONITORING ◆"), rendered once per size.</summary>
+    /// <summary>One marquee segment ("24X7 MONITORING ◆ Powered by CIIS ◆"), rendered once per size.</summary>
     private Bitmap BuildMarquee(Graphics g)
     {
         var area = MarqueeRect;
@@ -628,11 +628,10 @@ internal sealed class CiisLockSurface : Control
         var diamond = 10 * Sf;
         var parts = new (string Text, Font Font, Color Color)[]
         {
-            ("Developed by", small, Color.FromArgb(185, 200, 222)),
-            ("TTECH", brand, Gold),
+            ("24X7 MONITORING", brand, Gold),
             ("", small, Gold), // ◆
             ("Powered by", small, Color.FromArgb(185, 200, 222)),
-            ("ALPHA AI MONITORING", product, Color.White),
+            ("CIIS", product, Color.White),
             ("", small, Gold), // ◆
         };
         var space = 12 * Sf;

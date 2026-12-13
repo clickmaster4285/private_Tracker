@@ -8,6 +8,8 @@ import TopBar from "./TopBar";
 import { AlertFeedProvider } from "@/components/alerts/AlertFeed";
 
 const pageTitles: Record<string, string> = {
+  "/os-deployment": "OS Deployment",
+  "/os-deployment/product-keys": "Product Keys",
   "/dashboard": "Dashboard",
   "/employees": "Employees",
   "/apps": "Apps and Websites",

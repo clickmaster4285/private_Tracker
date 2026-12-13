@@ -46,7 +46,7 @@ func TestDeployHelpers(t *testing.T) {
 	if !deployTokenRe.MatchString(newDeployToken()) {
 		t.Fatal("token format")
 	}
-	cmd := renderInstallCmd(`\\srv\AlphaDeploy`, `SRV\AlphaDeploy`, "a%b")
+	cmd := renderInstallCmd(`\\srv\AlphaDeploy`, `SRV\AlphaDeploy`, "a%b", nil)
 	if !strings.Contains(cmd, `"a%%b"`) || !strings.Contains(cmd, "/noreboot") || !strings.Contains(cmd, "\r\n") {
 		t.Fatal("install.cmd")
 	}

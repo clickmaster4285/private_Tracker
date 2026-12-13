@@ -174,7 +174,7 @@ func renderUnattend(d unattendData) (string, error) {
 
 const winpeshlIni = "[LaunchApps]\r\n\"install.cmd\"\r\n"
 
-func renderInstallCmd(share, user, pass string) string {
+func renderInstallCmd(share, user, pass string, drivers []driverPkg) string {
 	lines := []string{
 		`@echo off`,
 		`title Alpha AI Tracker - Windows installation`,
@@ -197,8 +197,8 @@ func renderInstallCmd(share, user, pass string) string {
 		`echo  - the share / its account on the Alpha server is not set up.`,
 		`ipconfig`,
 		`net use "%SHARE%"`,
-		`echo Press a key to try again.`,
-		`pause >nul`,
+		`echo Retrying automatically in 30 seconds...`,
+		`ping -n 31 127.0.0.1 >nul`,
 		`set /a N=0`,
 		`goto netwait`,
 		`:connected`,
@@ -211,6 +211,9 @@ func renderInstallCmd(share, user, pass string) string {
 		`if not defined T goto setupfail`,
 		`mkdir "%T%\Windows\Setup\Scripts" >nul 2>&1`,
 		`copy /y X:\Windows\System32\SetupComplete.cmd "%T%\Windows\Setup\Scripts\SetupComplete.cmd" >nul`,
+	}
+	lines = append(lines, dismDriverLines(drivers)...)
+	lines = append(lines,
 		`net use "%SHARE%" /delete /y >nul 2>&1`,
 		`echo Restarting into the new Windows...`,
 		`wpeutil reboot`,
@@ -221,11 +224,40 @@ func renderInstallCmd(share, user, pass string) string {
 		`echo Use "Install again" on the OS Deployment page, then restart this PC.`,
 		`pause`,
 		`wpeutil reboot`,
-	}
+		`goto :eof`,
+		`:adddrv`,
+		`echo   - %~1`,
+		`dism.exe /Image:%T%\ /Add-Driver /Driver:"%SHARE%\alpha-drivers\%~1" /Recurse /LogPath:X:\dism-%~1.log >nul 2>&1`,
+		`>> "%T%\ProgramData\AlphaDeploy\drivers.txt" echo %~1 %ERRORLEVEL%`,
+		`goto :eof`,
+	)
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
 
-func renderSetupComplete(base, token string) string {
+// staticIPCommand switches the network card with sn.MAC to the static address. It runs last,
+// after the tracker is installed, so the install itself always uses the DHCP address.
+func staticIPCommand(sn *staticNet) string {
+	ps := fmt.Sprintf(`$a = Get-NetAdapter -Physical | Where-Object { $_.MacAddress -eq '%s' } | Select-Object -First 1; `+
+		`if (-not $a) { exit 3 }; `+
+		`Set-NetIPInterface -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -Dhcp Disabled; `+
+		`Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue; `+
+		`Get-NetRoute -InterfaceIndex $a.ifIndex -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue; `,
+		sn.MAC)
+	ps += fmt.Sprintf(`New-NetIPAddress -InterfaceIndex $a.ifIndex -IPAddress '%s' -PrefixLength %d`, sn.IP, sn.Prefix)
+	if sn.Gateway != "" {
+		ps += fmt.Sprintf(` -DefaultGateway '%s'`, sn.Gateway)
+	}
+	ps += ` | Out-Null; `
+	if len(sn.DNS) > 0 {
+		ps += fmt.Sprintf(`Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '%s'; `, strings.Join(sn.DNS, "','"))
+	} else {
+		ps += `Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses; `
+	}
+	ps += `exit 0`
+	return `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "` + ps + `"`
+}
+
+func renderSetupComplete(base, token string, sn *staticNet, drivers []driverPkg) string {
 	lines := []string{
 		`@echo off`,
 		`setlocal`,
@@ -256,6 +288,17 @@ func renderSetupComplete(base, token string) string {
 		`curl.exe -s -m 15 -o nul "%BASE%/api/v1/pxe/r/%TOKEN%?status=installed&host=%COMPUTERNAME%"`,
 		`del /f /q "%DIR%\AlphaSetup.exe" >nul 2>&1`,
 		`schtasks /delete /tn AlphaDeployFirstBoot /f >nul 2>&1`,
+	}
+	// Drivers were added to this Windows by DISM during setup (install.cmd); report the result.
+	lines = append(lines, driverReportLines(drivers)...)
+	if sn != nil {
+		lines = append(lines,
+			`echo [%DATE% %TIME%] switching to static IP `+sn.IP+` >> "%LOG%"`,
+			staticIPCommand(sn),
+			`echo [%DATE% %TIME%] static IP exit %ERRORLEVEL% >> "%LOG%"`,
+		)
+	}
+	lines = append(lines,
 		`exit /b 0`,
 		`:nosetup`,
 		`curl.exe -s -m 15 -o nul "%BASE%/api/v1/pxe/r/%TOKEN%?status=failed&msg=tracker_download_failed&host=%COMPUTERNAME%"`,
@@ -266,6 +309,10 @@ func renderSetupComplete(base, token string) string {
 		`echo [%DATE% %TIME%] will retry >> "%LOG%"`,
 		`schtasks /create /tn AlphaDeployFirstBoot /ru SYSTEM /sc minute /mo 15 /rl highest /tr "cmd /c \"%DIR%\firstboot.cmd\"" /f >nul 2>&1`,
 		`exit /b 0`,
-	}
+		`:drvrep`,
+		`set /a DI+=1`,
+		`curl.exe -s -m 15 -o nul "%BASE%/api/v1/pxe/r/%TOKEN%?status=drivers&n=%DN%&i=%DI%&last=%1.exe&code=%2"`,
+		`goto :eof`,
+	)
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
