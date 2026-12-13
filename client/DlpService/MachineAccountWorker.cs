@@ -126,14 +126,17 @@ public sealed class MachineAccountWorker : BackgroundService
             return;
         }
         var installKey = (Environment.GetEnvironmentVariable("ALPHA_MACHINE_INSTALL_KEY") ?? "").Trim();
-        // Fallback poll when the long-poll is unavailable (older server / network error).
+        // Fallback poll when not registered / no URL (not used for brief API blips).
         var everySec = int.TryParse(Environment.GetEnvironmentVariable("ALPHA_MACHINE_SYNC_SEC"), out var s) && s >= 5 ? s : 30;
+        // After a network/API error, retry in seconds (not everySec) so the web stays Online.
+        var failBackoffSec = 0;
 
         try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch { return; }
 
         while (!ct.IsCancellationRequested)
         {
             var waited = false;
+            var needSlowPoll = false; // no URL / not registered — keep the long interval
             try
             {
                 var auth = LoadAuth(_cfg);
@@ -141,16 +144,26 @@ public sealed class MachineAccountWorker : BackgroundService
                 if (string.IsNullOrWhiteSpace(url))
                 {
                     LogOnce("MachineAccountWorker waiting: ALPHA_SERVER_URL is not set");
+                    needSlowPoll = true;
                 }
                 else if (auth == null || !string.Equals(auth.ServerUrl, url, StringComparison.OrdinalIgnoreCase))
                 {
                     if (installKey.Length == 0)
+                    {
                         LogOnce("PC registration off: ALPHA_MACHINE_INSTALL_KEY is not set");
+                        needSlowPoll = true;
+                    }
                     else if (await RegisterAsync(url, installKey, ct))
+                    {
+                        failBackoffSec = 0;
                         continue; // sync right away
+                    }
+                    else
+                        needSlowPoll = true;
                 }
                 else if (await SyncAsync(auth, ct))
                 {
+                    failBackoffSec = 0;
                     if (_uninstallRequested)
                     {
                         // Deliver the "applied" result first — the service is gone right after.
@@ -171,7 +184,16 @@ public sealed class MachineAccountWorker : BackgroundService
             }
             if (!waited)
             {
-                try { await Task.Delay(TimeSpan.FromSeconds(everySec), ct); } catch { break; }
+                int delaySec;
+                if (needSlowPoll)
+                    delaySec = everySec;
+                else
+                {
+                    // 2 → 4 → 8 → 15 s after API/network blips (was a fixed 30 s → looked "offline").
+                    failBackoffSec = failBackoffSec <= 0 ? 2 : Math.Min(15, failBackoffSec * 2);
+                    delaySec = failBackoffSec;
+                }
+                try { await Task.Delay(TimeSpan.FromSeconds(delaySec), ct); } catch { break; }
             }
         }
     }
@@ -232,7 +254,11 @@ public sealed class MachineAccountWorker : BackgroundService
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(40));
             using var resp = await client.SendAsync(req, cts.Token);
-            return resp.IsSuccessStatusCode; // older server (404) → fall back to polling
+            // 2xx / our timeout → sync again immediately. 5xx / connection drop during an API
+            // restart must NOT park for 30 s (that made the web show Offline after every blip).
+            if (resp.IsSuccessStatusCode) return true;
+            if ((int)resp.StatusCode >= 500) return true;
+            return false; // older server (404) → fall back to polling delay
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -240,7 +266,7 @@ public sealed class MachineAccountWorker : BackgroundService
         }
         catch (HttpRequestException)
         {
-            return false;
+            return true; // API down mid-wait — re-sync as soon as it answers
         }
     }
 
@@ -458,6 +484,23 @@ public sealed class MachineAccountWorker : BackgroundService
                 }
                 status = "failed"; error = rerr;
             }
+            else if (cmd.Kind == "apply_identity")
+            {
+                // OS Deployment: name / static IP changed on the web after install.
+                var parseErr = OsIdentityApplier.TryParse(cmd.Password, out var identity);
+                if (parseErr != null)
+                {
+                    status = "failed"; error = parseErr;
+                }
+                else
+                {
+                    var applyErr = OsIdentityApplier.Apply(identity, _logger);
+                    if (applyErr != null) { status = "failed"; error = applyErr; }
+                    else
+                        _logger.LogInformation("OS identity applied from the web (name={Name} ip={Ip})",
+                            identity.Hostname, identity.StaticIp);
+                }
+            }
             else
             {
                 status = "failed"; error = "unknown command";
@@ -550,8 +593,10 @@ public sealed class MachineAccountWorker : BackgroundService
             Content = JsonContent.Create(payload),
         };
         req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
-        using var resp = await client.SendAsync(req, ct);
-        var body = await resp.Content.ReadAsStringAsync(ct);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(15)); // dead API must not burn the full 60s HttpClient timeout
+        using var resp = await client.SendAsync(req, cts.Token);
+        var body = await resp.Content.ReadAsStringAsync(cts.Token);
         if ((int)resp.StatusCode == 401)
         {
             // Token unknown (PC deleted on the web, or DB reset) → register again.
@@ -600,16 +645,22 @@ public sealed class MachineAccountWorker : BackgroundService
                 var client = _httpFactory.CreateClient("dlp");
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{auth.ServerUrl}/api/v1/machines/self/gate-faces");
                 req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
-                using var resp = await client.SendAsync(req, ct);
+                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                cts.CancelAfter(TimeSpan.FromSeconds(10)); // never stall the online heartbeat on faces
+                using var resp = await client.SendAsync(req, cts.Token);
                 if (resp.IsSuccessStatusCode)
                 {
-                    FaceGate.SaveFaces(await resp.Content.ReadAsStringAsync(ct));
+                    FaceGate.SaveFaces(await resp.Content.ReadAsStringAsync(cts.Token));
                     _gateFacesAt = DateTimeOffset.UtcNow;
                 }
                 else
                 {
                     _logger.LogWarning("Face Gate: could not load faces ({Code})", (int)resp.StatusCode);
                 }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                _logger.LogWarning("Face Gate: loading faces timed out");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

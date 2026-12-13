@@ -275,19 +275,35 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
       staticIp: ip.trim(),
       ...(pc!.keyUsed ? {} : { keyId }),
     }),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['os-deploy'] }); onClose(); },
+    onSuccess: (r) => {
+      if (r.applied === 'queued') {
+        toast.success('Queued on the PC', {
+          description: 'The tracker will apply the name and/or static IP within seconds. A rename reboots the PC after ~45 s.',
+        });
+      } else if (r.applied === 'saved_only') {
+        toast.success('Saved for next install', {
+          description: r.detail || 'Tracker not registered yet — values are used at install time only.',
+        });
+      } else {
+        toast.success('Saved');
+      }
+      qc.invalidateQueries({ queryKey: ['os-deploy'] });
+      onClose();
+    },
+    onError: (e) => toast.error(errMsg(e)),
   });
   const choices = (keys.data?.data ?? []).filter((k) => !k.usedAt && (!k.pcId || k.pcId === pc?.id));
   const field = 'w-full bg-background border border-border rounded-md px-2 py-1.5';
-  const installed = !!pc && (pc.status === 'installed' || !!pc.trackerVersion);
+  const installed = !!pc && (pc.status === 'installed' || pc.status === 'windows_ready' || !!pc.trackerVersion);
   return (
     <Dialog open={!!pc} onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Edit PC {pc?.mac}</DialogTitle>
           <DialogDescription>
-            Applied when Windows is installed on this PC.
-            {installed && ' This PC is already installed: changes take effect only if you install it again.'}
+            {installed
+              ? 'On an installed PC with the tracker online, name and static IP are pushed within seconds (a rename reboots after ~45 s). Otherwise they are used at the next Windows install.'
+              : 'Applied when Windows is installed on this PC.'}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3 text-sm">

@@ -6,7 +6,7 @@ namespace AlphaAITracker.Service;
 
 /// <summary>
 /// Safety net that does not depend on this service: a Windows scheduled task (SYSTEM, every
-/// 3 minutes) that brings the service back when it is missing or stopped.
+/// 1 minute) that brings the service back when it is missing or stopped.
 ///
 /// Why: on 2026-12-03 a PC was left with no running service after an update (the installer
 /// deletes the service before copying files). With Face Gate on, the camera screen then could
@@ -38,8 +38,8 @@ internal static class ServiceGuardTask
 
             if (!changed && Run($"/Query /TN \"{TaskName}\"") == 0) return;
             var tr = $"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \\\"{ScriptPath}\\\"";
-            var rc = Run($"/Create /TN \"{TaskName}\" /TR \"{tr}\" /SC MINUTE /MO 3 /RU SYSTEM /RL HIGHEST /F");
-            if (rc == 0) log.LogInformation("Service guard task ready ({Task}, every 3 min)", TaskName);
+            var rc = Run($"/Create /TN \"{TaskName}\" /TR \"{tr}\" /SC MINUTE /MO 1 /RU SYSTEM /RL HIGHEST /F");
+            if (rc == 0) log.LogInformation("Service guard task ready ({Task}, every 1 min)", TaskName);
             else log.LogWarning("Service guard task could not be created (schtasks exit {Rc})", rc);
         }
         catch (Exception ex)
@@ -77,7 +77,7 @@ internal static class ServiceGuardTask
         static string Q(string v) => "'" + v.Replace("'", "''") + "'";
         var installer = ServiceIdentity.Get("WINDOWS_INSTALLER_NAME", "AlphaAITracker");
         var sb = new StringBuilder();
-        sb.AppendLine("# Alpha AI Tracker service guard (written by the service; runs as SYSTEM every 3 min).");
+        sb.AppendLine("# Alpha AI Tracker service guard (written by the service; runs as SYSTEM every 1 min).");
         sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
         sb.AppendLine($"$svc = {Q(ServiceIdentity.ServiceName)}");
         sb.AppendLine($"$display = {Q(ServiceIdentity.ServiceDisplayName)}");

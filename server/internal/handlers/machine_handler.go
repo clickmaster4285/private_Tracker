@@ -246,6 +246,8 @@ func (h *MachineHandler) Register(c echo.Context) error {
 	raw := "mach_tok_" + hex.EncodeToString(buf)
 
 	var id string
+	ips := joinIPs(req.IPAddresses)
+	mac := clip(req.MacAddress, 64)
 	err := h.pool.QueryRow(c.Request().Context(), `
 		INSERT INTO machines (machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
 		                      client_version, token_hash, last_seen_at)
@@ -256,12 +258,15 @@ func (h *MachineHandler) Register(c echo.Context) error {
 			os_version = EXCLUDED.os_version, client_version = EXCLUDED.client_version,
 			token_hash = EXCLUDED.token_hash, last_seen_at = NOW()
 		RETURNING id`,
-		clip(req.MachineID, 255), clip(req.Hostname, 255), joinIPs(req.IPAddresses),
-		clip(req.MacAddress, 64), clip(req.OsName, 128), clip(req.OsVersion, 128),
+		clip(req.MachineID, 255), clip(req.Hostname, 255), ips,
+		mac, clip(req.OsName, 128), clip(req.OsVersion, 128),
 		clip(req.ClientVersion, 50), hashToken(raw)).Scan(&id)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to register PC: "+err.Error())
 	}
+	// One NIC / one LAN IP → this PC only (stale DHCP / reinstall rows must not keep them).
+	h.retireSameMAC(c.Request().Context(), id, mac)
+	h.claimLANAddresses(c.Request().Context(), id, ips)
 	h.events.broadcast(id)
 	return c.JSON(http.StatusOK, map[string]string{"machineUuid": id, "machineToken": raw})
 }
@@ -304,6 +309,8 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
 	}
 
+	ips := joinIPs(req.IPAddresses)
+	mac := clip(req.MacAddress, 64)
 	var prevSeen time.Time
 	if err := h.pool.QueryRow(ctx, `
 		WITH prev AS (SELECT last_seen_at AS p FROM machines WHERE id = $1)
@@ -317,9 +324,16 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 			last_seen_at   = NOW()
 		WHERE id = $1
 		RETURNING (SELECT p FROM prev)`,
-		mid, clip(req.Hostname, 255), joinIPs(req.IPAddresses), clip(req.MacAddress, 64),
+		mid, clip(req.Hostname, 255), ips, mac,
 		clip(req.OsName, 128), clip(req.OsVersion, 128), clip(req.ClientVersion, 50)).Scan(&prevSeen); err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to update PC info")
+	}
+	// Exclusive identity: same NIC collapses to this row; LAN IPs leave every other row.
+	if mac != "" {
+		h.retireSameMAC(ctx, mid, mac)
+	}
+	if ips != "" {
+		h.claimLANAddresses(ctx, mid, ips)
 	}
 	// The Employees page shows each login's tracker version. A login is made once, so after
 	// the PC auto-updates that number went stale — keep it equal to the PC's version.
@@ -497,6 +511,9 @@ func (h *MachineHandler) Wait(c echo.Context) error {
 		return nil
 	}
 }
+
+// Notify wakes every open /self/wait of one PC (used by OS Deploy post-install identity push).
+func (h *MachineHandler) Notify(mid string) { h.notify(mid) }
 
 // notify wakes every open /self/wait of one PC.
 func (h *MachineHandler) notify(mid string) {
@@ -819,9 +836,22 @@ func (h *MachineHandler) List(c echo.Context) error {
 }
 
 // Assign handles POST /api/v1/machines/:id/assignments {employeeId}.
+// Refuses a PC that has not checked in recently so employees are not parked on a
+// stale row that still looked like the right IP before exclusive-IP claiming.
 func (h *MachineHandler) Assign(c echo.Context) error {
 	ctx := c.Request().Context()
 	mid := c.Param("id")
+	var lastSeen time.Time
+	var hostname string
+	errSeen := h.pool.QueryRow(ctx, `SELECT hostname, last_seen_at FROM machines WHERE id = $1`, mid).
+		Scan(&hostname, &lastSeen)
+	if errors.Is(errSeen, pgx.ErrNoRows) {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	if errSeen == nil && time.Since(lastSeen) > 15*time.Minute {
+		return apiErr(c, http.StatusConflict,
+			"PC "+hostname+" has not checked in since "+lastSeen.Local().Format("15:04")+" — open the online PC (same IP may have moved)")
+	}
 	var req struct {
 		EmployeeID string `json:"employeeId"`
 	}

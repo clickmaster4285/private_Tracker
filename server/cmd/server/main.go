@@ -570,6 +570,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("[server] os deploy: %v", err)
 	}
+	osDeployHandler.SetNotifyPC(machineHandler.Notify)
 	e.GET("/api/v1/pxe/boot.ipxe", osDeployHandler.BootScript)
 	e.GET("/api/v1/pxe/f/:token/:name", osDeployHandler.File)
 	e.GET("/api/v1/pxe/r/:token", osDeployHandler.Report)

@@ -17,17 +17,19 @@ import (
 // such broadcasts to a socket bound to a unicast address (Windows does), so the socket binds the
 // wildcard address instead and is pinned to the interface that owns serverIP (SO_BINDTODEVICE) —
 // that also lets replies to 255.255.255.255 leave through that interface on a server without a
-// default route. SO_REUSEADDR + SO_REUSEPORT let a real DHCP server on the same machine (dnsmasq
-// with bind-interfaces) share port 67: every broadcast is delivered to both sockets.
+// default route.
+//
+// SO_REUSEADDR (without SO_REUSEPORT) lets dnsmasq on the same machine share port 67 and still
+// deliver every broadcast to BOTH sockets. SO_REUSEPORT must not be set: the kernel then
+// load-balances each datagram to only one of the two listeners, so Alpha never sees most
+// PXEClient discovers (dnsmasq gets the IP lease; the PC never gets a boot file / never
+// appears on OS Deployment).
 func listenDHCP(ctx context.Context, serverIP net.IP, port int) (*net.UDPConn, error) {
 	ifName := interfaceFor(serverIP)
 	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
 		var serr error
 		if err := c.Control(func(fd uintptr) {
 			if serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); serr != nil {
-				return
-			}
-			if serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1); serr != nil {
 				return
 			}
 			if serr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1); serr != nil {

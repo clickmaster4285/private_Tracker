@@ -3227,9 +3227,13 @@ export const osDeployApi = {
   rename: (id: number, hostname: string) =>
     request<{ hostname: string }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body: { hostname } }),
   remove: (id: number) => request<void>(`/os-deploy/pcs/${id}`, { method: 'DELETE' }),
-  /** Change any of: computer name, static IP ('' = DHCP), product key (0 = none / from the pool). */
+  /** Change any of: computer name, static IP ('' = DHCP), product key (0 = none / from the pool).
+   *  On an installed PC, hostname/staticIp also queues apply_identity (applied: queued | saved_only). */
   updatePc: (id: number, body: { hostname?: string; staticIp?: string; keyId?: number }) =>
-    request<{ ok: boolean }>(`/os-deploy/pcs/${id}`, { method: 'PATCH', body }),
+    request<{ ok: boolean; applied?: 'queued' | 'saved_only'; detail?: string }>(
+      `/os-deploy/pcs/${id}`,
+      { method: 'PATCH', body },
+    ),
   keys: () =>
     request<{ data: OsDeployKey[]; free: number; assigned: number; used: number; total: number }>('/os-deploy/keys'),
   importKeys: (text: string, label?: string) =>

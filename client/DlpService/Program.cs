@@ -45,7 +45,13 @@ builder.Services.AddSingleton<WebBlockState>();
 builder.Services.AddSingleton<RemovableDriveMonitor>();
 builder.Services.AddHttpClient("dlp", c =>
 {
+    // Long-poll /self/wait is capped client-side at 40s; keep headroom over the server's ~25s hold.
     c.Timeout = TimeSpan.FromSeconds(60);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+    // After an API restart, dead keep-alives must not sit for the full 60s before failing.
+    ConnectTimeout = TimeSpan.FromSeconds(5),
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
 });
 builder.Services.AddHttpClient("update-download", c =>
 {

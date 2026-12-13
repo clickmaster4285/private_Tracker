@@ -26,6 +26,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -65,6 +66,8 @@ type OSDeployHandler struct {
 	key      []byte
 	access   *services.AccessChecker
 	releases *services.LocalReleaseService
+	// notifyPC wakes a registered machine's /self/wait (MachineHandler.Notify).
+	notifyPC func(machineUUID string)
 
 	mu       sync.Mutex
 	dhcpErr  string
@@ -74,6 +77,9 @@ type OSDeployHandler struct {
 	tftpMACs map[string]string        // client IP → last MAC seen in DHCP (TFTP stage tracking)
 	boot     map[string]*bootProgress // client IP → live boot-image download (TFTP), in memory only
 }
+
+// SetNotifyPC wires the machine long-poll wake used after queuing apply_identity.
+func (h *OSDeployHandler) SetNotifyPC(fn func(machineUUID string)) { h.notifyPC = fn }
 
 // bootProgress is the live state of a PC's boot-image download over TFTP.
 type bootProgress struct {
@@ -1393,7 +1399,9 @@ func (h *OSDeployHandler) Wake(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]int{"sent": sent})
 }
 
-// UpdatePC handles PATCH /api/v1/os-deploy/pcs/:id {hostname}.
+// UpdatePC handles PATCH /api/v1/os-deploy/pcs/:id {hostname, staticIp, keyId}.
+// For an already-installed PC, hostname/staticIp changes also queue apply_identity so the
+// tracker applies them on Windows (name change reboots the PC).
 func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	if err := h.allowed(c); err != nil {
 		return err
@@ -1416,6 +1424,7 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	if err := h.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM os_deploy_pcs WHERE id = $1)`, id).Scan(&exists); err != nil || !exists {
 		return apiErr(c, http.StatusNotFound, "PC not found")
 	}
+	identityChanged := false
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
 		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
@@ -1430,6 +1439,7 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET hostname = $2, updated_at = NOW() WHERE id = $1`, id, hn); err != nil {
 			return apiErr(c, http.StatusInternalServerError, "Failed to save")
 		}
+		identityChanged = true
 	}
 	if req.StaticIP != nil {
 		s, err := h.loadSettings(ctx)
@@ -1443,13 +1453,104 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE id = $1`, id, ip); err != nil {
 			return apiErr(c, http.StatusConflict, "That static IP is already set for another PC")
 		}
+		identityChanged = true
 	}
 	if req.KeyID != nil {
 		if err := h.assignKey(ctx, id, *req.KeyID); err != nil {
 			return apiErr(c, http.StatusConflict, err.Error())
 		}
 	}
-	return c.JSON(http.StatusOK, map[string]bool{"ok": true})
+	out := map[string]any{"ok": true}
+	if identityChanged {
+		applied, detail := h.queueApplyIdentity(ctx, id)
+		out["applied"] = applied
+		if detail != "" {
+			out["detail"] = detail
+		}
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+// applyIdentitySecret is the JSON payload in machine_commands.secret for kind apply_identity.
+type applyIdentitySecret struct {
+	Hostname string   `json:"hostname"`
+	StaticIP string   `json:"staticIp"`
+	Prefix   int      `json:"prefix"`
+	Gateway  string   `json:"gateway"`
+	DNS      []string `json:"dns"`
+	MAC      string   `json:"mac"` // pretty MAC for Get-NetAdapter match
+}
+
+// queueApplyIdentity pushes hostname/static IP to an installed PC via the DLP service.
+// Returns applied = "queued" | "saved_only" and an optional detail for the web toast.
+func (h *OSDeployHandler) queueApplyIdentity(ctx context.Context, pcID int64) (string, string) {
+	var mac, hostname, staticIP, status string
+	if err := h.pool.QueryRow(ctx, `SELECT mac, hostname, static_ip, status FROM os_deploy_pcs WHERE id = $1`, pcID).
+		Scan(&mac, &hostname, &staticIP, &status); err != nil {
+		return "saved_only", "Saved, but could not read the PC row"
+	}
+	if status != "installed" && status != "windows_ready" {
+		return "saved_only", "Saved for the next Windows install"
+	}
+	mid := h.machineIDByMAC(ctx, mac)
+	if mid == "" {
+		return "saved_only", "Saved — this PC's tracker is not registered yet, so Windows was not updated"
+	}
+	s, err := h.loadSettings(ctx)
+	if err != nil {
+		return "saved_only", "Saved, but settings could not be loaded for the push"
+	}
+	var dns []string
+	if s.StaticDNS != "" {
+		for _, p := range strings.Split(s.StaticDNS, ",") {
+			p = strings.TrimSpace(p)
+			if p != "" {
+				dns = append(dns, p)
+			}
+		}
+	}
+	if dns == nil {
+		dns = []string{}
+	}
+	prefix := s.StaticPrefix
+	if prefix <= 0 {
+		prefix = 24
+	}
+	body, err := json.Marshal(applyIdentitySecret{
+		Hostname: hostname, StaticIP: staticIP, Prefix: prefix,
+		Gateway: s.StaticGateway, DNS: dns, MAC: prettyMAC(mac),
+	})
+	if err != nil {
+		return "saved_only", "Saved, but the push payload failed"
+	}
+	_, _ = h.pool.Exec(ctx, `
+		UPDATE machine_commands SET status='failed', error='replaced by a newer identity', secret='', updated_at=NOW()
+		WHERE machine_uuid=$1 AND kind='apply_identity' AND status IN ('pending','sent')`, mid)
+	if _, err := h.pool.Exec(ctx, `
+		INSERT INTO machine_commands (machine_uuid, kind, target_user, secret)
+		VALUES ($1, 'apply_identity', '', $2)`, mid, string(body)); err != nil {
+		log.Printf("[os-deploy] queue apply_identity %s: %v", prettyMAC(mac), err)
+		return "saved_only", "Saved, but could not queue the push to the PC"
+	}
+	if h.notifyPC != nil {
+		h.notifyPC(mid)
+	}
+	return "queued", ""
+}
+
+func (h *OSDeployHandler) machineIDByMAC(ctx context.Context, mac string) string {
+	mac = normMAC(mac)
+	if mac == "" {
+		return ""
+	}
+	var id string
+	err := h.pool.QueryRow(ctx, `SELECT id::text FROM machines
+		WHERE regexp_replace(lower(coalesce(mac_address,'')), '[^0-9a-f]', '', 'g') LIKE '%' || $1 || '%'
+		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&id)
+	if err != nil {
+		return ""
+	}
+	return id
 }
 
 // DeletePC handles DELETE /api/v1/os-deploy/pcs/:id (it reappears as "waiting" if it boots again).
