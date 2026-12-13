@@ -467,21 +467,12 @@ if (args.Contains("--face-verify") && !args.Contains("--background"))
 // web (MachineAutoLoginService). `--gui` from an older shortcut / helper does nothing.
 if (args.Contains("--gui"))
     return;
-var isBackground = args.Contains("--background");
-var isMinimized = args.Contains("--minimized");
-// A "user launch" is one without --background / --minimized — i.e. the user
-// explicitly opened the app (clicked the desktop entry / ran the binary).
-// Only user launches should bring an already-running instance to the front;
-// background/minimized relaunches (e.g. auto-start firing twice, or systemd
-// Restart=always racing) must exit quietly so they never disturb the user.
-var isUserLaunch = !isBackground && !isMinimized
-    && !args.Contains("--celebrate-update")
-    && !args.Contains("--timedatewarning")
-    && !args.Contains("--face-verify")
-    && !args.Contains("--managed-launch");
-// Opening the app by hand (Start menu, double-click) or a legacy --minimized autostart now
-// simply runs the background tracker; a second launch exits quietly.
-isBackground = true;
+var isBackground = args.Contains("--background") || args.Contains("--minimized");
+// Headless-only: the DLP watchdog, ONSTART task, and Run-key autostart start us with
+// --background. No desktop / Start menu entry — a bare double-click or client.exe with no
+// args exits silently (employee and administrator alike).
+if (!isBackground && !isRemoveAccount && !isProtectedUninstall)
+    return;
 
 // L2: unsupervised `client --background` (autostart / menu / scripts) must hand
 // off to the user systemd unit BEFORE taking the mutex. Restart=always only
@@ -495,24 +486,11 @@ if (OperatingSystem.IsLinux()
     return;
 }
 
-if (isUserLaunch)
-    client.Services.CliConsole.DetachForGui(); // no console window for a hand-opened tracker
-
 var mutexName = SingleInstanceService.MutexName;
 var acquire = SingleInstanceService.TryAcquire(mutexName, out var appMutexOrNull);
 if (acquire == SingleInstanceService.Acquire.HeldByAnotherUser || appMutexOrNull == null)
 {
-    // Shift PC: the previous employee's session is still signed in (Switch user / locked)
-    // and its tracker owns the machine-wide lock. One employee is tracked at a time; the DLP
-    // service signs that stale session out after its grace period and then starts this
-    // user's tracker. Explain instead of crashing.
-    const string busy =
-        "Another employee is still signed in on this PC and their tracker is running.\n\n" +
-        "They will be signed out automatically in about 2 minutes, and Alpha AI Tracker " +
-        "will then start for you by itself.";
     Console.Error.WriteLine("Another user's tracker holds the machine-wide lock; exiting.");
-    if (isUserLaunch && OperatingSystem.IsWindows())
-        client.Core.NativeMessageBox.ShowInfo(AppInfo.DisplayName, busy);
     return;
 }
 var appMutex = appMutexOrNull;
