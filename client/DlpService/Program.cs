@@ -77,6 +77,7 @@ builder.Services.AddHostedService<AntivirusGuardWorker>();
 builder.Services.AddHostedService<DnsBlockPinWorker>();
 builder.Services.AddHostedService<AppLaunchWatcher>();
 builder.Services.AddHostedService<UsbPlugAlertWorker>();   // every USB plug in / out = 1 alert
+builder.Services.AddHostedService<WifiGuardWorker>(); // Wi-Fi connection alerts + Wi-Fi block
 builder.Services.AddHostedService<FixedDriveAlertWorker>(); // fixed disk remove / add / change = 1 alert
 builder.Services.AddHostedService<OfflineTamperGuard>();   // offline siren + power-button alerts
 builder.Services.AddHostedService<AppBlockAlertWorker>();  // every AppLocker-refused launch = 1 alert

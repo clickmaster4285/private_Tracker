@@ -417,6 +417,40 @@ type DlpAlertListResponse struct {
 	Types         []string `json:"types"`
 }
 
+// AlertUserGroup: the alerts of one employee on one system.
+type AlertUserGroup struct {
+	EmployeeID   string    `json:"employeeId"`
+	EmployeeName string    `json:"employeeName"`
+	Total        int       `json:"total"`
+	Open         int       `json:"open"`
+	Critical     int       `json:"critical"`
+	High         int       `json:"high"`
+	Medium       int       `json:"medium"`
+	Low          int       `json:"low"`
+	LastAt       time.Time `json:"lastAt"`
+}
+
+// AlertPcGroup: every alert of one system (PC), with the per-employee split inside it.
+type AlertPcGroup struct {
+	// PC name; the raw machine id when no name is known; "" = the alert carries no PC.
+	PC       string           `json:"pc"`
+	Total    int              `json:"total"`
+	Open     int              `json:"open"`
+	Critical int              `json:"critical"`
+	High     int              `json:"high"`
+	Medium   int              `json:"medium"`
+	Low      int              `json:"low"`
+	LastAt   time.Time        `json:"lastAt"`
+	Users    []AlertUserGroup `json:"users"`
+}
+
+type AlertsByPcResponse struct {
+	Systems []AlertPcGroup `json:"systems"`
+	Total   int            `json:"total"`
+	// True when the busiest (system, employee) pairs filled the row limit and the rest were cut.
+	Truncated bool `json:"truncated"`
+}
+
 // ── Shadow IT ───────────────────────────────────────────────────────────────
 
 type UpdateShadowItAppRequest struct {

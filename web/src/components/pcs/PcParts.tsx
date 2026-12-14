@@ -19,6 +19,7 @@ import {
 } from '@/lib/api';
 import { formatDateTime } from '@/lib/format';
 import { RestrictionsBadge, RestrictionsButton, RestrictionsPendingHint } from '@/components/pcs/Restrictions';
+import { GateOtpButton } from '@/components/pcs/GateOtp';
 
 export const STATUS_LABEL: Record<MachineAssignmentStatus, string> = {
   pending: 'Waiting for PC',
@@ -325,6 +326,7 @@ export function EmployeesSection({
                 {a.status === 'failed' && a.lastError && <div className="mt-1 text-xs text-red-600">{a.lastError}</div>}
               </div>
               <div className="ml-auto flex shrink-0 items-center gap-2">
+                <GateOtpButton machine={m} assignment={a} />
                 <RestrictionsButton machine={m} assignment={a} onChanged={onChanged} />
                 <Badge variant="outline" className={STATUS_CLASS[a.status]}>
                   {STATUS_LABEL[a.status] ?? a.status}

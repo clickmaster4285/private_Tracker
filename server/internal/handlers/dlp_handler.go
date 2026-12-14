@@ -535,6 +535,9 @@ func (h *DlpHandler) ListAlerts(c echo.Context) error {
 		Severity:   strings.TrimSpace(c.QueryParam("severity")),
 		Type:       strings.TrimSpace(c.QueryParam("type")),
 		EmployeeID: strings.TrimSpace(c.QueryParam("employeeId")),
+		PC:         strings.TrimSpace(c.QueryParam("pc")),
+		NoPC:       c.QueryParam("noPc") == "1",
+		NoEmployee: c.QueryParam("noEmployee") == "1",
 		DateFrom:   parseTimeParam(c.QueryParam("dateFrom")),
 		DateTo:     parseTimeParam(c.QueryParam("dateTo")),
 		Page:       page,
@@ -543,6 +546,25 @@ func (h *DlpHandler) ListAlerts(c echo.Context) error {
 	resp, err := h.svc.ListAlerts(c.Request().Context(), f)
 	if err != nil {
 		return errorResponse(c, http.StatusInternalServerError, "Failed to list DLP alerts", err)
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
+// AlertsByPC handles GET /dlp/alerts/by-pc — the alerts per system (PC) and, inside each system,
+// per employee. Same filters as the list (q, status, severity, type, employeeId, dateFrom, dateTo).
+func (h *DlpHandler) AlertsByPC(c echo.Context) error {
+	f := repository.DlpAlertListFilter{
+		Search:     strings.TrimSpace(c.QueryParam("q")),
+		Status:     strings.TrimSpace(c.QueryParam("status")),
+		Severity:   strings.TrimSpace(c.QueryParam("severity")),
+		Type:       strings.TrimSpace(c.QueryParam("type")),
+		EmployeeID: strings.TrimSpace(c.QueryParam("employeeId")),
+		DateFrom:   parseTimeParam(c.QueryParam("dateFrom")),
+		DateTo:     parseTimeParam(c.QueryParam("dateTo")),
+	}
+	resp, err := h.svc.AlertsByPC(c.Request().Context(), f)
+	if err != nil {
+		return errorResponse(c, http.StatusInternalServerError, "Failed to group DLP alerts", err)
 	}
 	return c.JSON(http.StatusOK, resp)
 }

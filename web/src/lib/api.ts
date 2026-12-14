@@ -618,7 +618,53 @@ export const machinesApi = {
       '/machines/' + machineId + '/assignments/' + encodeURIComponent(employeeId) + '/tracking',
       { method: 'PUT', body },
     ),
+  /**
+   * One-time sign-in password for ONE employee on ONE PC (company admin only; Face Gate PCs).
+   * The employee presses F2 on the gate screen and types their user name + this password.
+   * Shown once: the server keeps only a hash. minutes 5..60 (default 10).
+   */
+  issueGateOtp: (machineId: string, employeeId: string, minutes?: number) =>
+    request<GateOtp>(
+      '/machines/' + machineId + '/assignments/' + encodeURIComponent(employeeId) + '/gate-otp',
+      { method: 'POST', body: minutes ? { minutes } : {} },
+    ),
 };
+
+/** What a User Logs row is about. */
+export type UserLogKind = 'session' | 'app' | 'web' | 'file' | 'alert' | 'face';
+
+/** One event of one employee (GET /user-logs). */
+export interface UserLogEntry {
+  kind: UserLogKind;
+  id: string;
+  /** When it happened. */
+  at: string;
+  /** When the program / page was closed; null for instant events or while still open. */
+  endedAt: string | null;
+  /** session: power_on, screen_lock…; app: app_opened; web: web_page | download; alert: the alert type; face: face_verified… */
+  type: string;
+  title: string;
+  detail: string;
+  /** Alerts only: critical | high | medium | low. */
+  severity: string;
+  machineId: string;
+}
+
+export const userLogsApi = {
+  /** Everything one employee did, newest first. Paged by cursor ('' = no more rows). */
+  list: (params: { employeeId: string; from?: string; to?: string; kinds?: string; q?: string; cursor?: string; limit?: number }) =>
+    request<{ data: UserLogEntry[]; nextCursor: string; kinds: UserLogKind[] }>('/user-logs', { params }),
+};
+
+/** Answer of machinesApi.issueGateOtp. */
+export interface GateOtp {
+  /** The password as it should be read out, e.g. "1234 5678". */
+  code: string;
+  expiresAt: string;
+  minutes: number;
+  employeeId: string;
+  windowsUser: string;
+}
 
 export const employeesApi = {
   list: (params?: { page?: number; perPage?: number; search?: string; department?: string; role?: string; status?: string }) =>
@@ -2426,6 +2472,37 @@ export interface DlpAlert {
   hasScreen?: boolean;
 }
 
+/** Alert counts of one employee on one system, or of a whole system. */
+export interface AlertGroupCounts {
+  total: number;
+  /** Open + being investigated. */
+  open: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  /** Newest alert in the group. */
+  lastAt: string;
+}
+
+export interface AlertUserGroup extends AlertGroupCounts {
+  /** '' = raised while nobody was signed in. */
+  employeeId: string;
+  employeeName: string;
+}
+
+export interface AlertPcGroup extends AlertGroupCounts {
+  /** PC name; the machine id when no name is known; '' = the alert carries no PC. */
+  pc: string;
+  users: AlertUserGroup[];
+}
+
+export interface AlertsByPcResponse {
+  systems: AlertPcGroup[];
+  total: number;
+  truncated: boolean;
+}
+
 /** One new alert pushed live by GET /alerts/feed (WebSocket). */
 export interface FeedAlert {
   id: string;
@@ -2724,10 +2801,24 @@ export const dlpApi = {
   alerts: {
     list: (params?: {
       q?: string; status?: string; severity?: string; type?: string; employeeId?: string;
+      /** One system, as byPc names it (PC name, or the machine id when no name is known). */
+      pc?: string;
+      /** '1' = only alerts that carry no PC. */
+      noPc?: string;
+      /** '1' = only alerts raised while nobody was signed in. */
+      noEmployee?: string;
       dateFrom?: string; dateTo?: string;
       page?: number; perPage?: number;
     }) =>
       request<DlpAlertListResponse>('/dlp/alerts', {
+        params: params as Record<string, string | number | undefined>,
+      }),
+    /** Alerts per system (PC) and, inside each system, per employee — same filters as list. */
+    byPc: (params?: {
+      q?: string; status?: string; severity?: string; type?: string; employeeId?: string;
+      dateFrom?: string; dateTo?: string;
+    }) =>
+      request<AlertsByPcResponse>('/dlp/alerts/by-pc', {
         params: params as Record<string, string | number | undefined>,
       }),
     update: (id: string, data: { status?: DlpAlertStatus; assignedTo?: string; notes?: string }) =>
@@ -3604,6 +3695,10 @@ export interface RuntimeSettings {
   diskChangeAlerts: boolean;
   /** Speaker siren for unusual activity while the PC cannot reach the server. */
   offlineTamperSiren: boolean;
+  /** Alert when a PC connects, or tries to connect, to a Wi-Fi network. Default on. */
+  wifiAlerts: boolean;
+  /** Switch the Wi-Fi adapters of the PCs off. Default off. */
+  wifiBlock: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

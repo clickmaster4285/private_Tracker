@@ -392,6 +392,8 @@ public sealed class NamedPipeHost : BackgroundService
                 "GateMatched" => GateJson(pipeServer, s => FaceGate.OpenProfile(
                     doc.RootElement.TryGetProperty("employeeId", out var ge) ? ge.GetString() ?? "" : "", s, _logger)),
                 "GateAdmin" => GateJson(pipeServer, s => FaceGate.OpenAdminSignIn(s, _logger)),
+                // F2 on the gate screen: user name + one-time password created on the web.
+                "GatePassword" => await GatePasswordJson(pipeServer, doc.RootElement, ct),
                 _ => JsonSerializer.Serialize(new { ok = false, error = "unknown_op" }),
             };
         }
@@ -450,6 +452,19 @@ public sealed class NamedPipeHost : BackgroundService
         if (!FaceGate.IsGateSid(sid))
             return JsonSerializer.Serialize(new { ok = false, error = "only_the_gate_screen_may_ask" });
         return JsonSerializer.Serialize(action(session));
+    }
+
+    private async Task<string> GatePasswordJson(NamedPipeServerStream? pipeServer, JsonElement root, CancellationToken ct)
+    {
+        if (pipeServer == null || !OperatingSystem.IsWindows())
+            return JsonSerializer.Serialize(new { ok = false, error = "windows_only" });
+        var (sid, session) = MachineAccountWorker.PipeClient(pipeServer);
+        if (!FaceGate.IsGateSid(sid))
+            return JsonSerializer.Serialize(new { ok = false, error = "only_the_gate_screen_may_ask" });
+        string Str(string name) =>
+            root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+        return JsonSerializer.Serialize(
+            await FaceGate.OpenProfileWithPasswordAsync(Str("user"), Str("password"), session, _cfg, _logger, ct));
     }
 
     /// <summary>Windows pipe caller that is not an administrator → refusal JSON; otherwise null.</summary>

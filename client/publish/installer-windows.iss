@@ -56,7 +56,7 @@ Source: "windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs creat
 ; Service payload is REQUIRED — a missing windows\Service folder must fail the bake,
 ; not silently install an open endpoint without LocalSystem enforcement.
 Source: "windows\Service\*"; DestDir: "{app}\Service"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
-Source: "windows\config.enc"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist; Check: FileExists(ExpandConstant('{src}\windows\config.enc'))
+Source: "windows\config.enc"; DestDir: "{app}"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{src}\windows\config.enc'))
 Source: "..\appsettings.json"; DestDir: "{app}"; Flags: ignoreversion
 ; Keep VC++ redistributables under {app}\redist (not only {tmp}) so post-install
 ; Exec can run them reliably and IT can re-run / verify. Bake always downloads both.

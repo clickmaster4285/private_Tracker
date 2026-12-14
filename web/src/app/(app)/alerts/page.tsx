@@ -4,12 +4,15 @@
 // phone at the screen, more than one person, unknown person, camera stopped / covered, screen
 // locked, malware, antivirus tampering, DLP rule hits …). One row per event — nothing is merged.
 // New alerts appear on their own (live feed); filters live in the URL.
+// Two views: "By system" (default) — one card per PC with its alert counts and, inside it, one
+// row per employee; a click opens that system's / that employee's alerts — and "All alerts", the
+// flat list.
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { useInfiniteQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'next/navigation';
-import { AlertTriangle, Loader2, Search, Siren } from 'lucide-react';
-import { dlpApi, screenGuardApi, type DlpAlert } from '@/lib/api';
+import { AlertTriangle, ChevronDown, ChevronRight, Loader2, Monitor, Search, Siren, User, X } from 'lucide-react';
+import { dlpApi, screenGuardApi, type AlertGroupCounts, type AlertPcGroup, type DlpAlert } from '@/lib/api';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { ACTION_LABELS, ALERT_TYPE_LABELS, titleize } from '@/lib/dlp-labels';
 import { useAlertFeed } from '@/components/alerts/AlertFeed';
@@ -48,13 +51,132 @@ function describe(a: DlpAlert): string {
   return ev.length ? ev.map(([k, v]) => `${titleize(k)}: ${v}`).join(' · ') : '—';
 }
 
+/** URL value for "the alert has no PC" / "nobody was signed in" (a real name is never this). */
+const NONE = '(none)';
+
+const SEVERITIES = ['critical', 'high', 'medium', 'low'] as const;
+
+/** "2 critical · 5 high" chips; levels with no alerts are left out. */
+function SeverityCounts({ c }: { c: AlertGroupCounts }) {
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      {SEVERITIES.filter((s) => c[s] > 0).map((s) => (
+        <span key={s} className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${SEVERITY_STYLE[s]}`}>
+          {c[s]} {s}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/** One card per system; inside it one row per employee. */
+function SystemGroups({
+  systems,
+  onOpen,
+}: {
+  systems: AlertPcGroup[];
+  onOpen: (pc: string, employeeId?: string) => void;
+}) {
+  // Everything starts open (the per-employee split is the point of this view); a click folds one.
+  const [folded, setFolded] = useState<Set<string>>(new Set());
+  const toggle = (pc: string) =>
+    setFolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(pc)) next.delete(pc);
+      else next.add(pc);
+      return next;
+    });
+
+  return (
+    <div className="space-y-3">
+      {systems.map((s) => {
+        const open = !folded.has(s.pc);
+        return (
+          <div key={s.pc || NONE} className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex flex-wrap items-center gap-3 px-3 py-2.5">
+              <button
+                onClick={() => toggle(s.pc)}
+                aria-expanded={open}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              >
+                {open ? <ChevronDown className="h-4 w-4 shrink-0" /> : <ChevronRight className="h-4 w-4 shrink-0" />}
+                <Monitor className="h-4 w-4 shrink-0 text-primary" />
+                <span className="truncate font-semibold">{s.pc || 'No PC recorded'}</span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {s.users.length} user{s.users.length === 1 ? '' : 's'} · last alert {new Date(s.lastAt).toLocaleString()}
+                </span>
+              </button>
+              <SeverityCounts c={s} />
+              <span className="text-sm">
+                <span className="font-semibold">{s.total}</span> alert{s.total === 1 ? '' : 's'}
+                {s.open > 0 && <span className="text-destructive"> · {s.open} open</span>}
+              </span>
+              <button
+                onClick={() => onOpen(s.pc || NONE)}
+                className="rounded-md border border-input px-2.5 py-1 text-xs hover:bg-muted"
+              >
+                View all
+              </button>
+            </div>
+            {open && (
+              <table className="w-full border-t border-border text-sm">
+                <thead className="bg-muted/40 text-left text-xs uppercase tracking-wide text-muted-foreground">
+                  <tr>
+                    <th className="px-3 py-2 pl-10">User</th>
+                    <th className="px-3 py-2">Alerts</th>
+                    <th className="px-3 py-2">Open</th>
+                    <th className="px-3 py-2">Levels</th>
+                    <th className="px-3 py-2">Last alert</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {s.users.map((u) => (
+                    <tr
+                      key={u.employeeId || NONE}
+                      onClick={() => onOpen(s.pc || NONE, u.employeeId || NONE)}
+                      className="cursor-pointer border-t border-border hover:bg-muted/40"
+                    >
+                      <td className="px-3 py-2 pl-10">
+                        <span className="flex items-center gap-2">
+                          <User className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                          {u.employeeId ? (
+                            <>
+                              <span className="font-medium">{u.employeeName || u.employeeId}</span>
+                              {u.employeeName && <span className="text-xs text-muted-foreground">{u.employeeId}</span>}
+                            </>
+                          ) : (
+                            <span className="text-muted-foreground">Nobody signed in</span>
+                          )}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-semibold">{u.total}</td>
+                      <td className={`px-3 py-2 ${u.open > 0 ? 'text-destructive' : 'text-muted-foreground'}`}>{u.open}</td>
+                      <td className="px-3 py-2">
+                        <SeverityCounts c={u} />
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">{new Date(u.lastAt).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function AlertsInner() {
   const feed = useAlertFeed();
   const params = useSearchParams();
   const [filters, setFilters] = useUrlQueryState(
-    { q: {}, type: {}, severity: {}, preset: {}, open: {} },
-    { q: '', type: '', severity: '', preset: 'today', open: '' },
+    { q: {}, type: {}, severity: {}, preset: {}, open: {}, group: {}, pc: {}, emp: {} },
+    { q: '', type: '', severity: '', preset: 'today', open: '', group: 'pc', pc: '', emp: '' },
   );
+  // A link to one alert (bell, toast: ?open=<id>) or a chosen system / user always shows the list.
+  const deepLinked = !!(filters.open || params.get('open'));
+  const view: 'pc' | 'list' = filters.group === 'list' || filters.pc || filters.emp || deepLinked ? 'list' : 'pc';
   const [searchInput, setSearchInput] = useState(filters.q);
   useEffect(() => {
     const t = setTimeout(() => {
@@ -65,13 +187,18 @@ function AlertsInner() {
 
   const range = useMemo(() => presetRange(filters.preset), [filters.preset]);
   const query = useInfiniteQuery({
-    queryKey: ['all-alerts', filters.q, filters.type, filters.severity, filters.preset],
+    queryKey: ['all-alerts', filters.q, filters.type, filters.severity, filters.preset, filters.pc, filters.emp],
+    enabled: view === 'list',
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
       dlpApi.alerts.list({
         q: filters.q || undefined,
         type: filters.type || undefined,
         severity: filters.severity || undefined,
+        pc: filters.pc && filters.pc !== NONE ? filters.pc : undefined,
+        noPc: filters.pc === NONE ? '1' : undefined,
+        employeeId: filters.emp && filters.emp !== NONE ? filters.emp : undefined,
+        noEmployee: filters.emp === NONE ? '1' : undefined,
         dateFrom: range.dateFrom,
         page: pageParam,
         perPage: PER_PAGE,
@@ -79,7 +206,24 @@ function AlertsInner() {
     getNextPageParam: (last) => (last.page * last.perPage < last.total ? last.page + 1 : undefined),
   });
   const alerts = useMemo(() => query.data?.pages.flatMap((p) => p.alerts ?? []) ?? [], [query.data]);
-  const total = query.data?.pages[0]?.total ?? 0;
+
+  // "By system": every PC with its counts and the per-employee split, for the same filters.
+  // Refreshed when a new alert arrives (feed.unread changes) and every 30 s.
+  const groups = useQuery({
+    queryKey: ['all-alerts-by-pc', filters.q, filters.type, filters.severity, filters.preset, feed?.unread ?? 0],
+    enabled: view === 'pc',
+    refetchInterval: 30_000,
+    placeholderData: (prev) => prev,
+    queryFn: () =>
+      dlpApi.alerts.byPc({
+        q: filters.q || undefined,
+        type: filters.type || undefined,
+        severity: filters.severity || undefined,
+        dateFrom: range.dateFrom,
+      }),
+  });
+  const systems = groups.data?.systems ?? [];
+  const total = view === 'pc' ? (groups.data?.total ?? 0) : (query.data?.pages[0]?.total ?? 0);
 
   // Infinite scroll sentinel.
   const sentinel = useRef<HTMLDivElement | null>(null);
@@ -171,10 +315,82 @@ function AlertsInner() {
             </button>
           ))}
         </div>
-        <span className="ml-auto text-sm text-muted-foreground">{total} alert{total === 1 ? '' : 's'}</span>
+        <div className="flex rounded-md border border-input p-0.5">
+          {[
+            ['pc', 'By system'],
+            ['list', 'All alerts'],
+          ].map(([k, l]) => (
+            <button
+              key={k}
+              onClick={() => setFilters({ group: k, pc: '', emp: '', open: '' })}
+              className={`rounded px-2.5 py-1 text-sm ${view === k && !filters.pc && !filters.emp ? 'bg-primary text-primary-foreground' : 'hover:bg-muted'}`}
+            >
+              {l}
+            </button>
+          ))}
+        </div>
+        <span className="ml-auto text-sm text-muted-foreground">
+          {total} alert{total === 1 ? '' : 's'}
+          {view === 'pc' && ` on ${systems.length} system${systems.length === 1 ? '' : 's'}`}
+        </span>
       </div>
 
-      <div className="overflow-hidden rounded-xl border border-border bg-card">
+      {(filters.pc || filters.emp) && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span className="text-muted-foreground">Showing:</span>
+          {filters.pc && (
+            <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-3 py-1">
+              <Monitor className="h-3.5 w-3.5" />
+              {filters.pc === NONE ? 'No PC recorded' : filters.pc}
+              <button aria-label="Show every system" onClick={() => setFilters({ pc: '', open: '' })}>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </span>
+          )}
+          {filters.emp && (
+            <span className="flex items-center gap-1.5 rounded-full bg-primary/10 px-3 py-1">
+              <User className="h-3.5 w-3.5" />
+              {filters.emp === NONE ? 'Nobody signed in' : (alerts[0]?.employeeName ? `${alerts[0].employeeName} (${filters.emp})` : filters.emp)}
+              <button aria-label="Show every user" onClick={() => setFilters({ emp: '', open: '' })}>
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </span>
+          )}
+          <button
+            onClick={() => setFilters({ group: 'pc', pc: '', emp: '', open: '' })}
+            className="text-primary hover:underline"
+          >
+            ← Back to all systems
+          </button>
+        </div>
+      )}
+
+      {view === 'pc' &&
+        (groups.isLoading ? (
+          <div className="flex justify-center rounded-xl border border-border bg-card py-16">
+            <Loader2 className="h-6 w-6 animate-spin text-primary" />
+          </div>
+        ) : groups.isError ? (
+          <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive">
+            {groups.error instanceof Error ? groups.error.message : 'Could not load the alerts.'}
+          </div>
+        ) : systems.length === 0 ? (
+          <div className="rounded-xl border border-border bg-card py-16 text-center text-sm text-muted-foreground">
+            <AlertTriangle className="mx-auto mb-2 h-6 w-6 opacity-50" />
+            No alerts for these filters.
+          </div>
+        ) : (
+          <>
+            <SystemGroups systems={systems} onOpen={(pc, emp) => setFilters({ group: 'list', pc, emp: emp ?? '', open: '' })} />
+            {groups.data?.truncated && (
+              <p className="text-center text-xs text-muted-foreground">
+                Showing the busiest systems and users only — narrow the dates or filters to see the rest.
+              </p>
+            )}
+          </>
+        ))}
+
+      <div className={`overflow-hidden rounded-xl border border-border bg-card ${view === 'pc' ? 'hidden' : ''}`}>
         {query.isLoading ? (
           <div className="flex justify-center py-16">
             <Loader2 className="h-6 w-6 animate-spin text-primary" />

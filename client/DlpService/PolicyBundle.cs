@@ -75,6 +75,10 @@ internal sealed class ClientFlags
     public bool? DiskChangeAlerts { get; init; }
     /// <summary>Speaker siren for unusual activity while offline from the server (null = older server → on).</summary>
     public bool? OfflineTamperSiren { get; init; }
+    /// <summary>Alert when the PC connects / tries to connect to Wi-Fi (null = older server → on).</summary>
+    public bool? WifiAlerts { get; init; }
+    /// <summary>Switch the Wi-Fi adapters off (null = older server → not blocked).</summary>
+    public bool? WifiBlock { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -275,6 +279,8 @@ internal static class PolicyBundleParser
             ScreenCaptureBlock = Optional(cf, "screenCaptureBlock"),
             DiskChangeAlerts = Optional(cf, "diskChangeAlerts"),
             OfflineTamperSiren = Optional(cf, "offlineTamperSiren"),
+            WifiAlerts = Optional(cf, "wifiAlerts"),
+            WifiBlock = Optional(cf, "wifiBlock"),
         };
 
         static bool? Optional(JsonElement o, string name) =>

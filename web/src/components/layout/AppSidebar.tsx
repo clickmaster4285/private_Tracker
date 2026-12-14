@@ -319,6 +319,11 @@ const navSections: NavSection[] = [
         icon: FileText,
         children: [
           {
+            label: "User Logs",
+            path: "/logs/user",
+            module: "logs",
+          },
+          {
             label: "User Insights",
             path: "/logs/insights",
             module: "logs",

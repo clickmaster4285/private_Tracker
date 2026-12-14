@@ -484,6 +484,8 @@ func main() {
 	machineSelf.POST("/wait", machineHandler.Wait) // long-poll: answered at once on a change
 	// Face Gate: templates of this PC's employees + the face models (no employee login on the gate).
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
+	// Face Gate one-time password (F2 on the gate screen): checked here, works once (migration 122).
+	machineSelf.POST("/gate-otp/verify", machineHandler.VerifyGateOtp)
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
 	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled) // admin removed it via Control Panel
@@ -497,6 +499,10 @@ func main() {
 	alertsAdmin.GET("/unread-count", alertFeed.UnreadCount)
 	alertsAdmin.POST("/seen", alertFeed.MarkSeen)
 	e.GET("/api/v1/alerts/feed", alertFeed.Feed) // WebSocket, one-time ticket from feed-ticket
+	// User Logs: everything one employee did (sign-ins, apps, web pages, files, alerts, face
+	// checks) merged into one newest-first list (RBAC "logs").
+	userLogHandler := handlers.NewUserLogHandler(pool, accessChecker)
+	e.Group("/api/v1/user-logs", appMiddleware.JWTAuth(authService)).GET("", userLogHandler.List)
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
@@ -513,6 +519,8 @@ func main() {
 	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall) // "Remove tracker" (company admin)
 	// "Remove / Re-add restrictions" for one employee on one PC (company admin; migration 103).
 	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
+	// One-time sign-in password for one employee on one PC (company admin; migration 122).
+	machinesAdmin.POST("/:id/assignments/:employeeId/gate-otp", machineHandler.IssueGateOtp)
 	// Background loop: a removal with an end time comes back on by itself (one SQL statement / 60 s).
 	machineHandler.StartTrackingStopSweep(sweepCtx, time.Minute)
 	// Background loop: PC last_seen_at went quiet → open machine_disconnected on All Alerts.

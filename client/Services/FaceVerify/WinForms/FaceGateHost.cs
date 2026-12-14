@@ -87,7 +87,7 @@ internal sealed class FaceGateForm : Form
         // Nobody signed in yet: the camera label shows this PC's name.
         v.CameraLabel = "Camera: " + Environment.MachineName;
         v.CameraMessage = "Starting the camera…";
-        v.Hint = "Administrator: Ctrl + Shift + F12";
+        v.Hint = "One-time password: F2     Administrator: Ctrl + Shift + F12";
         Controls.Add(_surface);
 
         KeyDown += OnKeyDown;
@@ -139,9 +139,200 @@ internal sealed class FaceGateForm : Form
                 SetStatus("Could not open the administrator sign-in — try again.");
             });
         }
+        else if (e.KeyCode == Keys.F2 && !e.Control && !e.Alt)
+        {
+            // No working camera / face not enrolled: user name + a one-time password that the
+            // administrator created on the web for this employee on this PC.
+            e.Handled = true;
+            ShowPasswordDialog();
+        }
         else if (e.Alt && e.KeyCode == Keys.F4)
         {
             e.Handled = true;
+        }
+    }
+
+    private bool _passwordDialogOpen;
+
+    private void ShowPasswordDialog()
+    {
+        if (_passwordDialogOpen || _stop) return;
+        _passwordDialogOpen = true;
+        try
+        {
+            using var dlg = new GatePasswordDialog();
+            dlg.ShowDialog(this);
+            if (!dlg.Accepted) return;
+            _stop = true; // the service signs this gate session out in a moment
+            SetBanner("WELCOME", "Opening your profile…", warning: false);
+            SetStatus("Password accepted. Opening your profile…");
+        }
+        finally
+        {
+            _passwordDialogOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// F2 on the gate screen: user name + one-time password. The password is checked by the
+    /// server (through the Alpha service), works once and ends after 5 wrong tries.
+    /// </summary>
+    private sealed class GatePasswordDialog : Form
+    {
+        private readonly TextBox _user = new();
+        private readonly TextBox _password = new();
+        private readonly Label _status = new();
+        private readonly Button _signIn = new();
+        private readonly Button _cancel = new();
+        private readonly System.Windows.Forms.Timer _idle = new() { Interval = 1000 };
+        private DateTime _lastInput = DateTime.UtcNow;
+        private bool _busy;
+
+        /// <summary>True when the service accepted the password and is opening the profile.</summary>
+        public bool Accepted { get; private set; }
+
+        public GatePasswordDialog()
+        {
+            Text = "Sign in with a one-time password";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MinimizeBox = false;
+            MaximizeBox = false;
+            ShowInTaskbar = false;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Segoe UI", 11f);
+            BackColor = Color.FromArgb(10, 26, 56);
+            ForeColor = Color.White;
+            ClientSize = new System.Drawing.Size(520, 330);
+            Padding = new Padding(24);
+
+            var info = new Label
+            {
+                Text = "Ask your administrator for a one-time password. It works once and only for a few minutes.",
+                Location = new System.Drawing.Point(24, 20),
+                Size = new System.Drawing.Size(472, 48),
+                ForeColor = Color.FromArgb(190, 205, 230),
+            };
+            var userLabel = new Label { Text = "User name", Location = new System.Drawing.Point(24, 78), AutoSize = true };
+            _user.Location = new System.Drawing.Point(24, 104);
+            _user.Size = new System.Drawing.Size(472, 30);
+            _user.MaxLength = 100;
+            var passLabel = new Label { Text = "One-time password (8 digits)", Location = new System.Drawing.Point(24, 146), AutoSize = true };
+            _password.Location = new System.Drawing.Point(24, 172);
+            _password.Size = new System.Drawing.Size(472, 30);
+            _password.MaxLength = 12;
+            _password.UseSystemPasswordChar = true;
+
+            _status.Location = new System.Drawing.Point(24, 212);
+            _status.Size = new System.Drawing.Size(472, 52);
+            _status.ForeColor = Color.FromArgb(255, 150, 120);
+
+            _signIn.Text = "Sign in";
+            _signIn.Size = new System.Drawing.Size(150, 40);
+            _signIn.Location = new System.Drawing.Point(186, 272);
+            _signIn.FlatStyle = FlatStyle.Flat;
+            _signIn.BackColor = Color.FromArgb(30, 110, 220);
+            _signIn.Click += async (_, _) => await SubmitAsync();
+
+            _cancel.Text = "Cancel";
+            _cancel.Size = new System.Drawing.Size(150, 40);
+            _cancel.Location = new System.Drawing.Point(346, 272);
+            _cancel.FlatStyle = FlatStyle.Flat;
+            _cancel.BackColor = Color.FromArgb(40, 56, 90);
+            _cancel.Click += (_, _) => { if (!_busy) Close(); };
+
+            Controls.AddRange(new Control[] { info, userLabel, _user, passLabel, _password, _status, _signIn, _cancel });
+            AcceptButton = _signIn;
+            CancelButton = _cancel;
+
+            _user.TextChanged += (_, _) => _lastInput = DateTime.UtcNow;
+            _password.TextChanged += (_, _) => _lastInput = DateTime.UtcNow;
+            // Left open with nobody typing: close, so a half-typed user name does not stay on the screen.
+            _idle.Tick += (_, _) =>
+            {
+                if (!_busy && DateTime.UtcNow - _lastInput > TimeSpan.FromSeconds(90)) Close();
+            };
+            Shown += (_, _) =>
+            {
+                _idle.Start();
+                Activate();
+                _user.Focus();
+            };
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_busy) e.Cancel = true; // an answer is on its way
+            base.OnFormClosing(e);
+        }
+
+        private async Task SubmitAsync()
+        {
+            if (_busy) return;
+            var user = _user.Text.Trim();
+            var password = _password.Text.Trim();
+            if (user.Length == 0 || password.Length == 0)
+            {
+                ShowProblem("Type your user name and the one-time password.");
+                return;
+            }
+            SetBusy(true, "Checking…");
+            DlpPipeClient.PipeCallResult r;
+            try
+            {
+                // The service asks the server (up to ~15 s) before it answers.
+                r = await DlpPipeClient.SendDetailedAsync(new { op = "GatePassword", user, password },
+                    connectTimeoutMs: 3_000, responseTimeoutMs: 30_000);
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "");
+                ShowProblem("Could not check the password (" + ex.Message + ").");
+                return;
+            }
+            SetBusy(false, "");
+            _lastInput = DateTime.UtcNow;
+            if (!r.Connected)
+            {
+                ShowProblem("The Alpha service is not running, so the password cannot be checked. Administrator: Ctrl + Shift + F12.");
+                return;
+            }
+            if (r.TimedOut)
+            {
+                ShowProblem("No answer in time. Try again.");
+                return;
+            }
+            var (accepted, message) = ParseGateReply(r.Body);
+            if (accepted)
+            {
+                Accepted = true;
+                Close();
+                return;
+            }
+            _password.Clear();
+            _password.Focus();
+            ShowProblem(message.Length > 0 ? message : "The password was not accepted. Try again.");
+        }
+
+        private void SetBusy(bool busy, string text)
+        {
+            _busy = busy;
+            _user.Enabled = _password.Enabled = _signIn.Enabled = _cancel.Enabled = !busy;
+            _status.ForeColor = Color.FromArgb(190, 205, 230);
+            _status.Text = text;
+        }
+
+        private void ShowProblem(string text)
+        {
+            _status.ForeColor = Color.FromArgb(255, 150, 120);
+            _status.Text = text;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _idle.Dispose();
+            base.Dispose(disposing);
         }
     }
 

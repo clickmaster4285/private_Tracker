@@ -1836,11 +1836,29 @@ type DlpAlertListFilter struct {
 	Severity   string
 	Type       string
 	EmployeeID string
+	// PC = one system, as AlertsByPC names it (alertPcKeySQL): the PC's name, or the raw
+	// machine id when no name is known, or "" for alerts that carry no PC at all (use NoPC).
+	PC   string
+	NoPC bool
+	// NoEmployee = only alerts raised while nobody was signed in (employee_id is empty).
+	NoEmployee bool
 	DateFrom   time.Time
 	DateTo     time.Time
 	Page       int
 	PerPage    int
 }
+
+// alertPcNameSQL resolves the PC name of dlp_alerts row "a": the registered PC first, then the
+// tracker device with that id. One physical PC can appear under two ids (its registration id and
+// a tracker device id); both resolve to the same name, so systems are grouped by name.
+const alertPcNameSQL = `COALESCE(
+	NULLIF((SELECT m.hostname FROM machines m WHERE m.machine_id = a.machine_id LIMIT 1), ''),
+	(SELECT d.device_name FROM employee_devices d WHERE d.machine_id = a.machine_id
+	   ORDER BY d.last_seen_at DESC NULLS LAST LIMIT 1),
+	'')`
+
+// alertPcKeySQL: what one "system" is in the per-system view — the PC name, else the raw machine id.
+const alertPcKeySQL = `COALESCE(NULLIF(` + alertPcNameSQL + `, ''), a.machine_id)`
 
 // alertWhereOpts controls which of the "self-referential" filters are
 // applied to a given query.
@@ -1891,13 +1909,24 @@ func buildAlertWhere(f DlpAlertListFilter, opts alertWhereOpts) (string, []any) 
 		args = append(args, f.Type)
 		n++
 	}
-	if f.EmployeeID != "" {
+	if f.NoEmployee {
+		// Alerts raised while nobody was signed in (disk change, PC disconnected, …).
+		where = append(where, "a.employee_id = ''")
+	} else if f.EmployeeID != "" {
 		// The alert's `employee_id` column holds the human code (EMP-XXXXX),
 		// but callers may pass the employees-table UUID (the web's employee
 		// picker URL key). Accept either so a deep link from another page
-		// resolves to the same employee.
-		where = append(where, fmt.Sprintf("(a.employee_id = $%d OR a.employee_id = COALESCE((SELECT e.employee_id FROM employees e WHERE e.id::text = $%d AND e.deleted_at IS NULL), ''))", n, n))
+		// resolves to the same employee. An id that matches nobody matches nothing (it must
+		// never fall back to '' — that would pull in every alert raised with nobody signed in).
+		where = append(where, fmt.Sprintf("(a.employee_id = $%d OR a.employee_id = (SELECT e.employee_id FROM employees e WHERE e.id::text = $%d AND e.deleted_at IS NULL))", n, n))
 		args = append(args, f.EmployeeID)
+		n++
+	}
+	if f.NoPC {
+		where = append(where, alertPcKeySQL+" = ''")
+	} else if f.PC != "" {
+		where = append(where, fmt.Sprintf("lower(%s) = lower($%d)", alertPcKeySQL, n))
+		args = append(args, f.PC)
 		n++
 	}
 	if !f.DateFrom.IsZero() {
@@ -1976,6 +2005,63 @@ func (r *DlpRepo) ListAlerts(ctx context.Context, f DlpAlertListFilter) ([]model
 		out = append(out, a)
 	}
 	return out, total, rows.Err()
+}
+
+// AlertPcUserCount: the alerts of one employee on one system, for the active filters.
+type AlertPcUserCount struct {
+	PC           string // PC name, else machine id, else "" (no PC on the alert)
+	EmployeeID   string
+	EmployeeName string
+	Total        int
+	Open         int
+	Critical     int
+	High         int
+	Medium       int
+	Low          int
+	LastAt       time.Time
+}
+
+// AlertsByPC counts the alerts per system and, inside each system, per employee — same filters
+// as the list. One grouped query; at most maxRows (system, employee) pairs, busiest first.
+func (r *DlpRepo) AlertsByPC(ctx context.Context, f DlpAlertListFilter, maxRows int) ([]AlertPcUserCount, error) {
+	if maxRows < 1 || maxRows > 5000 {
+		maxRows = 2000
+	}
+	wsql, args := buildAlertWhere(f, alertWhereOpts{})
+	args = append(args, maxRows)
+	sql := fmt.Sprintf(`
+		SELECT x.pc, x.employee_id, COALESCE(max(x.employee_name), ''),
+		       count(*),
+		       count(*) FILTER (WHERE x.status IN ('open', 'investigating')),
+		       count(*) FILTER (WHERE x.severity = 'critical'),
+		       count(*) FILTER (WHERE x.severity = 'high'),
+		       count(*) FILTER (WHERE x.severity = 'medium'),
+		       count(*) FILTER (WHERE x.severity = 'low'),
+		       max(x.occurred_at)
+		FROM (
+			SELECT %s AS pc, a.employee_id, e.name AS employee_name, a.status, a.severity, a.occurred_at
+			FROM dlp_alerts a
+			LEFT JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL
+			WHERE %s
+		) x
+		GROUP BY x.pc, x.employee_id
+		ORDER BY count(*) DESC, max(x.occurred_at) DESC
+		LIMIT $%d`, alertPcKeySQL, wsql, len(args))
+	rows, err := r.db().Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AlertPcUserCount, 0)
+	for rows.Next() {
+		var c AlertPcUserCount
+		if err := rows.Scan(&c.PC, &c.EmployeeID, &c.EmployeeName, &c.Total, &c.Open,
+			&c.Critical, &c.High, &c.Medium, &c.Low, &c.LastAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // AlertStatusCounts returns the open / investigating / resolved /

@@ -325,6 +325,109 @@ internal static class FaceGate
         return new { ok = true };
     }
 
+    // ─── One-time password (F2 on the gate screen; server migration 122) ────
+
+    private static readonly HttpClient OtpHttp = new() { Timeout = TimeSpan.FromSeconds(12) };
+    private static readonly SemaphoreSlim OtpGate = new(1, 1);
+    private static DateTimeOffset _otpNextTry = DateTimeOffset.MinValue;
+    internal static readonly TimeSpan OtpMinGap = TimeSpan.FromSeconds(3);
+
+    internal const string OtpRefusedMessage =
+        "Wrong user name or one-time password, or the password has ended. Ask your administrator for a new one.";
+
+    /// <summary>Digits only ("1234 5678" → "12345678"); anything that is not 8 digits → "".</summary>
+    internal static string NormalizeOtp(string? raw)
+    {
+        var sb = new System.Text.StringBuilder(8);
+        foreach (var ch in raw ?? "")
+        {
+            if (ch is >= '0' and <= '9') sb.Append(ch);
+            else if (ch is ' ' or '-' or '\t') continue;
+            else return "";
+        }
+        return sb.Length == 8 ? sb.ToString() : "";
+    }
+
+    /// <summary>Server answer of POST /machines/self/gate-otp/verify → (ok, employee id, message).</summary>
+    internal static (bool Ok, string EmployeeId, string Message) ParseOtpReply(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return (false, "", "");
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return (false, "", "");
+            string Str(string name) =>
+                root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? "").Trim() : "";
+            var ok = root.TryGetProperty("ok", out var o) && o.ValueKind == JsonValueKind.True;
+            var emp = Str("employeeId");
+            return ok && emp.Length > 0 ? (true, emp, "") : (false, "", Str("message"));
+        }
+        catch (JsonException)
+        {
+            return (false, "", "");
+        }
+    }
+
+    /// <summary>
+    /// The gate screen sent a user name + one-time password. The SERVER decides (the password is
+    /// created on the web, works once, ends after 5 wrong tries); on yes the employee's profile
+    /// opens through the same checks as a recognised face (shift, PC in use).
+    /// </summary>
+    internal static async Task<object> OpenProfileWithPasswordAsync(
+        string user, string password, int callerSession, DlpConfig cfg, ILogger log, CancellationToken ct)
+    {
+        if (!Enabled) return new { ok = false, error = "face_gate_off", message = "Face Gate is off for this PC." };
+        user = (user ?? "").Trim();
+        var code = NormalizeOtp(password);
+        if (user.Length == 0 || user.Length > 100 || code.Length == 0)
+            return new { ok = false, error = "refused", message = "Type your user name and the 8-digit one-time password." };
+
+        // One attempt at a time, never faster than one every few seconds (no guessing by script).
+        await OtpGate.WaitAsync(ct);
+        try
+        {
+            var wait = _otpNextTry - DateTimeOffset.UtcNow;
+            if (wait > TimeSpan.Zero) await Task.Delay(wait, ct);
+            _otpNextTry = DateTimeOffset.UtcNow + OtpMinGap;
+
+            if (MachineAccountWorker.CurrentMachineAuth(cfg) is not { } auth)
+                return new { ok = false, error = "not_registered", message = "This PC is not connected to the server yet. Try again in a minute." };
+
+            string body;
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/gate-otp/verify");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Machine", auth.Token);
+                req.Content = System.Net.Http.Json.JsonContent.Create(new { user, code });
+                using var resp = await OtpHttp.SendAsync(req, ct);
+                if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return new { ok = false, error = "server_too_old", message = "The server does not support one-time passwords yet." };
+                if (!resp.IsSuccessStatusCode)
+                    return new { ok = false, error = "server_error", message = "The server could not check the password. Try again." };
+                body = await resp.Content.ReadAsStringAsync(ct);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+            {
+                log.LogWarning("Face Gate: one-time password could not be checked — server not reachable ({Error})", ex.Message);
+                return new { ok = false, error = "offline", message = "This PC cannot reach the server, so a one-time password cannot be checked." };
+            }
+
+            var (ok, employeeId, message) = ParseOtpReply(body);
+            if (!ok)
+            {
+                log.LogWarning("Face Gate: one-time password refused for user name '{User}'", user);
+                return new { ok = false, error = "refused", message = message.Length > 0 ? message : OtpRefusedMessage };
+            }
+            log.LogWarning("Face Gate: one-time password accepted for {Employee}", employeeId);
+            return OpenProfile(employeeId, callerSession, log);
+        }
+        finally
+        {
+            OtpGate.Release();
+        }
+    }
+
     /// <summary>True when the pipe caller is the gate account (only it may open profiles).</summary>
     internal static bool IsGateSid(string? sid) => sid != null && string.Equals(sid, GateSid(), StringComparison.OrdinalIgnoreCase);
 

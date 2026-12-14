@@ -426,6 +426,7 @@ func Setup(
 		dlp.PATCH("/lockdown/apps/:id", dlpHandler.UpdateAllowApp)
 		dlp.DELETE("/lockdown/apps/:id", dlpHandler.DeleteAllowApp)
 		dlp.GET("/alerts", dlpHandler.ListAlerts)
+		dlp.GET("/alerts/by-pc", dlpHandler.AlertsByPC) // per system, then per employee
 		dlp.GET("/alerts/:id/history", dlpHandler.ListAlertHistory)
 		dlp.PATCH("/alerts/:id", dlpHandler.UpdateAlert)
 		webBlocker := protected.Group("/web-blocker")

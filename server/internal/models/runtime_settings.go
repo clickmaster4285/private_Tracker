@@ -38,7 +38,11 @@ type OrgRuntimeSettings struct {
 	// Alert when a fixed disk is removed / added / changed (migration 121). Default on.
 	DiskChangeAlerts bool `json:"diskChangeAlerts"`
 	// Speaker siren for unusual activity while the PC is offline from the server (migration 121). Default on.
-	OfflineTamperSiren bool      `json:"offlineTamperSiren"`
+	OfflineTamperSiren bool `json:"offlineTamperSiren"`
+	// Alert when a PC connects / tries to connect to Wi-Fi (migration 123). Default on.
+	WifiAlerts bool `json:"wifiAlerts"`
+	// Switch the PCs' Wi-Fi adapters off (migration 123). Default off.
+	WifiBlock bool `json:"wifiBlock"`
 	UpdatedAt          time.Time `json:"updatedAt"`
 	UpdatedBy          *string   `json:"updatedBy,omitempty"`
 }
@@ -74,12 +78,16 @@ type ClientFlagsWire struct {
 	// nil = published before migration 121: omitted, the PC uses its default (on).
 	DiskChangeAlerts   *bool `json:"diskChangeAlerts,omitempty"`
 	OfflineTamperSiren *bool `json:"offlineTamperSiren,omitempty"`
+	// nil = published before migration 123: omitted, the PC uses its default (alerts on, block off).
+	WifiAlerts *bool `json:"wifiAlerts,omitempty"`
+	WifiBlock  *bool `json:"wifiBlock,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	port := s.PortBlock
 	watch, earbuds, clock, capture := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync, s.ScreenCaptureBlock
 	disk, siren := s.DiskChangeAlerts, s.OfflineTamperSiren
+	wifiAlerts, wifiBlock := s.WifiAlerts, s.WifiBlock
 	return ClientFlagsWire{
 		UsbBlock:           s.UsbBlock,
 		FileTransferBlock:  s.DownloadBlock || s.UploadBlock,
@@ -105,5 +113,7 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		ScreenCaptureBlock: &capture,
 		DiskChangeAlerts:   &disk,
 		OfflineTamperSiren: &siren,
+		WifiAlerts:         &wifiAlerts,
+		WifiBlock:          &wifiBlock,
 	}
 }

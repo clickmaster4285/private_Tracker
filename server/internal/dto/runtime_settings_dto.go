@@ -35,4 +35,6 @@ type UpdateRuntimeSettingsRequest struct {
 	ScreenCaptureBlock *bool `json:"screenCaptureBlock"`
 	DiskChangeAlerts   *bool `json:"diskChangeAlerts"`
 	OfflineTamperSiren *bool `json:"offlineTamperSiren"`
+	WifiAlerts         *bool `json:"wifiAlerts"`
+	WifiBlock          *bool `json:"wifiBlock"`
 }

@@ -49,11 +49,19 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   tracking_started: 'Restrictions re-added',
   // Fixed disk / offline tamper (migration 121)
   disk_added: 'Disk / volume added',
+  wifi_connected: 'Connected to Wi-Fi',
+  wifi_connect_attempt: 'Tried to connect to Wi-Fi',
+  wifi_blocked: 'Wi-Fi switched on while blocked',
+  wifi_block_skipped: 'Wi-Fi not blocked (no network cable)',
   disk_removed: 'Disk / volume removed',
   disk_changed: 'Disk / volume changed',
   power_button: 'Power button / shutdown',
   power_suspend: 'Sleep / hibernate',
   machine_disconnected: 'PC disconnected from server',
+  // Face Gate one-time password (migration 122)
+  gate_otp_issued: 'One-time password created (admin)',
+  gate_otp_used: 'Signed in with one-time password',
+  gate_otp_locked: 'One-time password: too many wrong tries',
 };
 
 /** What the client actually did when it raised the alert. */

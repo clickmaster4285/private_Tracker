@@ -104,6 +104,8 @@ internal static class ClientFlagsStore
         public bool? ScreenCaptureBlock { get; set; }
         public bool? DiskChangeAlerts { get; set; }
         public bool? OfflineTamperSiren { get; set; }
+        public bool? WifiAlerts { get; set; }
+        public bool? WifiBlock { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -130,6 +132,8 @@ internal static class ClientFlagsStore
             ScreenCaptureBlock = f.ScreenCaptureBlock,
             DiskChangeAlerts = f.DiskChangeAlerts,
             OfflineTamperSiren = f.OfflineTamperSiren,
+            WifiAlerts = f.WifiAlerts,
+            WifiBlock = f.WifiBlock,
         };
 
         public ClientFlags ToFlags() => new()
@@ -157,6 +161,8 @@ internal static class ClientFlagsStore
             ScreenCaptureBlock = ScreenCaptureBlock,
             DiskChangeAlerts = DiskChangeAlerts,
             OfflineTamperSiren = OfflineTamperSiren,
+            WifiAlerts = WifiAlerts,
+            WifiBlock = WifiBlock,
         };
     }
 }

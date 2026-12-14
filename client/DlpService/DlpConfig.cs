@@ -273,8 +273,11 @@ public sealed class DlpConfig
         var envUrl = ServerUrlNormalizer.Normalize(
             Environment.GetEnvironmentVariable("ALPHA_SERVER_URL"));
         var envTok = Environment.GetEnvironmentVariable("ALPHA_DEVICE_TOKEN") ?? "";
-        if (!string.IsNullOrWhiteSpace(envUrl) &&
-            (string.IsNullOrWhiteSpace(ServerUrl) || ServerUrlNormalizer.NeedsRewrite(ServerUrl)))
+        // service.env (ALPHA_SERVER_URL) is rewritten by the installer on every install / update,
+        // so it carries the server's CURRENT address. It wins over device.auth, which the tracker
+        // app wrote earlier and may still hold an old address after the server moved (e.g.
+        // 192.168.50.253 -> 10.60.30.40): otherwise the PC keeps calling a server that is gone.
+        if (!string.IsNullOrWhiteSpace(envUrl))
             ServerUrl = envUrl;
         if (string.IsNullOrWhiteSpace(DeviceToken) && !string.IsNullOrWhiteSpace(envTok))
             DeviceToken = envTok;

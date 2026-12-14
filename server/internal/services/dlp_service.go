@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -1237,6 +1238,77 @@ func (s *DlpService) ListAlerts(ctx context.Context, f repository.DlpAlertListFi
 		Open: open, Investigating: inv, Resolved: res,
 		FalsePositive: fp, Types: types,
 	}, nil
+}
+
+// alertsByPcMaxRows caps the (system, employee) pairs one request reads.
+const alertsByPcMaxRows = 2000
+
+// AlertsByPC: alerts per system and, inside each system, per employee (same filters as the list).
+func (s *DlpService) AlertsByPC(ctx context.Context, f repository.DlpAlertListFilter) (*dto.AlertsByPcResponse, error) {
+	rows, err := s.repo.AlertsByPC(ctx, f, alertsByPcMaxRows)
+	if err != nil {
+		return nil, err
+	}
+	resp := GroupAlertsByPC(rows)
+	resp.Truncated = len(rows) >= alertsByPcMaxRows
+	return resp, nil
+}
+
+// GroupAlertsByPC folds (system, employee) counts into systems. Systems: most alerts first, then
+// the newest alert, then the name. Employees inside a system: the same order.
+func GroupAlertsByPC(rows []repository.AlertPcUserCount) *dto.AlertsByPcResponse {
+	byPC := map[string]*dto.AlertPcGroup{}
+	order := []string{}
+	total := 0
+	for _, r := range rows {
+		key := strings.ToLower(r.PC)
+		g := byPC[key]
+		if g == nil {
+			g = &dto.AlertPcGroup{PC: r.PC, Users: []dto.AlertUserGroup{}}
+			byPC[key] = g
+			order = append(order, key)
+		}
+		g.Total += r.Total
+		g.Open += r.Open
+		g.Critical += r.Critical
+		g.High += r.High
+		g.Medium += r.Medium
+		g.Low += r.Low
+		if r.LastAt.After(g.LastAt) {
+			g.LastAt = r.LastAt
+		}
+		g.Users = append(g.Users, dto.AlertUserGroup{
+			EmployeeID: r.EmployeeID, EmployeeName: r.EmployeeName, Total: r.Total, Open: r.Open,
+			Critical: r.Critical, High: r.High, Medium: r.Medium, Low: r.Low, LastAt: r.LastAt,
+		})
+		total += r.Total
+	}
+	systems := make([]dto.AlertPcGroup, 0, len(order))
+	for _, k := range order {
+		g := byPC[k]
+		sort.SliceStable(g.Users, func(i, j int) bool {
+			a, b := g.Users[i], g.Users[j]
+			if a.Total != b.Total {
+				return a.Total > b.Total
+			}
+			if !a.LastAt.Equal(b.LastAt) {
+				return a.LastAt.After(b.LastAt)
+			}
+			return a.EmployeeID < b.EmployeeID
+		})
+		systems = append(systems, *g)
+	}
+	sort.SliceStable(systems, func(i, j int) bool {
+		a, b := systems[i], systems[j]
+		if a.Total != b.Total {
+			return a.Total > b.Total
+		}
+		if !a.LastAt.Equal(b.LastAt) {
+			return a.LastAt.After(b.LastAt)
+		}
+		return strings.ToLower(a.PC) < strings.ToLower(b.PC)
+	})
+	return &dto.AlertsByPcResponse{Systems: systems, Total: total}
 }
 
 func (s *DlpService) UpdateAlert(ctx context.Context, id string, req dto.UpdateDlpAlertRequest, changedByUserID string) (*models.DlpAlert, error) {

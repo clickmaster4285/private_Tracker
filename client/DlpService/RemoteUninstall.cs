@@ -142,6 +142,7 @@ internal static class RemoteUninstall
         Step("web_block", () => { var r = DomainBlockEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("usb", () => { var r = UsbStorEnforcer.Apply(block: false); return $"changed={r.Changed} {r.Detail}"; });
         Step("ports", () => { var r = PortDeviceEnforcer.Clear(); return r.ToString(); });
+        Step("wifi", WifiGuard.Clear);
         Step("delete_block", () => { var r = DeleteBlockAclEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("file_transfer", () => { var r = FileTransferEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("startup_apps", () => { var r = StartupAppEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });

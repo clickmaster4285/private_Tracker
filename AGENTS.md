@@ -3,6 +3,71 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-14: **Wi-Fi: alert on every connection + "Block Wi-Fi", both in Runtime Policies (server +
+>   web + DlpService).** Migration **123**: `org_runtime_settings.wifi_alerts` (default TRUE) /
+>   `wifi_block` (default FALSE) + nullable snapshot columns (NULL = PC default: alerts on, block
+>   off). clientFlags `wifiAlerts` / `wifiBlock`, both depend on `dlpEnabled`; web
+>   `/settings/tracking` "Alert when someone connects to Wi-Fi" and "Block Wi-Fi". **DlpService
+>   `WifiGuardWorker` (every 3 s):** alerts from Windows' own log
+>   `Microsoft-Windows-WLAN-AutoConfig/Operational` — 8001 → `wifi_connected`, 8002 →
+>   `wifi_connect_attempt` (network name, adapter, how; same network at most once a minute; only
+>   events after service start). Block: every PHYSICAL Wi-Fi adapter (network class `*IfType` = 71 and
+>   `Characteristics` & 0x4 — no adapter / vendor names) is disabled with `CfgMgrDevices`; ids kept in
+>   `dlp\wifi_blocked.json`; switched on again by someone → off again + `wifi_blocked` (high). Only
+>   our adapters are enabled again when the block ends (switch off, administrator at the screen,
+>   restrictions removed, `RemoteUninstall.ClearPolicies` step `wifi`). **Safety:** a PC with no wired
+>   network that is up and has a gateway keeps its Wi-Fi and raises `wifi_block_skipped` once (it
+>   would lose the server for good). Not covered: USB phone tethering (shows as Ethernet — use Port
+>   Control), a phone hotspot is seen only as a Wi-Fi network name. Verified: Go build / vet / tests,
+>   migration 123 twice on the real DB (rolled back), DlpService 0/0, `WifiGuardTests` (15), `npx tsc
+>   --noEmit`. The dev PC has no Wi-Fi card: NOT yet run on a PC with Wi-Fi. Restart API (**123**);
+>   rebuild Windows Setup.
+>
+> - 2026-12-14: **All Alerts — "By system" view: alerts per PC, and per user inside each PC (server +
+>   web).** `/alerts` opens on **By system** (URL `group=pc`, the default): one card per PC (total,
+>   open, counts per level, last alert), inside it one row per employee ("Nobody signed in" for alerts
+>   with no employee). A click on a user / "View all" opens the flat list for that PC (+ user) —
+>   URL `pc=` / `emp=` (`(none)` = no PC / nobody signed in), shown as removable chips; **All alerts**
+>   (`group=list`) is the old flat list; a `?open=<id>` link still opens the list. Search, type, level
+>   and date filters apply to both views. New JWT `GET /dlp/alerts/by-pc` (same filters as the list;
+>   one grouped query, at most 2000 (PC, employee) pairs, `truncated` flag); `GET /dlp/alerts` gains
+>   `pc`, `noPc=1`, `noEmployee=1`. A system = the PC NAME (registration id and tracker device id of
+>   one PC resolve to the same name), else the raw machine id. **Fix:** the list's `employeeId`
+>   filter also returned every alert with an empty employee (`COALESCE(…, '')`); an id that matches
+>   nobody now matches nothing. Verified: Go tests + real DB (every system / user count equals the
+>   list filtered the same way, 5 filter sets), `npx tsc --noEmit`. Not opened in a browser. Restart
+>   API; redeploy web.
+>
+> - 2026-12-14: **One-time password sign-in at the Face Gate + User Logs page + disk swap while the PC
+>   is off (server + web + DlpService + client).** **One-time password (migration 122
+>   `machine_gate_otps`):** for an employee who cannot sign in by face. Web PC page → employee row →
+>   **One-time password** (5 / 10 / 30 / 60 min) → JWT, company admin only,
+>   `POST /machines/:id/assignments/:employeeId/gate-otp` → 8 digits shown ONCE (only
+>   SHA-256 of `<machine uuid>|<code>` is stored; a new one ends the earlier one; 409 when Face Gate is
+>   off or the Windows account is not ready). On the gate screen **F2** opens a user name + password
+>   dialog → pipe `GatePassword` (gate account only) → service
+>   `FaceGate.OpenProfileWithPasswordAsync` → machine-token `POST /machines/self/gate-otp/verify`
+>   `{user, code}` (user = Windows user name or employee id) → on yes the SAME `OpenProfile` as a face
+>   match (shift / PC-in-use refusals unchanged). Works once; 5 wrong tries end it; one refusal text
+>   for unknown user / wrong / ended; the service allows one try per 3 s. Needs the server (offline →
+>   plain message). Alerts `gate_otp_issued` (audit), `gate_otp_used` (medium, open),
+>   `gate_otp_locked` (high). **User Logs:** JWT + RBAC `logs`
+>   `GET /user-logs?employeeId=&from=&to=&kinds=&q=&cursor=&limit=` merges, newest first, one
+>   employee's `session_events`, `app_sessions`, `app_items` (web pages / downloads, files / folders),
+>   `dlp_alerts` and `face_verify_events`; each source is read through its own
+>   (employee_id, time) index with the limit inside the branch; cursor = (time, kind, id). Web
+>   `/logs/user` (Logs → User Logs): employee picker, kind chips, Today / 7 / 30 days / all, search,
+>   infinite scroll, all in the URL. No migration. **Disk alerts:** `FixedDriveAlertWorker` keeps the
+>   drive list in `dlp\fixed_drives.json` and compares it 45 s after service start, so a disk removed /
+>   swapped / added while the PC was switched off raises `disk_removed` / `disk_changed` /
+>   `disk_added` ("while the PC was switched off…"); a drive letter that is present but not readable
+>   (BitLocker-locked, still mounting) is no longer a removal. Verified: `go build` / `go vet` /
+>   `go test ./internal/...`; migration 122 + every OTP statement on the real DB in a rolled-back
+>   transaction; `/user-logs` called in-process on real data (3 pages = one read, 400s, filters);
+>   DlpService 0/0, client 0 errors, 31 new client tests pass (4 older failures unchanged: wallpaper
+>   fallback ×3, AV bare-name ×1); `npx tsc --noEmit`. NOT yet run on a real PC (F2 dialog, profile
+>   opening, disk check at start). Restart API (**122**); rebuild Windows Setup.
+>
 > - 2026-12-11: **PC Backup fixed — whole PC incl. Windows, every internal drive (server + web + DlpService).**
 >   Real runs on DESKTOP-FLOC7HB (0.0.48, 25 GB, 2 snapshots) showed: (1) the default skip list held
 >   `C:\Windows`, so Windows itself was never backed up — migration **114** removes it and skips only
