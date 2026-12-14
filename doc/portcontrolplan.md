@@ -45,7 +45,7 @@ Fields: `instance_id` (stable PnP id), `category` (1/2/3), `pnp_class`, `class_g
 
 ## 2. Client — scan (`client/Services/PortDeviceCollector.cs`, new)
 
-Windows enumeration (proven live — see `portctl.ps1`):
+Windows enumeration (proven live — see `ops/port-control/portctl.ps1`):
 - `Get-PnpDevice -PresentOnly` → full device tree (class, instance id, status, present)
 - `MSFT_PhysicalDisk.BusType` → NVMe/SATA/USB per disk; `Get-Disk` IsBoot/IsSystem → protect flag
 - `Win32_USBController` + `Win32_USBControllerDevice` → USB topology / per-port occupancy
@@ -110,7 +110,7 @@ installer; reported in Health) — mirrors the four existing switches.
 
 ## 7. Phases (testable increments)
 
-- **P0 (now)** — `portctl.ps1` standalone harness: scan + block + unblock + status on a real PC
+- **P0 (now)** — `ops/port-control/portctl.ps1` standalone harness: scan + block + unblock + status on a real PC
   (proves the mechanism before product wiring).
 - **P1** — Client collector + migration 065 + `hardware-ports/sync` + `/device-specs/ports`
   read-only inventory. (See real ports in the dashboard.)

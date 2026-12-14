@@ -12,3 +12,10 @@
 
 # Local database backups (contain personal and biometric data — never commit)
 db_backups/
+
+# Scratch files and build output — never commit
+/tmp-*
+/request.txt
+/ops/tmp-*
+/ops/**/bin/
+/ops/**/obj/
