@@ -44,7 +44,7 @@ func NewCIISEmployeeSync(pool *pgxpool.Pool, cfg config.CIISSyncConfig, faces Fa
 	return &CIISEmployeeSync{
 		cfg:     cfg,
 		repo:    repository.NewCIISSyncRepo(pool),
-		client:  &http.Client{Timeout: 30 * time.Second},
+		client:  newCIISHTTPClient(cfg.CertSHA256),
 		trigger: make(chan struct{}, 1),
 		faces:   faces,
 		subs:    make(map[chan struct{}]struct{}),

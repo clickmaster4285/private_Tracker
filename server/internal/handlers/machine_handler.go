@@ -171,6 +171,10 @@ type machineView struct {
 	FaceGate      bool                    `json:"faceGate"`
 	AwayLockSec   int                     `json:"awayLockSec"`
 	WebcamAlways  bool                    `json:"webcamAlwaysOn"`
+	// Where the PC stands (typed on the web): shown in alerts instead of the computer name.
+	Seat  string `json:"seat"`
+	Room  string `json:"room"`
+	Floor string `json:"floor"`
 	AdminAccount  string                  `json:"adminAccount"`
 	AdminProtect  bool                    `json:"adminProtect"`
 	AdminStatus   string                  `json:"adminStatus"`
@@ -391,7 +395,7 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 	}
 
 	// Push to open web pages when this sync changed something or the PC came back online.
-	cameBack := !prevSeen.IsZero() && time.Since(prevSeen) > machineDisconnectAfter
+	cameBack := !prevSeen.IsZero() && time.Since(prevSeen) > machineSuspectAfter
 	if cameBack {
 		h.resolveDisconnectAlerts(ctx, mid)
 	}
@@ -740,7 +744,7 @@ func (h *MachineHandler) List(c echo.Context) error {
 		SELECT id, machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
 		       client_version, status, registered_at, last_seen_at,
 		       hardware, local_accounts, admin_account, admin_protect, admin_status, pc_status, face_gate,
-		       away_lock_sec, webcam_always_on
+		       away_lock_sec, webcam_always_on, seat, room, floor
 		FROM machines ORDER BY lower(hostname), registered_at`)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
@@ -754,7 +758,7 @@ func (h *MachineHandler) List(c echo.Context) error {
 		if err := rows.Scan(&m.ID, &m.MachineID, &m.Hostname, &ips, &m.MacAddress, &m.OsName,
 			&m.OsVersion, &m.ClientVersion, &m.Status, &m.RegisteredAt, &m.LastSeenAt,
 			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus, &pcs, &m.FaceGate,
-			&m.AwayLockSec, &m.WebcamAlways); err != nil {
+			&m.AwayLockSec, &m.WebcamAlways, &m.Seat, &m.Room, &m.Floor); err != nil {
 			rows.Close()
 			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
 		}

@@ -92,8 +92,11 @@ internal static class ServiceGuardTask
         sb.AppendLine("function Authorized { if (-not (Test-Path -LiteralPath $teardown)) { return $false }; try { $o = (Get-Acl -LiteralPath $teardown).GetOwner([System.Security.Principal.SecurityIdentifier]).Value; return ($o -eq 'S-1-5-18' -or $o -eq 'S-1-5-32-544') } catch { return $false } }");
         sb.AppendLine("if (Authorized) { exit 0 }");
         sb.AppendLine("if (-not (Test-Path -LiteralPath $exe)) { exit 0 }");
-        sb.AppendLine("if ((Test-Path -LiteralPath $inProgress) -and (((Get-Date) - (Get-Item -LiteralPath $inProgress).LastWriteTime).TotalMinutes -lt 30)) { exit 0 }");
-        sb.AppendLine("function Busy { [bool](Get-Process -Name $setupPattern, 'unins*' -ErrorAction SilentlyContinue) }");
+        // An update counts as running only while its installer or apply script really runs: a helper that
+        // died half-way (service stopped, flag left behind) used to keep the service down for 30 min.
+        sb.AppendLine("function Busy { [bool](Get-Process -Name $setupPattern, 'unins*' -ErrorAction SilentlyContinue) -or [bool](Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*aat_update_apply*' }) }");
+        sb.AppendLine("$flagAge = if (Test-Path -LiteralPath $inProgress) { ((Get-Date) - (Get-Item -LiteralPath $inProgress).LastWriteTime).TotalMinutes } else { 999 }");
+        sb.AppendLine("if ($flagAge -lt 3) { exit 0 }");
         sb.AppendLine("if (Busy) { exit 0 }");
         sb.AppendLine("function State { $q = & sc.exe query $svc 2>$null | Out-String; if ($q -match '1060' -or $q -match 'does not exist') { 'MISSING' } elseif ($q -match 'RUNNING') { 'RUNNING' } elseif ($q -match 'PENDING') { 'PENDING' } else { 'STOPPED' } }");
         sb.AppendLine("$s = State");

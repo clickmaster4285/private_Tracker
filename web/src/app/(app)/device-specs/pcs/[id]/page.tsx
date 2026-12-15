@@ -19,6 +19,7 @@ import {
   OnlineBadge,
   OverviewSection,
   PcSettingsSection,
+  PcPlaceSection,
   PcStatusSection,
   RuleSetSection,
   errMsg,
@@ -217,6 +218,7 @@ export default function PcDetailPage() {
         </div>
         <div className="space-y-6">
           <FaceGateSection machine={m} onChanged={() => load(true)} />
+          <PcPlaceSection machine={m} onChanged={() => load(true)} />
           <PcSettingsSection machine={m} onChanged={() => load(true)} />
           <OverviewSection machine={m} />
           <AdminSection machine={m} onChanged={() => load(true)} />

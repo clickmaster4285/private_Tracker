@@ -611,7 +611,34 @@ internal static class FaceGate
                 }
             }
         }
+        AllowGateCamera(root);
         return changed;
+    }
+
+    private const string WebcamConsentKey =
+        @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+
+    /// <summary>
+    /// Camera for the gate screen. The gate account's shell is client.exe (no Explorer), and on
+    /// current Windows 11 builds a desktop app's first camera use asks the user for permission,
+    /// a prompt Explorer shows. Without Explorer the prompt never appears, Windows refuses the
+    /// camera and the gate loops on "The camera stopped (Could not open webcam.)". So camera
+    /// access for desktop apps is set to Allow for the whole PC and inside the gate account.
+    /// Does not count as a profile change (no gate sign-out): the gate re-opens the camera itself.
+    /// </summary>
+    private static void AllowGateCamera(RegistryKey userRoot)
+    {
+        static void Allow(RegistryKey baseKey)
+        {
+            using var cam = baseKey.CreateSubKey(WebcamConsentKey, writable: true);
+            if (!string.Equals(cam.GetValue("Value") as string, "Allow", StringComparison.OrdinalIgnoreCase))
+                cam.SetValue("Value", "Allow", RegistryValueKind.String);
+            using var np = cam.CreateSubKey("NonPackaged", writable: true);
+            if (!string.Equals(np.GetValue("Value") as string, "Allow", StringComparison.OrdinalIgnoreCase))
+                np.SetValue("Value", "Allow", RegistryValueKind.String);
+        }
+        try { Allow(userRoot); } catch { /* best effort: retried on the next tick */ }
+        try { Allow(Registry.LocalMachine); } catch { /* best effort */ }
     }
 
     private static bool GateAppRunning(int session)

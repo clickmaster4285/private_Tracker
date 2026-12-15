@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Camera, KeyRound, Layers, ScanFace, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
+import { Camera, KeyRound, Layers, MapPin, ScanFace, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -550,6 +550,63 @@ export function RuleSetSection({ machine: m }: { machine: Machine }) {
 }
 
 // ─── Face Gate ────────────────────────────────────────────────────────────────
+
+/** Seat / room / floor: how a guard knows the PC. Used in alerts instead of the computer name. */
+export function PcPlaceSection({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
+  const [seat, setSeat] = useState(m.seat ?? '');
+  const [room, setRoom] = useState(m.room ?? '');
+  const [floor, setFloor] = useState(m.floor ?? '');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (busy) return;
+    setSeat(m.seat ?? '');
+    setRoom(m.room ?? '');
+    setFloor(m.floor ?? '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [m.seat, m.room, m.floor]);
+
+  const changed = seat.trim() !== (m.seat ?? '') || room.trim() !== (m.room ?? '') || floor.trim() !== (m.floor ?? '');
+
+  async function save() {
+    setBusy(true);
+    try {
+      await machinesApi.setSettings(m.id, { seat: seat.trim(), room: room.trim(), floor: floor.trim() });
+      toast.success('Seat saved');
+      onChanged();
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Section title="Seat" icon={<MapPin className="h-4 w-4" />}>
+      <p className="mb-3 text-xs text-muted-foreground">
+        Where this PC stands. Alerts then say &quot;Seat 12, Room 702, Floor 7&quot; with the officer&apos;s name instead of
+        only the computer name, and PCs of one room that drop together are reported as one alert.
+      </p>
+      <div className="flex flex-wrap items-end gap-3">
+        {(
+          [
+            ['Seat', seat, setSeat, 'e.g. 12'],
+            ['Room', room, setRoom, 'e.g. 702'],
+            ['Floor', floor, setFloor, 'e.g. 7'],
+          ] as const
+        ).map(([label, value, set, hint]) => (
+          <label key={label} className="text-sm">
+            <span className="mb-1 block text-xs text-muted-foreground">{label}</span>
+            <Input value={value} maxLength={40} placeholder={hint} onChange={(e) => set(e.target.value)} className="w-32" />
+          </label>
+        ))}
+        <Button onClick={save} disabled={busy || !changed}>
+          Save
+        </Button>
+      </div>
+    </Section>
+  );
+}
 
 export function PcSettingsSection({ machine: m, onChanged }: { machine: Machine; onChanged: () => void }) {
   const [seconds, setSeconds] = useState(String(m.awayLockSec ?? 0));

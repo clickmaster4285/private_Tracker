@@ -278,7 +278,7 @@ func main() {
 	if err := os.MkdirAll(screenGuardService.MediaDir(), 0o755); err != nil {
 		log.Printf("[server] WARNING: could not create screen guard dir %s: %v", screenGuardService.MediaDir(), err)
 	}
-	if models := screenGuardService.Models(); len(models) < 6 {
+	if models := screenGuardService.Models(); len(models) < len(services.ScreenGuardModelNames) {
 		log.Printf("[server] WARNING: screen guard models incomplete in %s (%d found) — PCs cannot start ScreenGuard until they are there", cfg.ScreenGuard.ModelsDir, len(models))
 	} else {
 		log.Printf("[server] screen guard: %d models in %s, snapshots in %s", len(models), cfg.ScreenGuard.ModelsDir, screenGuardService.MediaDir())
@@ -486,10 +486,13 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	// Face Gate one-time password (F2 on the gate screen): checked here, works once (migration 122).
 	machineSelf.POST("/gate-otp/verify", machineHandler.VerifyGateOtp)
+	machineSelf.POST("/heartbeat", machineHandler.Heartbeat) // every 15 s: "this PC is alive"
+	machineSelf.POST("/goodbye", machineHandler.Goodbye)     // last message before a clean stop
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
 	machineSelf.POST("/dlp/policy/ack", machineHandler.DlpPolicyAck)
-	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled) // admin removed it via Control Panel
-	machineSelf.POST("/alerts", machineHandler.SecurityAlert)         // camera off, phone at the screen, …
+	machineSelf.POST("/uninstalled", machineHandler.LocalUninstalled)  // admin removed it via Control Panel
+	machineSelf.POST("/diagnostics", machineHandler.UploadDiagnostics) // migration 122: collect_diagnostics report
+	machineSelf.POST("/alerts", machineHandler.SecurityAlert)          // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).
 	alertFeed := handlers.NewAlertFeedHandler(pool, accessChecker)
@@ -524,7 +527,7 @@ func main() {
 	// Background loop: a removal with an end time comes back on by itself (one SQL statement / 60 s).
 	machineHandler.StartTrackingStopSweep(sweepCtx, time.Minute)
 	// Background loop: PC last_seen_at went quiet → open machine_disconnected on All Alerts.
-	machineHandler.StartDisconnectAlertSweep(sweepCtx, 30*time.Second)
+	machineHandler.StartDisconnectAlertSweep(sweepCtx, 10*time.Second)
 
 	// One desktop wallpaper for every PC (Settings → Runtime Policies; migration 104). The web
 	// uploads it (RBAC settings/tracking); PCs get {active, sha256, …} in /machines/self/sync and
@@ -606,6 +609,16 @@ func main() {
 	machineSelf.GET("/driver-plan", osDeployHandler.MachineDriverPlan) // tracker 0.0.50+: install drivers on running PCs
 	machineSelf.POST("/driver-report", osDeployHandler.MachineDriverReport)
 	osDeployHandler.Start(sweepCtx)
+
+	// Network Deploy: scan a subnet for PCs, report tracker install status from our own
+	// machines table, and hand back a per-PC install/update command. No server push.
+	netDeployHandler := handlers.NewNetDeployHandler(
+		pool, releaseService, accessChecker,
+		cfg.Server.InstancePublicURL,
+	)
+	netDeployAdmin := e.Group("/api/v1/net-deploy", appMiddleware.JWTAuth(authService))
+	netDeployAdmin.POST("/scan", netDeployHandler.Scan)
+	netDeployAdmin.GET("/install-command", netDeployHandler.InstallCommand)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

@@ -242,6 +242,11 @@ const navSections: NavSection[] = [
             path: "/os-deployment/product-keys",
             module: "os-deployment",
           },
+          {
+            label: "Network Deploy",
+            path: "/net-deploy",
+            module: "os-deployment",
+          },
           // {
           //   label: "Permissions",
           //   path: "/device-specs/permissions",

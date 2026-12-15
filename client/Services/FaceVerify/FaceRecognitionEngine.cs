@@ -90,6 +90,37 @@ public sealed class FaceRecognitionEngine : IDisposable
     public bool IgnoreDistance { get; set; }
 
     /// <summary>
+    /// Face gate liveness: a match also needs a real head turn, left AND right, within the last
+    /// <see cref="YawWindowMs"/>. Measured as where the nose sits between the eyes: a real 3-D head
+    /// moves the nose sideways when it turns; a photo or phone screen is flat, so however it is
+    /// tilted or moved the nose stays at the same place between the eyes. Off = the old motion check.
+    /// </summary>
+    public bool RequireHeadTurn { get; set; }
+
+    /// <summary>Nose offset / eye distance needed on each side (about 12-15 degrees of head turn).</summary>
+    private const double YawSide = 0.12;
+    private const long YawWindowMs = 12000;
+    private readonly List<(long T, double R)> _yawWin = new();
+
+    private void TrackYaw(ScrfdFace f)
+    {
+        var eye = Math.Abs(f.Re.X - f.Le.X);
+        if (eye < 8) return;
+        var r = (f.Nt.X - (f.Le.X + f.Re.X) / 2.0) / eye;
+        var now = Environment.TickCount64;
+        _yawWin.Add((now, r));
+        _yawWin.RemoveAll(x => now - x.T > YawWindowMs);
+    }
+
+    private bool HeadTurnSeen()
+    {
+        if (_yawWin.Count < 2) return false;
+        double min = double.MaxValue, max = double.MinValue;
+        foreach (var (_, r) in _yawWin) { if (r < min) min = r; if (r > max) max = r; }
+        return max >= YawSide && min <= -YawSide;
+    }
+
+    /// <summary>
     /// Open the webcam at once without waiting for shared frames: nothing publishes them in this
     /// Windows session (the Face Gate screen). Set before Initialize.
     /// </summary>
@@ -427,16 +458,19 @@ public sealed class FaceRecognitionEngine : IDisposable
             var faces = DetectFaces(frame, dim);
             if (faces.Count < 1)
             {
+                _yawWin.Clear();
                 ResetMatchStreak();
                 return new FaceMatchResult { PreviewBgr = preview, Detail = "no_face", Score = 0 };
             }
             if (faces.Count > 1)
             {
+                _yawWin.Clear();
                 ResetMatchStreak();
                 return new FaceMatchResult { PreviewBgr = preview, Detail = "multiple_faces", Score = 0 };
             }
 
             var best = faces[0];
+            TrackYaw(best);
             var dist = IgnoreDistance ? null : CheckFaceDistance(best, frame.Height);
             if (dist != null)
             {
@@ -569,8 +603,32 @@ public sealed class FaceRecognitionEngine : IDisposable
                 _streakOwner = owner;
 
                 var padOk = _matchStreak < RequiredMatchStreak
-                    || _motionAccum >= MinMotionPx;
+                    || (RequireHeadTurn ? HeadTurnSeen() : _motionAccum >= MinMotionPx);
                 var matched = _matchStreak >= RequiredMatchStreak && padOk;
+                if (RequireHeadTurn && _matchStreak >= RequiredMatchStreak && !padOk)
+                {
+                    // A photo / phone screen cannot turn its head: keep the identity streak and ask
+                    // for a real left-and-right turn before the profile opens.
+                    _matchStreak = RequiredMatchStreak;
+                    if (preview != null)
+                    {
+                        Cv2.Rectangle(preview,
+                            new Rect((int)best.X, (int)best.Y, (int)best.W, (int)best.H),
+                            Scalar.Orange, 2);
+                    }
+                    return new FaceMatchResult
+                    {
+                        Matched = false,
+                        Score = score,
+                        Detail = "turn_head",
+                        PreviewBgr = preview,
+                        FrameAboveThreshold = true,
+                        MatchStreak = _matchStreak,
+                        MatchedEmployeeId = owner,
+                    };
+                }
+                if (matched && RequireHeadTurn)
+                    _yawWin.Clear(); // the next sign-in needs a new turn
                 if (_matchStreak >= RequiredMatchStreak && !padOk)
                 {
                     ResetMatchStreak();

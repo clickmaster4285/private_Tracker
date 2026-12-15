@@ -133,6 +133,10 @@ public sealed class MachineAccountWorker : BackgroundService
 
         try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch { return; }
 
+        // "This PC is alive" every 15 s, on its own loop: the server alerts after 60 s of silence,
+        // and the sync below can be busy (hardware, faces, commands) for longer than that.
+        _ = Task.Run(() => HeartbeatLoopAsync(ct), ct);
+
         while (!ct.IsCancellationRequested)
         {
             var waited = false;
@@ -207,10 +211,91 @@ public sealed class MachineAccountWorker : BackgroundService
     {
         if (OperatingSystem.IsWindows())
         {
+            // First, while the network is still up: tell the server WHY this PC goes quiet.
+            try { SendGoodbye(); } catch { /* best effort */ }
             try { FaceGate.OnShutdown(); } catch { /* best effort */ }
             try { MachineInventory.ForgetLastSignedInUser(); } catch { /* best effort */ }
         }
         return base.StopAsync(cancellationToken);
+    }
+
+    private static readonly TimeSpan HeartbeatEvery = TimeSpan.FromSeconds(15);
+
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        var oldServer = false;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var auth = LoadAuth(_cfg);
+                if (auth != null && !oldServer)
+                {
+                    var client = _httpFactory.CreateClient("dlp");
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/heartbeat");
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(TimeSpan.FromSeconds(8));
+                    using var resp = await client.SendAsync(req, cts.Token);
+                    // An older server has no such route: the ~25 s sync stays the heartbeat.
+                    if (resp.StatusCode == System.Net.HttpStatusCode.NotFound) oldServer = true;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch { /* server not reachable: the next beat tries again */ }
+            try { await Task.Delay(HeartbeatEvery, ct); } catch { return; }
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+    private const int SM_SHUTTINGDOWN = 0x2000;
+
+    /// <summary>
+    /// Pure: why the service stops. "shutdown" = Windows is shutting down / restarting;
+    /// "update" / "uninstall" = our own installer or removal stopped it; "service_stop" = the
+    /// service was stopped while Windows keeps running (the security event).
+    /// </summary>
+    internal static string GoodbyeReason(bool windowsShuttingDown, bool uninstalling, bool updating) =>
+        windowsShuttingDown ? "shutdown" : uninstalling ? "uninstall" : updating ? "update" : "service_stop";
+
+    private void SendGoodbye()
+    {
+        var auth = LoadAuth(_cfg);
+        if (auth == null) return;
+        var uninstalling = RemoteUninstall.Active || TeardownGate.IsTrusted(_cfg.DataDir) || SetupRunning("unins");
+        var updating = UpdatePaths.IsUpdateInProgress() || SetupRunning("-Setup");
+        var reason = GoodbyeReason(GetSystemMetrics(SM_SHUTTINGDOWN) != 0, uninstalling, updating);
+        var client = _httpFactory.CreateClient("dlp");
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{auth.ServerUrl}/api/v1/machines/self/goodbye")
+        {
+            Content = JsonContent.Create(new { reason }),
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+        // Windows gives a stopping service only a few seconds: never wait longer than 3.
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try { using var resp = client.Send(req, cts.Token); } catch { /* network already gone */ }
+        _logger.LogWarning("Service stopping: told the server \"{Reason}\"", reason);
+    }
+
+    /// <summary>Our installer ("…-Setup-x.y.z") or uninstaller ("unins000") is running.</summary>
+    private static bool SetupRunning(string part)
+    {
+        try
+        {
+            foreach (var p in System.Diagnostics.Process.GetProcesses())
+            {
+                using (p)
+                {
+                    var n = p.ProcessName;
+                    if (part == "unins" ? n.StartsWith("unins", StringComparison.OrdinalIgnoreCase)
+                                        : n.Contains(part, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+        }
+        catch { /* cannot list processes: assume not */ }
+        return false;
     }
 
     private void LogOnce(string msg)
@@ -500,6 +585,12 @@ public sealed class MachineAccountWorker : BackgroundService
                         _logger.LogInformation("OS identity applied from the web (name={Name} ip={Ip})",
                             identity.Hostname, identity.StaticIp);
                 }
+            }
+            else if (cmd.Kind == "collect_diagnostics")
+            {
+                // "Collect diagnostics" on the web: read-only checks, uploaded in the background.
+                DiagnosticsCollector.Start(cmd.Id, auth.ServerUrl, auth.Token, _httpFactory, _logger);
+                _logger.LogInformation("Diagnostics requested from the web");
             }
             else
             {

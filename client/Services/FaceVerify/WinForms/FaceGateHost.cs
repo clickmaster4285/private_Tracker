@@ -24,9 +24,54 @@ public static class FaceGateHost
 {
     public static void Run()
     {
+        StartLog();
+        // One gate per session: Windows starts it as the account's shell and the service starts it
+        // when it is missing. Two copies fight over the webcam ("Could not open webcam" loop).
+        using var single = new Mutex(true, @"Local\AlphaAITracker-FaceGate", out var first);
+        if (!first)
+        {
+            Console.Error.WriteLine("[gate] another gate screen already runs in this session, exiting");
+            return;
+        }
+        Console.Error.WriteLine($"[gate] start pid={Environment.ProcessId} session={System.Diagnostics.Process.GetCurrentProcess().SessionId} user={Environment.UserName}");
         WinApplication.EnableVisualStyles();
         WinApplication.SetCompatibleTextRenderingDefault(false);
         WinApplication.Run(new FaceGateForm());
+        Console.Error.WriteLine("[gate] screen closed, process exits");
+    }
+
+    /// <summary>
+    /// The gate has no console: everything it writes to stdout / stderr goes to
+    /// %LOCALAPPDATA%\AlphaAITracker\gate.log of the gate account (timestamped, kept under 1 MB),
+    /// which the remote diagnostics collect.
+    /// </summary>
+    private static void StartLog()
+    {
+        try
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AlphaAITracker");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "gate.log");
+            if (File.Exists(path) && new FileInfo(path).Length > 1_000_000)
+                File.Move(path, path + ".old", overwrite: true);
+            var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+            var w = new GateLogWriter(new StreamWriter(fs) { AutoFlush = true });
+            Console.SetError(w);
+            Console.SetOut(w);
+        }
+        catch { /* no log: the gate still runs */ }
+    }
+
+    private sealed class GateLogWriter(StreamWriter inner) : TextWriter
+    {
+        private readonly object _lock = new();
+        public override System.Text.Encoding Encoding => inner.Encoding;
+        public override void Write(char value) { lock (_lock) inner.Write(value); }
+        public override void Write(string? value) { lock (_lock) inner.Write(value); }
+        public override void WriteLine(string? value)
+        {
+            lock (_lock) inner.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {value}");
+        }
     }
 }
 
@@ -387,7 +432,8 @@ internal sealed class FaceGateForm : Form
         }
         catch (Exception ex)
         {
-            RestartSoon("The camera stopped (" + ex.Message + ") — restarting…", 5000);
+            Console.Error.WriteLine("[gate] camera failure: " + ex);
+            RestartSoon("The camera stopped (" + ex.Message + (ex.InnerException is { } ie ? ": " + ie.Message : "") + ") — restarting…", 5000);
         }
     }
 
@@ -421,7 +467,7 @@ internal sealed class FaceGateForm : Form
 
         // No tracker runs in the gate session, so nobody publishes shared webcam frames here:
         // open the camera at once instead of waiting 4 s for frames that never come.
-        _engine = new FaceRecognitionEngine { DirectCameraOnly = true };
+        _engine = new FaceRecognitionEngine { DirectCameraOnly = true, RequireHeadTurn = true };
         // Real enrolments (CIIS photos vs this webcam) score 0.6–0.8 for the right person and
         // ~0.1–0.3 for someone else, so 0.8 almost never let anyone in. The gate only picks
         // between the employees of THIS PC, needs a clear lead over the next one, several frames
@@ -498,6 +544,7 @@ internal sealed class FaceGateForm : Form
         "low_quality" => "Face the camera directly, in good light.",
         "failed" => r.Score > 0.3 ? "Almost — face the camera directly, in good light." : "Face not recognised.",
         "pad_static" => "Please move your head slightly.",
+        "turn_head" => "Slowly turn your head left, then right.",
         "spacing" => "Hold still…",
         "camera_frame_empty" => "Waiting for the camera…",
         _ when r.Detail.StartsWith("streak_", StringComparison.Ordinal) => "Hold still… verifying.",

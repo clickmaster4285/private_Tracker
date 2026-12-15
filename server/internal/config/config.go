@@ -370,6 +370,7 @@ func Load() (*Config, error) {
 			EmployeeIDPrefix:  strings.TrimSpace(getEnv("CIIS_EMPLOYEE_ID_PREFIX", "CIIS-")),
 			EmployeeIDDigits:  getEnvInt("CIIS_EMPLOYEE_ID_DIGITS", 4),
 			UseCIISCode:       getEnvBool("CIIS_USE_CIIS_EMPLOYEE_CODE", false),
+			CertSHA256:        strings.ToLower(strings.ReplaceAll(strings.TrimSpace(getEnv("CIIS_TLS_CERT_SHA256", "")), ":", "")),
 		},
 
 		DefaultShiftTimezone: strings.TrimSpace(getEnv("DEFAULT_SHIFT_TIMEZONE", "")),
@@ -588,6 +589,10 @@ type CIISSyncConfig struct {
 	EmployeeIDPrefix  string        // Alpha employee_id = <prefix><CIIS record number, zero-padded>
 	EmployeeIDDigits  int           // padding width: 4 → CIIS-0001
 	UseCIISCode       bool          // true = use CIIS's own Employee ID field when filled in
+	// CertSHA256 pins the CIIS HTTPS certificate (hex SHA-256 of the certificate, colons
+	// allowed). CIIS uses a self-signed certificate; when set, only that certificate is
+	// accepted. Empty = normal certificate checking.
+	CertSHA256 string
 }
 
 func getEnvBool(key string, fallback bool) bool {

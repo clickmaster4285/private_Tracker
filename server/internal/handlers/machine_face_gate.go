@@ -56,6 +56,9 @@ func (h *MachineHandler) SetSettings(c echo.Context) error {
 	var req struct {
 		AwayLockSec    *int  `json:"awayLockSec"`
 		WebcamAlwaysOn *bool `json:"webcamAlwaysOn"`
+		Seat           *string `json:"seat"`
+		Room           *string `json:"room"`
+		Floor          *string `json:"floor"`
 	}
 	if err := c.Bind(&req); err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
@@ -66,8 +69,11 @@ func (h *MachineHandler) SetSettings(c echo.Context) error {
 	tag, err := h.pool.Exec(c.Request().Context(), `
 		UPDATE machines SET
 			away_lock_sec    = COALESCE($2, away_lock_sec),
-			webcam_always_on = COALESCE($3, webcam_always_on)
-		WHERE id = $1`, c.Param("id"), req.AwayLockSec, req.WebcamAlwaysOn)
+			webcam_always_on = COALESCE($3, webcam_always_on),
+			seat  = COALESCE(left(btrim($4), 40), seat),
+			room  = COALESCE(left(btrim($5), 40), room),
+			floor = COALESCE(left(btrim($6), 40), floor)
+		WHERE id = $1`, c.Param("id"), req.AwayLockSec, req.WebcamAlwaysOn, req.Seat, req.Room, req.Floor)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to save: "+err.Error())
 	}

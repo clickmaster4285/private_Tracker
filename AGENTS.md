@@ -3,6 +3,58 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-14: **A tracker sign-in the server does not know is adopted instead of refused forever
+>   (server).** CAU-933BF5 after uninstall + reinstall: the tracker in the Windows profile
+>   (`%LocalAppData%\AlphaAITracker` survives an uninstall) kept its old device token, this database had
+>   no `employee_devices` row for it, so alerts / ScreenGuard / screenshots / shift pull / live stream
+>   all got 401 (only the Bearer-JWT sync fallback got through, with no PC id). The PC could not heal:
+>   face lock and ScreenGuard lock both need the server. `DeviceAuth` now calls
+>   `DeviceRepo.AdoptUnknownDeviceToken` (`repository/device_adopt.go`) for a well-formed unknown
+>   `dev_tok_…`: adopted only when the TCP peer address (never a forwarded header — behind nginx
+>   nothing is adopted) is the address of exactly one PC seen in the last 2 min, that PC has exactly
+>   one assigned employee with a ready account, and that employee has no live sign-in on that PC.
+>   Device id = the PC's registration id. Log line `[device-auth] adopted …`. Off:
+>   `DEVICE_ADOPT_UNKNOWN_TOKENS=false`. Verified live: adopted 15:58:35, service uploads 401 → 200.
+>   Tracker half (ScreenGuard lock, shift pull) not yet seen: an administrator was at the screen.
+>
+> - 2026-12-14: **CIIS employee sync works again — CIIS moved to HTTPS (server).** CIIS (10.60.30.10)
+>   no longer listens on `http://…:8000`; nginx now serves it on HTTPS 443 only (port 80 → 403) with a
+>   self-signed certificate (CN=ciis, no host name / address in it, so a normal check cannot pass).
+>   `server/.env`: `CIIS_API_URL=https://10.60.30.10` + new `CIIS_TLS_CERT_SHA256` (SHA-256 of the
+>   CIIS certificate). New `jobs/ciis_http.go` `newCIISHTTPClient`: with a pin, only exactly that
+>   certificate is accepted (an invalid pin refuses every call); no pin = normal checking. Used by the
+>   employee and face sync. When CIIS replaces its certificate the sync error prints the new SHA-256.
+>   Verified: `go build`, `go vet`, `TestVerifyCIISPin`, live call to CIIS through the new client = 200.
+>   Rebuild + restart the API.
+>
+> - 2026-12-14: **"PC disconnected" alert: 60 s, says why, one alert per area, seat names, local time
+>   (CAU review, batch 1 — server + web + DlpService).** Migration **124**: `machines.seat / room /
+>   floor`, `fast_heartbeat`, `goodbye_at / goodbye_reason`, `disconnect_alert_id` (the open alert
+>   covering the PC; old open alerts are linked). **PC:** `MachineAccountWorker` sends machine-token
+>   `POST /machines/self/heartbeat` every 15 s on its own loop (404 from an older server → the ~25 s
+>   sync stays the heartbeat) and, in `StopAsync`, `POST /machines/self/goodbye {reason}` (3 s cap):
+>   `shutdown` (`SM_SHUTTINGDOWN`), `uninstall`, `update` (update flag / our Setup running), else
+>   `service_stop`. **Server `machine_presence.go`** (sweep every 10 s, first pass 75 s after start):
+>   pure `PlanDisconnectAlerts` — silence ≥ 60 s (3 min for a PC that never sent the fast heartbeat)
+>   → `machine_disconnected` with evidence `reason`: `shutdown` (low, "not a security event"),
+>   `agent_stopped` (critical: service stopped while Windows runs), `agent_silent` (critical: no
+>   last message but the PC answers ping → agent killed), `no_last_message` (high: power / cable),
+>   `update_failed` (high, only after 15 min); `uninstall` raises nothing. ≥ 3 PCs and ≥ half of one
+>   area (room + floor, else the same /24 network) quiet ≥ 40 s without a clean stop → ONE
+>   `machines_disconnected_group` ("12 of 14 PCs in Room 702, Floor 7 …"). PCs are named by
+>   `PlaceLabel` (seat, room, floor — officer (computer name)); times are server-local. The alert
+>   resolves when every PC it covers answers again. Web PC page: **Seat** card
+>   (`PUT /machines/:id/settings` gains `seat`, `room`, `floor`). Ping proves only "PC is on" —
+>   Windows PCs that do not answer ping fall under `no_last_message`. Verified: Go tests
+>   (`machine_presence_test.go`), migration 124 twice + all PC statements prepared + reconnect
+>   resolve on the real DB (rolled back), DlpService 0/0, `GoodbyeReasonTests`, `npx tsc --noEmit`.
+>   NOT yet run against real PCs. Restart API (**124**); rebuild Windows Setup. **Still open from the
+>   CAU review:** officer / seat wording + CIIS branding on the web, console DNS name + trusted
+>   certificate, watermark, remote lock / message / restart, CIIS event feed, offline Windows +
+>   antivirus updates, two-person removal approval, watcher audit log, lock when the server is
+>   unreachable, clipboard + print control, turnstile correlation, admin second factor, per-PC
+>   certificate, sealed evidence export, daily compliance report.
+>
 > - 2026-12-14: **Wi-Fi: alert on every connection + "Block Wi-Fi", both in Runtime Policies (server +
 >   web + DlpService).** Migration **123**: `org_runtime_settings.wifi_alerts` (default TRUE) /
 >   `wifi_block` (default FALSE) + nullable snapshot columns (NULL = PC default: alerts on, block

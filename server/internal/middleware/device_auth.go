@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"log"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -13,6 +16,11 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/services"
 	"github.com/labstack/echo/v4"
 )
+
+// adoptUnknownTokens: DEVICE_ADOPT_UNKNOWN_TOKENS=false switches the adoption off.
+func adoptUnknownTokensOn() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("DEVICE_ADOPT_UNKNOWN_TOKENS")), "false")
+}
 
 // DeviceAuth creates middleware that authenticates device tokens (or fallback employee JWTs)
 // and attaches employee_id and device_id to Echo context.
@@ -47,6 +55,23 @@ func DeviceAuth(deviceRepo *repository.DeviceRepo, userRepo *repository.UserRepo
 			tokenHash := hex.EncodeToString(hasher.Sum(nil))
 
 			device, err := deviceRepo.GetByTokenHashIncludingRevoked(c.Request().Context(), tokenHash)
+			// A well-formed device token this server has never seen: the tracker kept a sign-in
+			// from before a reinstall / server move. Adopt it when the PC it comes from proves
+			// who it is (see AdoptUnknownDeviceToken); otherwise fall through to 401.
+			if (err != nil || device == nil) && repository.LooksLikeDeviceToken(token) && adoptUnknownTokensOn() {
+				if ip, _, serr := net.SplitHostPort(c.Request().RemoteAddr); serr == nil {
+					adopted, aerr := deviceRepo.AdoptUnknownDeviceToken(c.Request().Context(), tokenHash, ip,
+						strings.TrimSpace(c.Request().Header.Get("X-Client-Version")),
+						strings.TrimSpace(c.Request().Header.Get("X-Client-Platform")))
+					if aerr != nil {
+						log.Printf("[device-auth] adopt unknown device token from %s: %v", ip, aerr)
+					} else if adopted != nil {
+						log.Printf("[device-auth] adopted a tracker sign-in unknown to this server: employee=%s pc=%s ip=%s",
+							adopted.EmployeeID, adopted.DeviceName, ip)
+						device, err = adopted, nil
+					}
+				}
+			}
 			if err == nil && device != nil {
 				// A revoked (removed) device is accepted on purpose so a machine whose
 				// device was removed can still deliver its final batch of data — the

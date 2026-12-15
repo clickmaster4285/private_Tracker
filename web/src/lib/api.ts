@@ -464,6 +464,10 @@ export interface Machine {
   awayLockSec: number;
   /** Webcam runs whenever an employee is signed in, not only in their shift. */
   webcamAlwaysOn: boolean;
+  /** Where the PC stands — shown in alerts instead of the computer name. '' = not filled in. */
+  seat: string;
+  room: string;
+  floor: string;
   adminAccount: string;
   adminProtect: boolean;
   adminStatus: string;
@@ -596,7 +600,7 @@ export const machinesApi = {
   eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
   setFaceGate: (machineId: string, enabled: boolean) =>
     request<{ enabled: boolean }>('/machines/' + machineId + '/face-gate', { method: 'PUT', body: { enabled } }),
-  setSettings: (machineId: string, settings: { awayLockSec?: number; webcamAlwaysOn?: boolean }) =>
+  setSettings: (machineId: string, settings: { awayLockSec?: number; webcamAlwaysOn?: boolean; seat?: string; room?: string; floor?: string }) =>
     request<{ ok: boolean }>('/machines/' + machineId + '/settings', { method: 'PUT', body: settings }),
   setAdmin: (machineId: string, account: string, protect: boolean) =>
     request<{ status: string }>('/machines/' + machineId + '/admin', { method: 'PUT', body: { account, protect } }),
@@ -3349,6 +3353,48 @@ export const osDeployApi = {
 };
 
 export { ApiError };
+
+// ──────────────────────────
+// Network Deploy — scan a subnet, see which PCs have the tracker, get an install/update command
+// ──────────────────────────
+
+export interface NetDeployRow {
+  ip: string;
+  reachable: boolean;
+  pingMs: number;
+  openPorts: string;
+  fileSharing: boolean;
+  hostname: string;
+  /** up_to_date | outdated | installed_unknown | not_tracked | offline */
+  status: string;
+  installed: boolean;
+  version: string;
+  latestKnown: string;
+  needsInstall: boolean;
+  lastSeen?: string;
+}
+
+export interface NetDeployScan {
+  latestVersion: string;
+  scanned: number;
+  online: number;
+  rows: NetDeployRow[];
+}
+
+export interface NetDeployCommand {
+  version: string;
+  downloadUrl: string;
+  available: boolean;
+  powershell: string;
+  runOnPc: string;
+  note: string;
+}
+
+export const netDeployApi = {
+  scan: (targets: string) =>
+    request<NetDeployScan>('/net-deploy/scan', { method: 'POST', body: { targets } }),
+  installCommand: () => request<NetDeployCommand>('/net-deploy/install-command'),
+};
 
 // ──────────────────────────
 // CCTV API — sites → NVRs → cameras (the server probes each stream over RTSP)

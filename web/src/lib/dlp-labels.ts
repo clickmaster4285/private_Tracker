@@ -58,6 +58,7 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   power_button: 'Power button / shutdown',
   power_suspend: 'Sleep / hibernate',
   machine_disconnected: 'PC disconnected from server',
+  machines_disconnected_group: 'Many PCs lost together',
   // Face Gate one-time password (migration 122)
   gate_otp_issued: 'One-time password created (admin)',
   gate_otp_used: 'Signed in with one-time password',

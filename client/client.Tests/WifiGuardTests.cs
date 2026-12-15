@@ -111,3 +111,15 @@ public class WifiGuardTests
         finally { if (File.Exists(path)) File.Delete(path); }
     }
 }
+
+public class GoodbyeReasonTests
+{
+    [Theory]
+    [InlineData(true, false, false, "shutdown")]
+    [InlineData(true, true, true, "shutdown")]      // Windows going down wins
+    [InlineData(false, true, false, "uninstall")]
+    [InlineData(false, false, true, "update")]
+    [InlineData(false, false, false, "service_stop")] // stopped while Windows keeps running
+    public void Reason(bool shuttingDown, bool uninstalling, bool updating, string want) =>
+        Assert.Equal(want, MachineAccountWorker.GoodbyeReason(shuttingDown, uninstalling, updating));
+}
