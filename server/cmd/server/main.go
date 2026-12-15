@@ -625,6 +625,24 @@ func main() {
 	netDeployAdmin.POST("/install", netDeployHandler.Install)
 	netDeployAdmin.GET("/installs", netDeployHandler.Installs)
 
+	// Per-PC client certificates (device identity). Issues/revokes certs signed by the server's
+	// own Alpha Device CA; enforcement (nginx mTLS) is switched on later, once every PC enrolled.
+	deviceCertHandler, err := handlers.NewDeviceCertHandler(pool, cfg.Backup.CredentialKey, accessChecker)
+	if err != nil {
+		log.Fatalf("device cert handler: %v", err)
+	}
+	machineSelf.POST("/enroll-cert", deviceCertHandler.Enroll) // tracker enrols, gets its cert
+	machineSelf.GET("/device-ca", deviceCertHandler.DeviceCA)  // tracker fetches the CA cert
+	machinesAdmin.GET("/:id/cert", deviceCertHandler.MachineCert)
+	machinesAdmin.POST("/:id/revoke-cert", deviceCertHandler.RevokeCert)
+
+	// Two-person approval for Remote Tracker Removal (POST /:id/uninstall now opens a request).
+	machinesAdmin.GET("/removal-requests", machineHandler.RemovalRequests)
+	machinesAdmin.POST("/removal-requests/:reqId/approve", machineHandler.ApproveRemoval)
+	machinesAdmin.POST("/removal-requests/:reqId/reject", machineHandler.RejectRemoval)
+	machinesAdmin.POST("/removal-requests/:reqId/cancel", machineHandler.CancelRemoval)
+	e.GET("/api/v1/device-ca/cert", deviceCertHandler.CADownload, appMiddleware.JWTAuth(authService)) // for nginx
+
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.
 	ruleSetHandler := handlers.NewRuleSetHandler(pool, dlpService)

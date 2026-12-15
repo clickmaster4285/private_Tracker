@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { ArrowLeft, Laptop, Loader2, PackageX, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowLeft, Laptop, Loader2, PackageX, RefreshCw, Trash2, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { employeesApi, machinesApi, type Employee, type Machine } from '@/lib/api';
+import { employeesApi, machinesApi, type Employee, type Machine, type RemovalRequest } from '@/lib/api';
 import { useMachineEvents } from '@/lib/useMachineEvents';
 import {
   AccountsSection,
@@ -35,6 +35,15 @@ export default function PcDetailPage() {
   const [removeOpen, setRemoveOpen] = useState(false);
   const [confirmText, setConfirmText] = useState('');
   const [removing, setRemoving] = useState(false);
+  const [removalReq, setRemovalReq] = useState<RemovalRequest | null>(null);
+  const [deciding, setDeciding] = useState(false);
+
+  const loadRemoval = useCallback(async () => {
+    try {
+      const r = await machinesApi.removalRequests('pending');
+      setRemovalReq((r.requests ?? []).find((x) => x.machineUuid === id) ?? null);
+    } catch { /* ignore */ }
+  }, [id]);
 
   const load = useCallback(
     async (quiet = false) => {
@@ -44,13 +53,14 @@ export default function PcDetailPage() {
         const m = (res.machines ?? []).find((x) => x.id === id) ?? null;
         setMachine(m);
         setMissing(!m);
+        loadRemoval();
       } catch (e) {
         if (!quiet) toast.error(errMsg(e));
       } finally {
         if (!quiet) setLoading(false);
       }
     },
-    [id],
+    [id, loadRemoval],
   );
 
   useEffect(() => {
@@ -82,11 +92,13 @@ export default function PcDetailPage() {
     setRemoving(true);
     try {
       const r = await machinesApi.uninstall(machine.id);
-      toast.success(r.status === 'already_queued' ? 'Removal already requested' : 'Remove tracker sent to the PC', {
-        description: machine.online
-          ? 'The PC removes every policy and uninstalls the tracker within a minute.'
-          : 'The PC is offline — it removes the tracker as soon as it comes online.',
-      });
+      if (r.status === 'already_queued') {
+        toast.success('Removal already approved and in progress');
+      } else {
+        toast.success('Removal requested', {
+          description: 'A second administrator must approve before the tracker is removed.',
+        });
+      }
       setRemoveOpen(false);
       setConfirmText('');
       load(true);
@@ -94,6 +106,26 @@ export default function PcDetailPage() {
       toast.error(errMsg(e));
     } finally {
       setRemoving(false);
+    }
+  }
+
+  async function decideRemoval(action: 'approve' | 'reject' | 'cancel') {
+    if (!removalReq) return;
+    setDeciding(true);
+    try {
+      if (action === 'approve') await machinesApi.approveRemoval(removalReq.id);
+      else if (action === 'reject') await machinesApi.rejectRemoval(removalReq.id);
+      else await machinesApi.cancelRemoval(removalReq.id);
+      toast.success(
+        action === 'approve' ? 'Approved — the tracker will be removed'
+          : action === 'reject' ? 'Removal rejected' : 'Removal request cancelled',
+      );
+      setRemovalReq(null);
+      load(true);
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setDeciding(false);
     }
   }
 
@@ -149,12 +181,42 @@ export default function PcDetailPage() {
             variant="destructive"
             size="sm"
             onClick={() => setRemoveOpen(true)}
-            disabled={m.lastUninstall?.status === 'pending' || m.lastUninstall?.status === 'sent'}
+            disabled={!!removalReq || m.lastUninstall?.status === 'pending' || m.lastUninstall?.status === 'sent'}
           >
             <PackageX className="mr-2 h-4 w-4" /> Remove tracker
           </Button>
         </div>
       </div>
+
+      {/* Two-person approval: a pending removal request */}
+      {removalReq && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+          <div className="flex items-start gap-2">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div>
+              <div className="font-medium text-amber-700 dark:text-amber-400">Tracker removal needs a second administrator</div>
+              <div className="text-muted-foreground">
+                Requested by {removalReq.requestedByName || removalReq.requestedBy}
+                {removalReq.reason ? ` — “${removalReq.reason}”` : ''}. {removalReq.mine
+                  ? 'A different administrator must approve it.'
+                  : 'Approve to remove the tracker, or reject.'}
+              </div>
+            </div>
+          </div>
+          <div className="flex gap-2">
+            {removalReq.mine ? (
+              <Button size="sm" variant="outline" disabled={deciding} onClick={() => decideRemoval('cancel')}>Cancel request</Button>
+            ) : (
+              <>
+                <Button size="sm" variant="outline" disabled={deciding} onClick={() => decideRemoval('reject')}>Reject</Button>
+                <Button size="sm" variant="destructive" disabled={deciding} onClick={() => decideRemoval('approve')}>
+                  {deciding ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Approve removal
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {m.lastUninstall && (
         <div

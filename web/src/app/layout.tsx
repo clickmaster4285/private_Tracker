@@ -4,8 +4,8 @@ import { Providers } from "@/components/providers";
 import { ReactScan } from "@/components/ReactScan";
 
 export const metadata: Metadata = {
-  title: "Alpha AI Tracking, Monitoring & Productivity System",
-  description: "Alpha AI Tracker - AI-powered tracking, monitoring and productivity system",
+  title: "CAU Customs Alpha Unit (CIIS Monitoring)",
+  description: "CAU Customs Alpha Unit security monitoring console. Powered by CIIS.",
   icons: {
     icon: "/favicon.ico",
   },
@@ -20,13 +20,13 @@ export default function RootLayout({
     <html lang="en">
       <head>
         <meta property="og:type" content="website" />
-        <meta property="og:title" content="Alpha AI Tracking, Monitoring &amp; Productivity System" />
-        <meta property="og:description" content="Alpha AI Tracker - AI-powered tracking, monitoring and productivity system" />
+        <meta property="og:title" content="CAU Customs Alpha Unit (CIIS Monitoring)" />
+        <meta property="og:description" content="CAU Customs Alpha Unit security monitoring console. Powered by CIIS." />
         <meta name="twitter:card" content="summary_large_image" />
-        <meta name="twitter:title" content="Alpha AI Tracking, Monitoring &amp; Productivity System" />
-        <meta name="twitter:description" content="Alpha AI Tracker - AI-powered tracking, monitoring and productivity system" />
-        <link rel="icon" type="image/png" href="/app-logo.png" />
-        <link rel="apple-touch-icon" href="/app-logo.png" />
+        <meta name="twitter:title" content="CAU Customs Alpha Unit (CIIS Monitoring)" />
+        <meta name="twitter:description" content="CAU Customs Alpha Unit security monitoring console. Powered by CIIS." />
+        <link rel="icon" type="image/png" href="/ciis-logo.png" />
+        <link rel="apple-touch-icon" href="/ciis-logo.png" />
       </head>
       {/* Browser extensions (e.g. ColorZilla `cz-shortcut-listen`) add attributes to <body>. */}
       <body suppressHydrationWarning>

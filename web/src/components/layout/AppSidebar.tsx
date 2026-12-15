@@ -55,16 +55,16 @@ const navSections: NavSection[] = [
     ],
   },
 
-  // ── People ─────────────────────────────────────────────────────────────────
+  // ── Personnel ──────────────────────────────────────────────────────────────
   {
-    title: "People",
+    title: "Personnel",
     items: [
       {
-        label: "HR",
+        label: "Officers",
         icon: Users,
         children: [
           {
-            label: "Employees",
+            label: "Officer List",
             path: "/employees",
             module: "users",
           },
@@ -815,7 +815,7 @@ export default function AppSidebar({
       {/* Brand header */}
       <div className="flex items-center gap-3 px-4 py-4 border-b border-sidebar-border/50">
         <div className="w-8 h-8 rounded-lg overflow-hidden flex items-center justify-center flex-shrink-0 bg-white shadow-sm">
-          <img src="/app-logo.png" alt="App logo" className="app-logo" />
+          <img src="/ciis-logo.png" alt="CIIS logo" className="app-logo" />
         </div>
         {!collapsed && (
           <motion.div
@@ -828,7 +828,7 @@ export default function AppSidebar({
               {APP_SHORT_NAME}
             </span>
             <span className="text-[10px] text-sidebar-foreground/40 tracking-tight leading-tight truncate">
-              Monitoring & Productivity
+              Powered by CIIS
             </span>
           </motion.div>
         )}

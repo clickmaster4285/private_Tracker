@@ -58,6 +58,7 @@ public sealed class OfflineTamperGuard : BackgroundService
         if (!OperatingSystem.IsWindows()) return;
         HookPowerEvents();
         PowerButtonGuard.Start(_log);
+        AdminInboundGuard.Start(_log);
         _log.LogInformation("Offline tamper guard: watching server reachability + power button");
         // Give registration a moment on first boot.
         try { await Task.Delay(TimeSpan.FromSeconds(8), ct); } catch { return; }

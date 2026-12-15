@@ -1068,7 +1068,7 @@ internal static class WindowsTeardownCleanup
         "$out = netsh advfirewall firewall show rule name=all 2>$null\r\n" +
         "foreach ($m in [regex]::Matches([string]$out, '(?m)^Rule Name:\\s*(.+?)\\s*$')) {\r\n" +
         "  $n=$m.Groups[1].Value.Trim()\r\n" +
-        "  if ($n.StartsWith('AlphaAI-DLP-')) { netsh advfirewall firewall delete rule name=\"$n\" | Out-Null }\r\n" +
+        "  if ($n.StartsWith('AlphaAI-DLP-') -or $n.StartsWith('AlphaAI-ADMIN-IN-')) { netsh advfirewall firewall delete rule name=\"$n\" | Out-Null }\r\n" +
         "}\r\n" +
         "ipconfig /flushdns | Out-Null\r\n" +
         "# Remove local HTTPS block-page CA from Root store\r\n" +

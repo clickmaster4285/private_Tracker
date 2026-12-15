@@ -505,6 +505,23 @@ export interface MachinePcStatus {
   };
 }
 
+/** A Remote Tracker Removal request awaiting a second administrator (two-person approval). */
+export interface RemovalRequest {
+  id: string;
+  machineUuid: string;
+  hostname: string;
+  requestedBy: string;
+  requestedByName: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  decidedBy: string;
+  decidedByName: string;
+  decidedAt?: string;
+  createdAt: string;
+  /** True when the signed-in admin is the requester (they cannot approve their own). */
+  mine: boolean;
+}
+
 export interface MachineHardware {
   manufacturer?: string;
   model?: string;
@@ -612,9 +629,19 @@ export const machinesApi = {
       method: 'POST',
       body: { user, password },
     }),
-  /** "Remove tracker": the PC clears every policy and uninstalls itself (company admin only). */
-  uninstall: (machineId: string) =>
-    request<{ status: 'queued' | 'already_queued' }>('/machines/' + machineId + '/uninstall', { method: 'POST' }),
+  /** "Remove tracker": opens a removal REQUEST that a second administrator must approve. */
+  uninstall: (machineId: string, reason?: string) =>
+    request<{ status: 'pending_approval' | 'already_requested' | 'already_queued' }>(
+      '/machines/' + machineId + '/uninstall', { method: 'POST', body: { reason: reason ?? '' } }),
+  /** Removal requests awaiting (or past) a second administrator's decision. */
+  removalRequests: (status: 'pending' | 'all' = 'pending') =>
+    request<{ requests: RemovalRequest[] }>('/machines/removal-requests', { params: { status } }),
+  approveRemoval: (reqId: string) =>
+    request<{ status: string }>('/machines/removal-requests/' + reqId + '/approve', { method: 'POST' }),
+  rejectRemoval: (reqId: string) =>
+    request<{ status: string }>('/machines/removal-requests/' + reqId + '/reject', { method: 'POST' }),
+  cancelRemoval: (reqId: string) =>
+    request<{ status: string }>('/machines/removal-requests/' + reqId + '/cancel', { method: 'POST' }),
   /**
    * Change the PC's Windows computer name and/or static IP (OS-deployed PCs only). The tracker
    * applies it within seconds — a rename reboots the PC after ~45 s. Send staticIp:'' for DHCP.

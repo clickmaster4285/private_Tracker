@@ -55,6 +55,8 @@ internal static class EnvBootstrap
         ("ALPHA_UPDATE_DOWNLOAD_JITTER_SEC", "3600"),
         ("ALPHA_DLP_PRODUCTION_PROFILE", "true"),
         ("ALPHA_DLP_APPLOCKER_INTERIM_OK", "true"),
+        // Management network that may ping / deploy to this PC (the server IP is always allowed).
+        ("ALPHA_ADMIN_INBOUND_FROM", "10.60.10.0/24"),
     ];
 
     public static void Apply()

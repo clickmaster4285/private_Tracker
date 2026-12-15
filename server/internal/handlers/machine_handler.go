@@ -172,13 +172,13 @@ type machineView struct {
 	AwayLockSec   int                     `json:"awayLockSec"`
 	WebcamAlways  bool                    `json:"webcamAlwaysOn"`
 	// Where the PC stands (typed on the web): shown in alerts instead of the computer name.
-	Seat  string `json:"seat"`
-	Room  string `json:"room"`
-	Floor string `json:"floor"`
-	AdminAccount  string                  `json:"adminAccount"`
-	AdminProtect  bool                    `json:"adminProtect"`
-	AdminStatus   string                  `json:"adminStatus"`
-	LastPassword  *machinePasswordStatus  `json:"lastPassword"`
+	Seat         string                 `json:"seat"`
+	Room         string                 `json:"room"`
+	Floor        string                 `json:"floor"`
+	AdminAccount string                 `json:"adminAccount"`
+	AdminProtect bool                   `json:"adminProtect"`
+	AdminStatus  string                 `json:"adminStatus"`
+	LastPassword *machinePasswordStatus `json:"lastPassword"`
 	// Latest "Remove tracker" request: pending → sent → applied (uninstalling) / failed.
 	LastUninstall *machinePasswordStatus `json:"lastUninstall"`
 	// The PC's tracker honours "Remove restrictions" per employee (client_version >= 0.0.20).
@@ -627,6 +627,8 @@ func (h *MachineHandler) SetAccessChecker(a *services.AccessChecker) { h.access 
 // Uninstall handles POST /api/v1/machines/:id/uninstall — "Remove tracker" on the PC page.
 // Company admin only. The PC's service picks the command up on its next sync (seconds while it
 // is online), clears every policy (AppLocker, lockdown, USB, …) and runs the uninstaller.
+// Two-person approval: this does NOT remove the tracker. It opens a removal REQUEST that a
+// SECOND administrator must approve (see ApproveRemoval). Only then is the uninstall queued.
 func (h *MachineHandler) Uninstall(c echo.Context) error {
 	ctx := c.Request().Context()
 	userID, _ := c.Get("user_id").(string)
@@ -640,23 +642,44 @@ func (h *MachineHandler) Uninstall(c echo.Context) error {
 	if !isAdmin {
 		return apiErr(c, http.StatusForbidden, "Only the company admin can remove the tracker from a PC")
 	}
+	id := c.Param("id")
 	var exists bool
-	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id=$1)`, c.Param("id")).Scan(&exists); err != nil || !exists {
+	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id=$1)`, id).Scan(&exists); err != nil || !exists {
 		return apiErr(c, http.StatusNotFound, "PC not found")
 	}
+	// Already being removed, or a request is already open.
 	var pending bool
 	_ = h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machine_commands
-		WHERE machine_uuid=$1 AND kind='uninstall' AND status IN ('pending','sent'))`, c.Param("id")).Scan(&pending)
+		WHERE machine_uuid=$1 AND kind='uninstall' AND status IN ('pending','sent'))`, id).Scan(&pending)
 	if pending {
 		return c.JSON(http.StatusOK, map[string]string{"status": "already_queued"})
 	}
-	if _, err := h.pool.Exec(ctx, `
-		INSERT INTO machine_commands (machine_uuid, kind, target_user) VALUES ($1, 'uninstall', '')`,
-		c.Param("id")); err != nil {
-		return apiErr(c, http.StatusInternalServerError, "Failed to queue removal: "+err.Error())
+	var reqExists bool
+	_ = h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machine_removal_requests
+		WHERE machine_uuid=$1 AND status='pending')`, id).Scan(&reqExists)
+	if reqExists {
+		return c.JSON(http.StatusOK, map[string]string{"status": "already_requested"})
 	}
-	h.notify(c.Param("id"))
-	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
+	var reason string
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if c.Bind(&body) == nil {
+		reason = strings.TrimSpace(body.Reason)
+	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO machine_removal_requests
+		(machine_uuid, requested_by, requested_by_name, reason) VALUES ($1, $2, $3, $4)`,
+		id, userID, h.userName(ctx, userID), reason); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to open the removal request: "+err.Error())
+	}
+	return c.JSON(http.StatusOK, map[string]string{"status": "pending_approval"})
+}
+
+// userName returns a user's display name ("" when unknown) for request/approval records.
+func (h *MachineHandler) userName(ctx context.Context, userID string) string {
+	var name string
+	_ = h.pool.QueryRow(ctx, `SELECT COALESCE(name,'') FROM users WHERE id=$1`, userID).Scan(&name)
+	return name
 }
 
 // LocalUninstalled handles POST /api/v1/machines/self/uninstalled {by, how} (machine token).
