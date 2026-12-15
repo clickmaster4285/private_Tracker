@@ -13,6 +13,8 @@ interface RequestOptions {
   raw?: boolean;
   /** Internal: this call already went through one refresh-retry cycle */
   _retried?: boolean;
+  /** Cancels the request (fetch rejects with an AbortError). */
+  signal?: AbortSignal;
 }
 
 class ApiError extends Error {
@@ -54,7 +56,7 @@ function forceLoginRedirect() {
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, params, headers = {}, raw = false } = options;
+  const { method = 'GET', body, params, headers = {}, raw = false, signal } = options;
 
   // Build URL with query params
   let url = `${API_BASE}${endpoint}`;
@@ -77,6 +79,7 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       'Content-Type': 'application/json',
       ...headers,
     },
+    signal,
   };
 
   if (body && method !== 'GET') {
@@ -3358,25 +3361,61 @@ export { ApiError };
 // Network Deploy — scan a subnet, see which PCs have the tracker, get an install/update command
 // ──────────────────────────
 
+/** What our own tracker reported about a PC (only for PCs that already have it). */
+export interface NetDeployTracker {
+  machineUuid: string;
+  osName: string;
+  osVersion: string;
+  hardware?: MachineHardware;
+  userAtScreen: string;
+  seat: string;
+  room: string;
+  floor: string;
+  employees: string[];
+  allIps: string[];
+  registeredAt?: string;
+}
+
+/** One PC that answered the scan (offline addresses are never returned). */
 export interface NetDeployRow {
   ip: string;
   reachable: boolean;
+  /** -1 = no ping reply (the PC answered on a port instead). */
   pingMs: number;
-  openPorts: string;
+  openPorts: number[];
   fileSharing: boolean;
+  /** PowerShell remoting (5985) answers. */
+  winrm: boolean;
+  /** Windows remote management (135) answers. */
+  remoteMgmt: boolean;
+  rdp: boolean;
+  /** Remote install can be tried (winrm or remoteMgmt). */
+  canPush: boolean;
   hostname: string;
-  /** up_to_date | outdated | installed_unknown | not_tracked | offline */
+  dnsName: string;
+  netbiosName: string;
+  workgroup: string;
+  mac: string;
+  netbiosUser: string;
+  /** Answered only at the network level (ARP): its firewall drops ping and every port. */
+  networkOnly?: boolean;
+  /** One of the server's own addresses. */
+  isServer?: boolean;
+  /** up_to_date | outdated | installed_unknown | not_tracked */
   status: string;
   installed: boolean;
   version: string;
   latestKnown: string;
   needsInstall: boolean;
   lastSeen?: string;
+  tracker?: NetDeployTracker;
 }
 
 export interface NetDeployScan {
   latestVersion: string;
+  /** Addresses checked. */
   scanned: number;
+  /** PCs that answered (= rows.length). */
   online: number;
   rows: NetDeployRow[];
 }
@@ -3388,12 +3427,31 @@ export interface NetDeployCommand {
   powershell: string;
   runOnPc: string;
   note: string;
+  /** OS Deployment admin account ('' = none). */
+  deployAdminUser: string;
+  deployAdminReady: boolean;
+}
+
+export interface NetDeployInstallJob {
+  id: string;
+  ip: string;
+  hostname: string;
+  status: 'queued' | 'running' | 'done' | 'failed';
+  method: '' | 'winrm' | 'dcom';
+  message: string;
+  version: string;
+  startedAt: string;
+  finishedAt?: string;
 }
 
 export const netDeployApi = {
-  scan: (targets: string) =>
-    request<NetDeployScan>('/net-deploy/scan', { method: 'POST', body: { targets } }),
+  /** Pass a signal to let the admin stop a scan; the server stops probing when the request closes. */
+  scan: (targets: string, signal?: AbortSignal) =>
+    request<NetDeployScan>('/net-deploy/scan', { method: 'POST', body: { targets }, signal }),
   installCommand: () => request<NetDeployCommand>('/net-deploy/install-command'),
+  install: (body: { ip: string; hostname?: string; user?: string; password?: string; useDeployAdmin?: boolean }) =>
+    request<NetDeployInstallJob>('/net-deploy/install', { method: 'POST', body }),
+  installs: () => request<{ installs: NetDeployInstallJob[] }>('/net-deploy/installs'),
 };
 
 // ──────────────────────────

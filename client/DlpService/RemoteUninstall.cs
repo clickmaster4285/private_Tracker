@@ -215,6 +215,9 @@ internal static class RemoteUninstall
         // is not left behind (a cut-off clear once left a PC with no internet at all).
         sb.AppendLine("try { Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction Allow -ErrorAction Stop; L 'firewall outbound: allow' } catch { L ('firewall outbound: ' + $_.Exception.Message) }");
         sb.AppendLine("try { Get-NetFirewallRule -DisplayName 'AlphaAI*','Block QUIC' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; L 'leftover AlphaAI firewall rules removed' } catch {}");
+        // PowerButtonGuard set "power button = turn display off" and "display never sleeps" on every
+        // power plan; give the PC back Windows' desktop defaults (button shuts down, display 10/5 min).
+        sb.AppendLine("try { foreach ($g in ((powercfg /list) | Select-String -Pattern '[0-9a-fA-F-]{36}' -AllMatches | ForEach-Object { $_.Matches[0].Value })) { powercfg /setacvalueindex $g SUB_BUTTONS PBUTTONACTION 3 | Out-Null; powercfg /setdcvalueindex $g SUB_BUTTONS PBUTTONACTION 3 | Out-Null; powercfg /setacvalueindex $g SUB_VIDEO VIDEOIDLE 600 | Out-Null; powercfg /setdcvalueindex $g SUB_VIDEO VIDEOIDLE 300 | Out-Null }; powercfg /setactive SCHEME_CURRENT | Out-Null; L 'power button and display sleep restored' } catch { L ('power settings: ' + $_.Exception.Message) }");
         // Safety net (signed-in accounts only): web wallpaper policy values left behind if the service
         // could not finish — Windows' own wallpaper settings come back for that account.
         sb.AppendLine($"$wp = {Q(DlpDataPaths.WallpaperRoot.TrimEnd('\\') + "\\")}");

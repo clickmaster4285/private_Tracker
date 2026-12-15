@@ -28,6 +28,7 @@ type ProbeResult struct {
 	PingMs    int   // -1 = no ping reply
 	OpenPorts []int // ports that accepted a connection
 	Hostname  string
+	NetBIOS   NetBIOSInfo // name / workgroup / MAC the PC announced on UDP 137 (empty when it did not)
 }
 
 // RemoteReady reports whether file sharing answers: without it nothing can be pushed to the PC.
@@ -52,7 +53,9 @@ func (r ProbeResult) PortsText() string {
 // Probe checks one address. It takes about a second for an address nobody uses.
 func Probe(ctx context.Context, ip netip.Addr) ProbeResult {
 	res := ProbeResult{IP: ip, PingMs: -1}
-	const timeout = 1200 * time.Millisecond
+	// Office PCs answer in a few ms; 700 ms still covers a slow link. An address where nothing
+	// answers costs exactly this long, so it sets the speed of the whole scan.
+	const timeout = 700 * time.Millisecond
 
 	var (
 		mu sync.Mutex
@@ -93,14 +96,26 @@ func Probe(ctx context.Context, ip netip.Addr) ProbeResult {
 	sort.Ints(res.OpenPorts)
 
 	if res.Reachable {
-		res.Hostname = lookupName(ctx, ip)
+		var nwg sync.WaitGroup
+		nwg.Add(2)
+		go func() { defer nwg.Done(); res.Hostname = lookupName(ctx, ip) }()
+		go func() {
+			defer nwg.Done()
+			if nb, ok := QueryNetBIOS(ctx, ip, timeout); ok {
+				res.NetBIOS = nb
+			}
+		}()
+		nwg.Wait()
+		if res.Hostname == "" {
+			res.Hostname = res.NetBIOS.Name
+		}
 	}
 	return res
 }
 
 // lookupName asks DNS for the PC name; "" when it has none (never an error).
 func lookupName(ctx context.Context, ip netip.Addr) string {
-	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	cctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond) // NetBIOS gives the name when DNS has none
 	defer cancel()
 	done := make(chan string, 1)
 	go func() {

@@ -789,21 +789,21 @@ function OsDeploymentInner() {
         <div className="overflow-x-auto">
           <table className="w-full min-w-[1150px] text-sm">
             <thead>
-              <tr className="border-b border-border bg-muted/30">
-                <th className="px-4 py-2.5 w-10">
+              <tr className="border-b text-left text-xs text-muted-foreground">
+                <th className="w-10 px-4 py-3">
                   <input type="checkbox" checked={allChecked} aria-label="Select all"
                     onChange={(e) => setSelected(e.target.checked ? new Set(rows.map((r) => r.id)) : new Set())} />
                 </th>
                 {['PC', 'Connection', 'Status', 'Progress', 'Drivers', 'Network & licence', ''].map((h) => (
-                  <th key={h} className="text-left px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{h}</th>
+                  <th key={h} className="px-4 py-3 font-medium">{h}</th>
                 ))}
               </tr>
             </thead>
-            <tbody>
+            <tbody className="divide-y">
               {query.isLoading && Array.from({ length: 4 }).map((_, i) => (
-                <tr key={i} className="border-b border-border last:border-0">
+                <tr key={i}>
                   {[16, 190, 90, 120, 230, 90, 130, 24].map((w, j) => (
-                    <td key={j} className="px-4 py-4"><Skeleton className="h-4" style={{ width: w }} /></td>
+                    <td key={j} className="px-4 py-3"><Skeleton className="h-4" style={{ width: w }} /></td>
                   ))}
                 </tr>
               ))}
@@ -814,15 +814,15 @@ function OsDeploymentInner() {
                 const stuckBoot = p.status === 'waiting' && p.bootSeen && (p.stage === 'dhcp' || p.stage === 'tftp')
                   && Date.now() - new Date(p.lastSeenAt).getTime() > 90_000;
                 return (
-                  <tr key={p.id} className={`border-b border-border last:border-0 align-top transition-colors ${selected.has(p.id) ? 'bg-primary/5' : 'hover:bg-muted/20'}`}>
-                    <td className="px-4 py-4">
+                  <tr key={p.id} className={`align-top transition-colors ${selected.has(p.id) ? 'bg-primary/5' : 'hover:bg-muted/40'}`}>
+                    <td className="px-4 py-3">
                       <input type="checkbox" checked={selected.has(p.id)} aria-label={`Select ${p.computerName}`} onChange={(e) => {
                         const n = new Set(selected);
                         if (e.target.checked) n.add(p.id); else n.delete(p.id);
                         setSelected(n);
                       }} />
                     </td>
-                    <td className="px-4 py-4">
+                    <td className="px-4 py-3">
                       <div className="flex items-start gap-3">
                         <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${p.trackerOnline ? 'bg-success/10' : 'bg-muted'}`}>
                           <Monitor className={`w-4 h-4 ${p.trackerOnline ? 'text-success' : 'text-muted-foreground'}`} />
@@ -848,8 +848,8 @@ function OsDeploymentInner() {
                         </div>
                       </div>
                     </td>
-                    <td className="px-4 py-4"><ConnectionCell pc={p} /></td>
-                    <td className="px-4 py-4">
+                    <td className="px-4 py-3"><ConnectionCell pc={p} /></td>
+                    <td className="px-4 py-3">
                       <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap ${planned ? 'bg-accent text-accent-foreground' : st.cls}`}>
                         {planned ? 'Planned' : st.label}
                       </span>
@@ -859,7 +859,7 @@ function OsDeploymentInner() {
                         <div className="text-[11px] text-warning mt-1 max-w-[220px]">Asked to boot but did not load the boot menu. Check Secure Boot in its BIOS.</div>
                       )}
                     </td>
-                    <td className="px-4 py-4 max-w-[300px]">
+                    <td className="px-4 py-3 max-w-[300px]">
                       {p.activity && (
                         <div className={`flex items-start gap-1.5 text-xs font-medium ${TONE[p.activityTone] ?? ''}`}>
                           {p.activityTone === 'active' && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />}
@@ -880,8 +880,8 @@ function OsDeploymentInner() {
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-4"><DriversCell pc={p} /></td>
-                    <td className="px-4 py-4 text-xs">
+                    <td className="px-4 py-3"><DriversCell pc={p} /></td>
+                    <td className="px-4 py-3 text-xs">
                       <div className="flex items-center gap-1.5 text-foreground">
                         <Network className="w-3.5 h-3.5 text-muted-foreground" />
                         {p.staticIp
@@ -895,7 +895,7 @@ function OsDeploymentInner() {
                           : <span>Next free key</span>}
                       </div>
                     </td>
-                    <td className="px-4 py-4 text-right whitespace-nowrap">
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
                       {p.status === 'waiting' && (
                         <button type="button" onClick={() => setInstallTarget({ ids: [p.id], count: 1 })}
                           className="inline-flex items-center gap-1 px-2.5 py-1 mr-1 rounded-md bg-primary/10 text-primary text-xs font-medium hover:bg-primary/15">

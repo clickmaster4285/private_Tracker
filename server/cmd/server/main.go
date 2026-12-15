@@ -610,15 +610,17 @@ func main() {
 	machineSelf.POST("/driver-report", osDeployHandler.MachineDriverReport)
 	osDeployHandler.Start(sweepCtx)
 
-	// Network Deploy: scan a subnet for PCs, report tracker install status from our own
-	// machines table, and hand back a per-PC install/update command. No server push.
+	// Network Deploy: scan a subnet for online PCs, show what we know about each, and push the
+	// tracker to one PC (remote install with that PC's admin account) or hand back a command.
 	netDeployHandler := handlers.NewNetDeployHandler(
 		pool, releaseService, accessChecker,
-		cfg.Server.InstancePublicURL,
+		cfg.Server.InstancePublicURL, cfg.Server.Port, osDeployHandler,
 	)
 	netDeployAdmin := e.Group("/api/v1/net-deploy", appMiddleware.JWTAuth(authService))
 	netDeployAdmin.POST("/scan", netDeployHandler.Scan)
 	netDeployAdmin.GET("/install-command", netDeployHandler.InstallCommand)
+	netDeployAdmin.POST("/install", netDeployHandler.Install)
+	netDeployAdmin.GET("/installs", netDeployHandler.Installs)
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

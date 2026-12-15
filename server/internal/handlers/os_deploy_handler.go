@@ -718,6 +718,20 @@ func (h *OSDeployHandler) adminPassword(ctx context.Context) (string, error) {
 	return string(plain), err
 }
 
+// AdminCredentials returns the local administrator OS Deployment creates on every PC it installs
+// ("" password = not set). Network Deploy offers it for the remote tracker install.
+func (h *OSDeployHandler) AdminCredentials(ctx context.Context) (user, password string, err error) {
+	s, err := h.loadSettings(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	pass, err := h.adminPassword(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	return s.AdminUser, pass, nil
+}
+
 func (h *OSDeployHandler) allowed(c echo.Context) error {
 	userID, _ := c.Get("user_id").(string)
 	if h.access == nil {
