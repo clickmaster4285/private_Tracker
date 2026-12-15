@@ -5,7 +5,7 @@ import Link from 'next/link';
 import {
   ChevronRight, Laptop, Loader2, RefreshCw, Search, Wifi, WifiOff, UserX, UserCheck, ShieldOff,
   Trash2, ScanFace, ShieldCheck, Clock, Monitor, Cpu, MemoryStick, HardDrive, Users, MapPin,
-  Network, Pencil, Save, ExternalLink, type LucideIcon,
+  Network, Pencil, Save, ExternalLink, User, Shield, type LucideIcon,
 } from 'lucide-react';
 import { useMutation } from '@tanstack/react-query';
 import { toast } from 'sonner';

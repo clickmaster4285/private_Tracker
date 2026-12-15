@@ -1499,11 +1499,10 @@ func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 			if srv := net.ParseIP(h.cfg.ServerIP).To4(); srv != nil && ip.Equal(srv) {
 				return apiErr(c, http.StatusBadRequest, "That is the Alpha server's own IP")
 			}
-			// Is this IP already another PC's static IP? Two PCs must never share one.
-			var otherMac, otherHost string
-			clash := h.pool.QueryRow(ctx, `SELECT mac, COALESCE(hostname,'') FROM os_deploy_pcs WHERE static_ip = $1 AND mac <> $2 LIMIT 1`, v, nm).
-				Scan(&otherMac, &otherHost) == nil
-			if clash {
+			// Is this IP already used by ANY other system — a saved static IP, or a live/current
+			// address another PC reports? Two systems must never share one IP.
+			otherUUID, otherMac, otherHost := h.ipHolder(ctx, v, machineUUID, nm)
+			if otherUUID != "" || otherMac != "" {
 				if !req.Swap {
 					other := otherHost
 					if other == "" {
@@ -1516,11 +1515,14 @@ func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 					})
 				}
 				swapMAC = otherMac
+				swapUUID = otherUUID
 				swapName = otherHost
 				if swapName == "" {
 					swapName = prettyMAC(otherMac)
 				}
-				swapUUID = h.machineIDByMAC(ctx, otherMac)
+				if swapUUID == "" && swapMAC != "" {
+					swapUUID = h.machineIDByMAC(ctx, swapMAC)
+				}
 			}
 			sec.StaticIP = v
 			sec.Gateway = gw
@@ -1618,6 +1620,27 @@ func (h *OSDeployHandler) SwapIP(c echo.Context) error {
 		return apiErr(c, http.StatusInternalServerError, "Queued this PC, but could not reach the other PC")
 	}
 	return c.JSON(http.StatusOK, map[string]any{"ok": true, "applied": "queued", "thisIp": bIP, "otherIp": aIP})
+}
+
+// ipHolder reports which OTHER system already uses IP v — first a saved static assignment, then a
+// live/current address another PC reports. Returns (machineUUID, normMAC, hostname); all empty when
+// the IP is free. selfUUID / selfMAC identify the PC being changed, so it never clashes with itself.
+func (h *OSDeployHandler) ipHolder(ctx context.Context, v, selfUUID, selfMAC string) (uuid, mac, host string) {
+	// 1) A deliberate static IP in OS Deployment.
+	if h.pool.QueryRow(ctx, `SELECT mac, COALESCE(hostname,'') FROM os_deploy_pcs WHERE static_ip = $1 AND mac <> $2 LIMIT 1`, v, selfMAC).
+		Scan(&mac, &host) == nil && mac != "" {
+		return h.machineIDByMAC(ctx, mac), mac, host
+	}
+	// 2) A live/current address another tracked PC reports (reduces DHCP clashes too).
+	var macRaw string
+	if h.pool.QueryRow(ctx, `SELECT id::text, COALESCE(mac_address,''), hostname FROM machines
+		WHERE id <> $1::uuid AND status <> 'disabled'
+		  AND (',' || replace(COALESCE(ip_addresses,''), ' ', '') || ',') LIKE '%,' || $2 || ',%'
+		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, selfUUID, v).
+		Scan(&uuid, &macRaw, &host) == nil {
+		return uuid, normMAC(macRaw), host
+	}
+	return "", "", ""
 }
 
 // deriveGateway returns the usual gateway for an IPv4's /24 subnet (x.y.z.1).
