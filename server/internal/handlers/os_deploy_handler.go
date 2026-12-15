@@ -1421,9 +1421,13 @@ func (h *OSDeployHandler) Wake(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]int{"sent": sent})
 }
 
-// RenameMachine handles PATCH /api/v1/machines/:id/identity {hostname, staticIp} from the PCs
-// page. It renames / re-IPs a PC by reusing OS Deployment's apply_identity push, so it works for
-// PCs installed through OS Deployment (a name change reboots the PC after ~45 s).
+// RenameMachine handles PATCH /api/v1/machines/:id/identity {hostname, staticIp, gateway} from the
+// PCs page. It renames / re-IPs ANY tracked PC via the apply_identity command the tracker already
+// handles — no OS Deployment row needed. A name change reboots the PC after ~45 s.
+//
+// The static IP keeps the PC on its CURRENT subnet: the gateway defaults to the subnet's .1
+// (overridable) and the prefix to /24, so a PC at 10.60.10.207 can be moved to 10.60.10.50 and
+// stay reachable. Empty staticIp switches the PC back to DHCP.
 func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 	if err := h.allowed(c); err != nil {
 		return err
@@ -1438,57 +1442,209 @@ func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 	if nm == "" {
 		return apiErr(c, http.StatusBadRequest, "This PC has no MAC address on record, so its name or IP cannot be changed from here.")
 	}
-	var id int64
-	if err := h.pool.QueryRow(ctx, `SELECT id FROM os_deploy_pcs WHERE mac = $1 LIMIT 1`, nm).Scan(&id); err != nil {
-		return apiErr(c, http.StatusBadRequest, "Changing the name or IP from here needs the PC to have been installed through OS Deployment.")
-	}
+
+	var ipsCSV string
+	_ = h.pool.QueryRow(ctx, `SELECT COALESCE(ip_addresses,'') FROM machines WHERE id = $1::uuid`, machineUUID).Scan(&ipsCSV)
+	myLiveIP := lowestLANIPv4(ipsCSV)
+
 	var req struct {
 		Hostname *string `json:"hostname"`
-		StaticIP *string `json:"staticIp"` // "" = switch the PC back to DHCP
+		StaticIP *string `json:"staticIp"` // "" = back to DHCP
+		Gateway  *string `json:"gateway"`  // optional; empty = subnet .1
+		Swap     bool    `json:"swap"`     // on an IP clash, exchange IPs with the PC that has it
 	}
 	if err := c.Bind(&req); err != nil {
 		return apiErr(c, http.StatusBadRequest, "Invalid request body")
 	}
-	identityChanged := false
+
+	sec := applyIdentitySecret{MAC: prettyMAC(nm), DNS: []string{}, Prefix: 24}
+	changed := false
+
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
 		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
 			return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
 		}
+		sec.Hostname = hn
 		if hn != "" {
-			var other string
-			if err := h.pool.QueryRow(ctx, `SELECT mac FROM os_deploy_pcs WHERE upper(hostname) = $1 AND id <> $2 LIMIT 1`, hn, id).Scan(&other); err == nil {
-				return apiErr(c, http.StatusConflict, "Another PC ("+prettyMAC(other)+") already uses the name "+hn)
+			changed = true
+		}
+	}
+
+	// A swap partner, filled when the entered IP is already another PC's static IP.
+	var swapMAC, swapUUID, swapName string
+
+	if req.StaticIP != nil {
+		v := strings.TrimSpace(*req.StaticIP)
+		if v == "" {
+			sec.ReleaseStatic = true // switch the NIC back to DHCP
+			changed = true
+		} else {
+			ip := net.ParseIP(v).To4()
+			if ip == nil {
+				return apiErr(c, http.StatusBadRequest, "Static IP must be an IPv4 address like 10.60.10.50")
+			}
+			v = ip.String()
+			gw := deriveGateway(ip)
+			if req.Gateway != nil && strings.TrimSpace(*req.Gateway) != "" {
+				g := net.ParseIP(strings.TrimSpace(*req.Gateway)).To4()
+				if g == nil {
+					return apiErr(c, http.StatusBadRequest, "Gateway must be an IPv4 address")
+				}
+				gw = g.String()
+			}
+			if v == gw {
+				return apiErr(c, http.StatusBadRequest, "The IP cannot be the gateway address")
+			}
+			if srv := net.ParseIP(h.cfg.ServerIP).To4(); srv != nil && ip.Equal(srv) {
+				return apiErr(c, http.StatusBadRequest, "That is the Alpha server's own IP")
+			}
+			// Is this IP already another PC's static IP? Two PCs must never share one.
+			var otherMac, otherHost string
+			clash := h.pool.QueryRow(ctx, `SELECT mac, COALESCE(hostname,'') FROM os_deploy_pcs WHERE static_ip = $1 AND mac <> $2 LIMIT 1`, v, nm).
+				Scan(&otherMac, &otherHost) == nil
+			if clash {
+				if !req.Swap {
+					other := otherHost
+					if other == "" {
+						other = prettyMAC(otherMac)
+					}
+					// 409 → the web offers "Swap IPs".
+					return c.JSON(http.StatusConflict, map[string]any{
+						"code": "ip_taken", "message": v + " is already assigned to " + other + ".",
+						"canSwap": true, "otherPc": other, "myIp": myLiveIP,
+					})
+				}
+				swapMAC = otherMac
+				swapName = otherHost
+				if swapName == "" {
+					swapName = prettyMAC(otherMac)
+				}
+				swapUUID = h.machineIDByMAC(ctx, otherMac)
+			}
+			sec.StaticIP = v
+			sec.Gateway = gw
+			changed = true
+		}
+	}
+
+	if !changed {
+		return c.JSON(http.StatusOK, map[string]any{"ok": true})
+	}
+
+	out := map[string]any{"ok": true, "applied": "queued"}
+
+	// Swap: give the other PC THIS PC's current IP (or DHCP if we don't know it), so neither is lost.
+	if swapMAC != "" {
+		otherSec := applyIdentitySecret{MAC: prettyMAC(swapMAC), DNS: []string{}, Prefix: 24}
+		if myLiveIP != "" {
+			if sip := net.ParseIP(myLiveIP).To4(); sip != nil {
+				otherSec.StaticIP = myLiveIP
+				otherSec.Gateway = deriveGateway(sip)
 			}
 		}
-		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET hostname = $2, updated_at = NOW() WHERE id = $1`, id, hn); err != nil {
-			return apiErr(c, http.StatusInternalServerError, "Failed to save")
+		if otherSec.StaticIP == "" {
+			otherSec.ReleaseStatic = true
 		}
-		identityChanged = true
+		_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE mac = $1`, swapMAC, otherSec.StaticIP)
+		if swapUUID != "" {
+			if err := h.queueIdentityCommand(ctx, swapUUID, otherSec); err != nil {
+				log.Printf("[machines] swap queue for %s: %v", prettyMAC(swapMAC), err)
+			}
+		}
+		out["swappedWith"] = swapName
 	}
-	if req.StaticIP != nil {
-		s, err := h.loadSettings(ctx)
-		if err != nil {
-			return apiErr(c, http.StatusInternalServerError, "Failed to load settings")
-		}
-		ip, err := h.validStaticIP(ctx, *req.StaticIP, id, s.StaticPrefix, s.StaticGateway)
-		if err != nil {
-			return apiErr(c, http.StatusBadRequest, err.Error())
-		}
-		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE id = $1`, id, ip); err != nil {
-			return apiErr(c, http.StatusConflict, "That static IP is already set for another PC")
-		}
-		identityChanged = true
-	}
-	out := map[string]any{"ok": true}
-	if identityChanged {
-		applied, detail := h.queueApplyIdentity(ctx, id)
-		out["applied"] = applied
-		if detail != "" {
-			out["detail"] = detail
-		}
+
+	// Keep OS Deployment in sync when this PC also has a row there (so both pages agree).
+	_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs
+		SET hostname = CASE WHEN $2 <> '' THEN $2 ELSE hostname END, static_ip = $3, updated_at = NOW()
+		WHERE mac = $1`, nm, sec.Hostname, sec.StaticIP)
+
+	if err := h.queueIdentityCommand(ctx, machineUUID, sec); err != nil {
+		log.Printf("[machines] queue apply_identity %s: %v", prettyMAC(nm), err)
+		return apiErr(c, http.StatusInternalServerError, "Could not queue the change to the PC")
 	}
 	return c.JSON(http.StatusOK, out)
+}
+
+// SwapIP handles POST /api/v1/machines/:id/swap-ip {otherId}. It exchanges the two PCs' current
+// IPs — each becomes a fixed IP equal to the other's address — so no IP is lost and none is shared.
+func (h *OSDeployHandler) SwapIP(c echo.Context) error {
+	if err := h.allowed(c); err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	aUUID := strings.TrimSpace(c.Param("id"))
+	var body struct {
+		OtherID string `json:"otherId"`
+	}
+	if err := c.Bind(&body); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	bUUID := strings.TrimSpace(body.OtherID)
+	if bUUID == "" || bUUID == aUUID {
+		return apiErr(c, http.StatusBadRequest, "Pick a different PC to swap with")
+	}
+
+	read := func(id string) (mac, ip string, ok bool) {
+		var macRaw, ipsCSV string
+		if err := h.pool.QueryRow(ctx, `SELECT COALESCE(mac_address,''), COALESCE(ip_addresses,'') FROM machines WHERE id = $1::uuid`, id).Scan(&macRaw, &ipsCSV); err != nil {
+			return "", "", false
+		}
+		return normMAC(macRaw), lowestLANIPv4(ipsCSV), true
+	}
+	aMac, aIP, aOK := read(aUUID)
+	bMac, bIP, bOK := read(bUUID)
+	if !aOK || !bOK {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	if aMac == "" || bMac == "" {
+		return apiErr(c, http.StatusBadRequest, "Both PCs need a MAC address on record to swap.")
+	}
+	if aIP == "" || bIP == "" {
+		return apiErr(c, http.StatusBadRequest, "Both PCs need a current IP address to swap.")
+	}
+
+	secA := applyIdentitySecret{MAC: prettyMAC(aMac), DNS: []string{}, Prefix: 24, StaticIP: bIP, Gateway: deriveGateway(net.ParseIP(bIP))}
+	secB := applyIdentitySecret{MAC: prettyMAC(bMac), DNS: []string{}, Prefix: 24, StaticIP: aIP, Gateway: deriveGateway(net.ParseIP(aIP))}
+
+	_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE mac = $1`, aMac, bIP)
+	_, _ = h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE mac = $1`, bMac, aIP)
+
+	if err := h.queueIdentityCommand(ctx, aUUID, secA); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Could not queue the change to this PC")
+	}
+	if err := h.queueIdentityCommand(ctx, bUUID, secB); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Queued this PC, but could not reach the other PC")
+	}
+	return c.JSON(http.StatusOK, map[string]any{"ok": true, "applied": "queued", "thisIp": bIP, "otherIp": aIP})
+}
+
+// deriveGateway returns the usual gateway for an IPv4's /24 subnet (x.y.z.1).
+func deriveGateway(ip net.IP) string {
+	v4 := ip.To4()
+	if v4 == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d.1", v4[0], v4[1], v4[2])
+}
+
+// queueIdentityCommand replaces any pending apply_identity for a PC with a fresh one and wakes it.
+func (h *OSDeployHandler) queueIdentityCommand(ctx context.Context, machineUUID string, sec applyIdentitySecret) error {
+	body, err := json.Marshal(sec)
+	if err != nil {
+		return err
+	}
+	_, _ = h.pool.Exec(ctx, `UPDATE machine_commands SET status='failed', error='replaced by a newer identity', secret='', updated_at=NOW()
+		WHERE machine_uuid = $1::uuid AND kind='apply_identity' AND status IN ('pending','sent')`, machineUUID)
+	if _, err := h.pool.Exec(ctx, `INSERT INTO machine_commands (machine_uuid, kind, target_user, secret)
+		VALUES ($1::uuid, 'apply_identity', '', $2)`, machineUUID, string(body)); err != nil {
+		return err
+	}
+	if h.notifyPC != nil {
+		h.notifyPC(machineUUID)
+	}
+	return nil
 }
 
 // UpdatePC handles PATCH /api/v1/os-deploy/pcs/:id {hostname, staticIp, keyId}.

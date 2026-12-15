@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   ChevronRight, Laptop, Loader2, RefreshCw, Search, Wifi, WifiOff, UserX, UserCheck, ShieldOff,
@@ -18,7 +18,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { machinesApi, type Machine } from '@/lib/api';
+import { machinesApi, ApiError, type Machine } from '@/lib/api';
 import { formatDateTime } from '@/lib/format';
 import { useMachineEvents } from '@/lib/useMachineEvents';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
@@ -99,6 +99,25 @@ const FILTERS: FilterDef[] = [
 
 function normalizeMac(s: string): string {
   return s.replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+}
+
+/** The PC's lowest LAN IPv4 as a string (''=none). Shown pre-filled in the detail panel. */
+function primaryIp(m: Machine): string {
+  let best = '';
+  let bestN = Number.POSITIVE_INFINITY;
+  for (const raw of m.ipAddresses ?? []) {
+    const ip = raw.trim();
+    const p = ip.split('.');
+    if (p.length !== 4) continue;
+    let n = 0, ok = true;
+    for (const part of p) {
+      const v = Number(part);
+      if (!Number.isInteger(v) || v < 0 || v > 255) { ok = false; break; }
+      n = n * 256 + v;
+    }
+    if (ok && n < bestN) { bestN = n; best = ip; }
+  }
+  return best;
 }
 
 /** A PC's lowest IPv4 as one number, so 10.60.20.9 sorts before 10.60.20.18 (not lexically).
@@ -473,18 +492,25 @@ function PcsPageInner() {
                         </td>
                         <td className="px-4 py-3">
                           {screen ? (
-                            <>
-                              {screen}
-                              {m.pcStatus?.userAtScreenIsEmployee && (
-                                <span className="ml-1 text-xs text-muted-foreground">(employee)</span>
-                              )}
+                            <div className="space-y-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <User className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                                <span className="font-medium">{screen}</span>
+                                {m.pcStatus?.userAtScreenIsEmployee && (
+                                  <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Employee</span>
+                                )}
+                              </div>
                               {m.pcStatus?.restrictionsPaused === 'tracking_stopped' && (
-                                <div className="text-xs text-amber-600">no restrictions — removed by an admin</div>
+                                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600">
+                                  <ShieldOff className="h-3 w-3" /> Restrictions removed
+                                </span>
                               )}
                               {m.pcStatus?.restrictionsPaused === 'admin_console' && (
-                                <div className="text-xs text-muted-foreground">no restrictions — Windows administrator</div>
+                                <span className="inline-flex items-center gap-1 rounded-full border bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                  <Shield className="h-3 w-3" /> Admin session · restrictions paused
+                                </span>
                               )}
-                            </>
+                            </div>
                           ) : (
                             <span className="text-muted-foreground">—</span>
                           )}
@@ -548,7 +574,7 @@ function PcsPageInner() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <PcDetailsSheet machine={detailPc} onClose={() => setDetailId(null)} onSaved={() => load(true)} />
+      <PcDetailsSheet machine={detailPc} others={machines} onClose={() => setDetailId(null)} onSaved={() => load(true)} />
     </div>
   );
 }
@@ -578,25 +604,60 @@ function Section({ title, icon: Icon, children }: { title: string; icon: LucideI
   );
 }
 
-function PcDetailsSheet({ machine, onClose, onSaved }: {
-  machine: Machine | null; onClose: () => void; onSaved: () => void;
+function PcDetailsSheet({ machine, others, onClose, onSaved }: {
+  machine: Machine | null; others: Machine[]; onClose: () => void; onSaved: () => void;
 }) {
   const [name, setName] = useState('');
   const [ip, setIp] = useState('');
+  const [gateway, setGateway] = useState('');
+  const [showGateway, setShowGateway] = useState(false);
+  const [swapWith, setSwapWith] = useState('');
   useEffect(() => {
-    if (machine) { setName(machine.hostname || ''); setIp(''); }
+    if (machine) { setName(machine.hostname || ''); setIp(primaryIp(machine)); setGateway(''); setShowGateway(false); setSwapWith(''); }
   }, [machine?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const save = useMutation({
-    mutationFn: (body: { hostname?: string; staticIp?: string }) => machinesApi.updateIdentity(machine!.id, body),
+  // PCs we can swap IPs with (any other PC that currently has an IP).
+  const swapChoices = useMemo(
+    () => others.filter((o) => machine && o.id !== machine.id && primaryIp(o) !== '')
+      .sort((a, b) => (a.hostname || a.machineId).localeCompare(b.hostname || b.machineId)),
+    [others, machine?.id], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const swap = useMutation({
+    mutationFn: (otherId: string) => machinesApi.swapIp(machine!.id, otherId),
     onSuccess: (r) => {
-      if (r.applied === 'queued') toast.success('Sent to the PC', { description: 'Applied within seconds — a name change restarts the PC after ~45 s.' });
-      else if (r.applied === 'saved_only') toast.success('Saved', { description: r.detail || 'The tracker is offline; it applies this when it comes back.' });
-      else toast.success('Saved');
-      setIp('');
+      toast.success('IPs swapped', { description: `This PC → ${r.thisIp}, the other PC → ${r.otherIp}. Applied on both within seconds.` });
+      setSwapWith('');
       onSaved();
     },
     onError: (e) => toast.error(errMsg(e)),
+  });
+
+  const lastBody = useRef<{ hostname?: string; staticIp?: string; gateway?: string; swap?: boolean }>({});
+  const save = useMutation({
+    mutationFn: (body: { hostname?: string; staticIp?: string; gateway?: string; swap?: boolean }) => {
+      lastBody.current = body;
+      return machinesApi.updateIdentity(machine!.id, body);
+    },
+    onSuccess: (r) => {
+      const swapped = r.swappedWith ? ` IPs swapped with ${r.swappedWith}.` : '';
+      if (r.applied === 'queued') toast.success('Sent to the PC', { description: 'Applied within seconds — a name change restarts the PC after ~45 s.' + swapped });
+      else if (r.applied === 'saved_only') toast.success('Saved', { description: r.detail || 'The tracker is offline; it applies this when it comes back.' });
+      else toast.success('Saved');
+      setIp(''); setGateway('');
+      onSaved();
+    },
+    onError: (e) => {
+      // 409 = the IP is already another PC's. Offer to swap the two PCs' IPs.
+      if (e instanceof ApiError && e.status === 409) {
+        toast.error(errMsg(e), {
+          description: 'Swap exchanges the two PCs’ IPs so neither is lost.',
+          action: { label: 'Swap IPs', onClick: () => save.mutate({ ...lastBody.current, swap: true }) },
+          duration: 10000,
+        });
+        return;
+      }
+      toast.error(errMsg(e));
+    },
   });
 
   const m = machine;
@@ -604,14 +665,19 @@ function PcDetailsSheet({ machine, onClose, onSaved }: {
   const screen = m?.online ? m.pcStatus?.userAtScreen : '';
   const place = m ? [m.seat, m.room && `Room ${m.room}`, m.floor && `Floor ${m.floor}`].filter(Boolean).join(', ') : '';
   const employees = (m?.assignments ?? []).filter((a) => a.status !== 'removing').map((a) => a.employeeName || a.employeeId);
+  const currentIp = m ? primaryIp(m) : '';
   const nameChanged = !!m && name.trim().toUpperCase() !== (m.hostname || '').toUpperCase();
+  const ipChanged = ip.trim() !== currentIp; // field is pre-filled with the current IP
   const ipEntered = ip.trim() !== '';
+  // Gateway suggested from the entered IP's subnet (x.y.z.1).
+  const autoGateway = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip.trim())
+    ? ip.trim().split('.').slice(0, 3).join('.') + '.1' : '';
 
   const onSave = () => {
-    const body: { hostname?: string; staticIp?: string } = {};
+    const body: { hostname?: string; staticIp?: string; gateway?: string } = {};
     if (nameChanged) body.hostname = name.trim();
-    if (ipEntered) body.staticIp = ip.trim();
-    if (!body.hostname && body.staticIp === undefined) return;
+    if (ipChanged) { body.staticIp = ip.trim(); if (ipEntered && gateway.trim()) body.gateway = gateway.trim(); }
+    if (body.hostname === undefined && body.staticIp === undefined) return;
     save.mutate(body);
   };
 
@@ -640,21 +706,72 @@ function PcDetailsSheet({ machine, onClose, onSaved }: {
                       onChange={(e) => setName(e.target.value.toUpperCase())} placeholder="e.g. CAU-OFFICE-07" />
                   </div>
                   <div className="space-y-1.5">
-                    <Label htmlFor="pc-ip">Static IP</Label>
+                    <Label htmlFor="pc-ip">IP address</Label>
                     <Input id="pc-ip" value={ip} onChange={(e) => setIp(e.target.value.trim())}
-                      placeholder="e.g. 10.60.20.21 — leave empty to keep current" />
+                      placeholder="e.g. 10.60.10.50 — clear for DHCP" />
                     <p className="text-xs text-muted-foreground">
-                      Current: <span className="font-mono">{m.ipAddresses.join(', ') || '—'}</span>. Entering an address
-                      gives the PC that fixed IP.
+                      {currentIp
+                        ? <>Showing the PC&apos;s current address. Change it to move the PC to a different fixed IP on its network{autoGateway && <> (gateway <span className="font-mono">{gateway.trim() || autoGateway}</span>)</>}, or clear it for automatic (DHCP).</>
+                        : <>Enter an address to give the PC a fixed IP{autoGateway && <> (gateway <span className="font-mono">{gateway.trim() || autoGateway}</span>)</>}.</>}
                     </p>
+                    {ipEntered && (
+                      showGateway ? (
+                        <div className="pt-1">
+                          <Label htmlFor="pc-gw" className="text-xs">Gateway</Label>
+                          <Input id="pc-gw" value={gateway} onChange={(e) => setGateway(e.target.value.trim())}
+                            placeholder={autoGateway || 'e.g. 10.60.10.1'} />
+                        </div>
+                      ) : (
+                        <button type="button" onClick={() => setShowGateway(true)}
+                          className="text-xs text-primary hover:underline">Set gateway manually</button>
+                      )
+                    )}
                   </div>
-                  <Button size="sm" disabled={save.isPending || (!nameChanged && !ipEntered)} onClick={onSave}>
+                  <Button size="sm" disabled={save.isPending || (!nameChanged && !ipChanged)} onClick={onSave}>
                     {save.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
                     Save changes
                   </Button>
                   <p className="text-[11px] text-muted-foreground">
-                    Works for PCs installed through OS Deployment. A name change restarts the PC after ~45 s.
+                    The tracker applies this on the PC within seconds. A name change restarts the PC after ~45 s.
+                    Clear the IP and save to return the PC to automatic (DHCP).
                   </p>
+
+                  {/* Swap IP with another PC */}
+                  <div className="mt-1 space-y-1.5 border-t pt-3">
+                    <Label htmlFor="pc-swap">Swap IP with another PC</Label>
+                    <div className="flex gap-2">
+                      <select
+                        id="pc-swap"
+                        value={swapWith}
+                        onChange={(e) => setSwapWith(e.target.value)}
+                        className="h-9 flex-1 rounded-md border border-input bg-background px-2 text-sm"
+                      >
+                        <option value="">Choose a PC…</option>
+                        {swapChoices.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {(o.hostname || o.machineId)} · {primaryIp(o)}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!swapWith || swap.isPending}
+                        onClick={() => {
+                          const other = swapChoices.find((o) => o.id === swapWith);
+                          if (!other) return;
+                          if (!window.confirm(`Swap IPs: ${m.hostname || m.machineId} (${currentIp || '—'}) ↔ ${other.hostname || other.machineId} (${primaryIp(other)})?`)) return;
+                          swap.mutate(swapWith);
+                        }}
+                      >
+                        {swap.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                        Swap
+                      </Button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Each PC takes the other&apos;s address, so no two PCs ever share one IP.
+                    </p>
+                  </div>
                 </div>
               </Section>
 

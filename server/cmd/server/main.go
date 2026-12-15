@@ -611,6 +611,7 @@ func main() {
 	osDeployHandler.Start(sweepCtx)
 	// Rename / change the IP of a PC from the PCs page (reuses OS Deployment's apply_identity push).
 	machinesAdmin.PATCH("/:id/identity", osDeployHandler.RenameMachine)
+	machinesAdmin.POST("/:id/swap-ip", osDeployHandler.SwapIP) // exchange two PCs' IPs
 
 	// Network Deploy: scan a subnet for online PCs, show what we know about each, and push the
 	// tracker to one PC (remote install with that PC's admin account) or hand back a command.

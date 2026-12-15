@@ -620,9 +620,14 @@ export const machinesApi = {
    * applies it within seconds — a rename reboots the PC after ~45 s. Send staticIp:'' for DHCP.
    * applied: 'queued' = pushed to the PC now; 'saved_only' = kept for later (tracker offline).
    */
-  updateIdentity: (machineId: string, body: { hostname?: string; staticIp?: string }) =>
-    request<{ ok: boolean; applied?: 'queued' | 'saved_only'; detail?: string }>(
+  updateIdentity: (machineId: string, body: { hostname?: string; staticIp?: string; gateway?: string; swap?: boolean }) =>
+    request<{ ok: boolean; applied?: 'queued' | 'saved_only'; detail?: string; swappedWith?: string }>(
       '/machines/' + machineId + '/identity', { method: 'PATCH', body },
+    ),
+  /** Exchange this PC's IP with another PC's — each takes the other's address. */
+  swapIp: (machineId: string, otherId: string) =>
+    request<{ ok: boolean; applied?: 'queued'; thisIp?: string; otherIp?: string }>(
+      '/machines/' + machineId + '/swap-ip', { method: 'POST', body: { otherId } },
     ),
   /**
    * "Remove restrictions" (stopped: true) / "Re-add restrictions" (stopped: false) for ONE employee

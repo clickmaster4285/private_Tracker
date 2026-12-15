@@ -44,6 +44,19 @@ function errMsg(e: unknown) {
   return e instanceof Error ? e.message : 'Something went wrong';
 }
 
+/** An IPv4 as one number for ascending sort (10.60.10.9 before 10.60.10.18); blanks sort last. */
+function ipNum(ip: string): number {
+  const p = (ip || '').trim().split('.');
+  if (p.length !== 4) return Number.POSITIVE_INFINITY;
+  let n = 0;
+  for (const part of p) {
+    const v = Number(part);
+    if (!Number.isInteger(v) || v < 0 || v > 255) return Number.POSITIVE_INFINITY;
+    n = n * 256 + v;
+  }
+  return n;
+}
+
 // ─── Settings ────────────────────────────────────────────────────────────────
 
 function SettingsDialog({ open, onOpenChange, overview }: {
@@ -552,7 +565,12 @@ function OsDeploymentInner() {
     return () => obs.disconnect();
   }, [query.hasNextPage, query.isFetchingNextPage, query.fetchNextPage]);
 
-  const rows = useMemo(() => query.data?.pages.flatMap((p) => p.data) ?? [], [query.data]);
+  const rows = useMemo(() => {
+    const all = query.data?.pages.flatMap((p) => p.data) ?? [];
+    // Installed PCs are easiest to scan in IP order; the New-PCs tab keeps its status order.
+    if (!installedView) return all;
+    return [...all].sort((a, b) => ipNum(a.ip) - ipNum(b.ip) || a.computerName.localeCompare(b.computerName));
+  }, [query.data, installedView]);
   const ov = overview.data;
   const counts: Record<string, number | undefined> = ov?.counts ?? {};
   const waitingAll = (counts.waiting ?? 0) + (counts.planned ?? 0);
