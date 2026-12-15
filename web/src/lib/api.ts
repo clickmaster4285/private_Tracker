@@ -616,6 +616,15 @@ export const machinesApi = {
   uninstall: (machineId: string) =>
     request<{ status: 'queued' | 'already_queued' }>('/machines/' + machineId + '/uninstall', { method: 'POST' }),
   /**
+   * Change the PC's Windows computer name and/or static IP (OS-deployed PCs only). The tracker
+   * applies it within seconds — a rename reboots the PC after ~45 s. Send staticIp:'' for DHCP.
+   * applied: 'queued' = pushed to the PC now; 'saved_only' = kept for later (tracker offline).
+   */
+  updateIdentity: (machineId: string, body: { hostname?: string; staticIp?: string }) =>
+    request<{ ok: boolean; applied?: 'queued' | 'saved_only'; detail?: string }>(
+      '/machines/' + machineId + '/identity', { method: 'PATCH', body },
+    ),
+  /**
    * "Remove restrictions" (stopped: true) / "Re-add restrictions" (stopped: false) for ONE employee
    * on ONE PC (company admin only). minutes 15..1440 = they come back on by themselves after that;
    * left out = until an admin re-adds them.

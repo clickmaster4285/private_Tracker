@@ -4,12 +4,16 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   ChevronRight, Laptop, Loader2, RefreshCw, Search, Wifi, WifiOff, UserX, UserCheck, ShieldOff,
-  Trash2, ScanFace, ShieldCheck, Clock, type LucideIcon,
+  Trash2, ScanFace, ShieldCheck, Clock, Monitor, Cpu, MemoryStick, HardDrive, Users, MapPin,
+  Network, Pencil, Save, ExternalLink, type LucideIcon,
 } from 'lucide-react';
+import { useMutation } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -195,6 +199,11 @@ function PcsPageInner() {
         }),
     [machines, filters.q, filters.status],
   );
+
+  // ─── detail panel ────────────────────────────────────────────────────────
+  const [detailId, setDetailId] = useState<string | null>(null);
+  // Read the live machine so the open panel refreshes with each poll.
+  const detailPc = useMemo(() => machines.find((m) => m.id === detailId) ?? null, [machines, detailId]);
 
   // ─── bulk selection ──────────────────────────────────────────────────────
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -424,8 +433,12 @@ function PcsPageInner() {
                     const screen = m.online ? m.pcStatus?.userAtScreen : '';
                     const isSel = selected.has(m.id);
                     return (
-                      <tr key={m.id} className={isSel ? 'bg-primary/5' : 'hover:bg-muted/40'}>
-                        <td className="px-4 py-3">
+                      <tr
+                        key={m.id}
+                        onClick={() => setDetailId(m.id)}
+                        className={`cursor-pointer ${isSel ? 'bg-primary/5' : 'hover:bg-muted/40'}`}
+                      >
+                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                           <input
                             type="checkbox"
                             aria-label={`Select ${m.hostname || m.machineId}`}
@@ -434,9 +447,9 @@ function PcsPageInner() {
                           />
                         </td>
                         <td className="px-4 py-3">
-                          <Link href={`/device-specs/pcs/${m.id}`} className="font-medium hover:underline">
+                          <button onClick={() => setDetailId(m.id)} className="text-left font-medium hover:text-primary hover:underline">
                             {m.hostname || m.machineId}
-                          </Link>
+                          </button>
                           <div className="text-xs text-muted-foreground">
                             {[m.hardware?.manufacturer, m.hardware?.model].filter(Boolean).join(' ')}
                           </div>
@@ -476,7 +489,7 @@ function PcsPageInner() {
                             <span className="text-muted-foreground">—</span>
                           )}
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
                           {liveAssign.length === 0 ? (
                             <span className="text-muted-foreground">none</span>
                           ) : (
@@ -490,11 +503,9 @@ function PcsPageInner() {
                         <td className="px-4 py-3 text-xs">{m.clientVersion || '—'}</td>
                         <td className="px-4 py-3 text-xs">{formatDateTime(m.lastSeenAt)}</td>
                         <td className="px-4 py-3 text-right">
-                          <Link href={`/device-specs/pcs/${m.id}`}>
-                            <Button variant="ghost" size="sm">
-                              Manage <ChevronRight className="ml-1 h-4 w-4" />
-                            </Button>
-                          </Link>
+                          <Button variant="ghost" size="sm" onClick={() => setDetailId(m.id)}>
+                            Details <ChevronRight className="ml-1 h-4 w-4" />
+                          </Button>
                         </td>
                       </tr>
                     );
@@ -536,7 +547,156 @@ function PcsPageInner() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <PcDetailsSheet machine={detailPc} onClose={() => setDetailId(null)} onSaved={() => load(true)} />
     </div>
+  );
+}
+
+// ─── detail panel ──────────────────────────────────────────────────────────
+
+function Field({ label, value, mono }: { label: React.ReactNode; value?: React.ReactNode; mono?: boolean }) {
+  const empty = value === undefined || value === null || value === '';
+  return (
+    <div className="flex items-start justify-between gap-4 py-1.5 text-sm">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className={`text-right ${mono ? 'font-mono text-xs' : ''}`}>
+        {empty ? <span className="text-muted-foreground">—</span> : value}
+      </span>
+    </div>
+  );
+}
+
+function Section({ title, icon: Icon, children }: { title: string; icon: LucideIcon; children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg border p-3">
+      <div className="mb-1 flex items-center gap-2 text-sm font-semibold">
+        <Icon className="h-4 w-4 text-primary" /> {title}
+      </div>
+      <div className="divide-y">{children}</div>
+    </div>
+  );
+}
+
+function PcDetailsSheet({ machine, onClose, onSaved }: {
+  machine: Machine | null; onClose: () => void; onSaved: () => void;
+}) {
+  const [name, setName] = useState('');
+  const [ip, setIp] = useState('');
+  useEffect(() => {
+    if (machine) { setName(machine.hostname || ''); setIp(''); }
+  }, [machine?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const save = useMutation({
+    mutationFn: (body: { hostname?: string; staticIp?: string }) => machinesApi.updateIdentity(machine!.id, body),
+    onSuccess: (r) => {
+      if (r.applied === 'queued') toast.success('Sent to the PC', { description: 'Applied within seconds — a name change restarts the PC after ~45 s.' });
+      else if (r.applied === 'saved_only') toast.success('Saved', { description: r.detail || 'The tracker is offline; it applies this when it comes back.' });
+      else toast.success('Saved');
+      setIp('');
+      onSaved();
+    },
+    onError: (e) => toast.error(errMsg(e)),
+  });
+
+  const m = machine;
+  const hw = m?.hardware;
+  const screen = m?.online ? m.pcStatus?.userAtScreen : '';
+  const place = m ? [m.seat, m.room && `Room ${m.room}`, m.floor && `Floor ${m.floor}`].filter(Boolean).join(', ') : '';
+  const employees = (m?.assignments ?? []).filter((a) => a.status !== 'removing').map((a) => a.employeeName || a.employeeId);
+  const nameChanged = !!m && name.trim().toUpperCase() !== (m.hostname || '').toUpperCase();
+  const ipEntered = ip.trim() !== '';
+
+  const onSave = () => {
+    const body: { hostname?: string; staticIp?: string } = {};
+    if (nameChanged) body.hostname = name.trim();
+    if (ipEntered) body.staticIp = ip.trim();
+    if (!body.hostname && body.staticIp === undefined) return;
+    save.mutate(body);
+  };
+
+  return (
+    <Sheet open={!!m} onOpenChange={(v) => { if (!v) onClose(); }}>
+      <SheetContent className="w-full overflow-y-auto sm:max-w-lg">
+        {m && (
+          <>
+            <SheetHeader>
+              <SheetTitle className="flex items-center gap-2">
+                <Monitor className="h-5 w-5 text-primary" /> {m.hostname || m.machineId}
+              </SheetTitle>
+              <SheetDescription className="flex flex-wrap items-center gap-2">
+                <OnlineBadge online={m.online} />
+                {m.clientVersion && <span className="text-xs">Tracker v{m.clientVersion.replace(/\.0$/, '')}</span>}
+              </SheetDescription>
+            </SheetHeader>
+
+            <div className="mt-4 space-y-3">
+              {/* Change name / IP */}
+              <Section title="Name & IP" icon={Pencil}>
+                <div className="space-y-3 py-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="pc-name">Computer name</Label>
+                    <Input id="pc-name" value={name} maxLength={15}
+                      onChange={(e) => setName(e.target.value.toUpperCase())} placeholder="e.g. CAU-OFFICE-07" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="pc-ip">Static IP</Label>
+                    <Input id="pc-ip" value={ip} onChange={(e) => setIp(e.target.value.trim())}
+                      placeholder="e.g. 10.60.20.21 — leave empty to keep current" />
+                    <p className="text-xs text-muted-foreground">
+                      Current: <span className="font-mono">{m.ipAddresses.join(', ') || '—'}</span>. Entering an address
+                      gives the PC that fixed IP.
+                    </p>
+                  </div>
+                  <Button size="sm" disabled={save.isPending || (!nameChanged && !ipEntered)} onClick={onSave}>
+                    {save.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                    Save changes
+                  </Button>
+                  <p className="text-[11px] text-muted-foreground">
+                    Works for PCs installed through OS Deployment. A name change restarts the PC after ~45 s.
+                  </p>
+                </div>
+              </Section>
+
+              <Section title="Network" icon={Network}>
+                <Field label="IP address" value={m.ipAddresses.join(', ')} mono />
+                <Field label="MAC address" value={m.macAddress} mono />
+                <Field label="At the screen" value={screen || undefined} />
+              </Section>
+
+              <Section title="System" icon={Cpu}>
+                <Field label="Operating system" value={[m.osName, m.osVersion].filter(Boolean).join(' ')} />
+                <Field label="Maker / model" value={[hw?.manufacturer, hw?.model].filter(Boolean).join(' ')} />
+                <Field label="Serial number" value={hw?.serial} mono />
+                <Field label="Processor" value={hw?.cpu ? `${hw.cpu}${hw.cores ? ` (${hw.cores} cores)` : ''}` : ''} />
+                <Field label={<span className="inline-flex items-center gap-1"><MemoryStick className="h-3.5 w-3.5" /> Memory</span>}
+                  value={hw?.ramMb ? `${(hw.ramMb / 1024).toFixed(1)} GB` : ''} />
+                <Field label={<span className="inline-flex items-center gap-1"><HardDrive className="h-3.5 w-3.5" /> Disk</span>}
+                  value={hw?.diskGb ? `${hw.diskGb} GB${hw.diskFreeGb !== undefined && hw.diskFreeGb !== null ? ` (${hw.diskFreeGb} GB free)` : ''}` : ''} />
+              </Section>
+
+              <Section title="People & place" icon={Users}>
+                <Field label="Employees" value={employees.length ? employees.join(', ') : undefined} />
+                <Field label={<span className="inline-flex items-center gap-1"><MapPin className="h-3.5 w-3.5" /> Seat</span>} value={place || undefined} />
+              </Section>
+
+              <Section title="Tracker" icon={ShieldCheck}>
+                <Field label="Version" value={m.clientVersion ? `v${m.clientVersion.replace(/\.0$/, '')}` : ''} />
+                <Field label="Face Gate" value={m.faceGate ? 'On' : 'Off'} />
+                <Field label="Registered" value={m.registeredAt ? formatDateTime(m.registeredAt) : ''} />
+                <Field label="Last seen" value={m.lastSeenAt ? formatDateTime(m.lastSeenAt) : ''} />
+              </Section>
+
+              <Button asChild variant="outline" className="w-full">
+                <Link href={`/device-specs/pcs/${m.id}`}>
+                  <ExternalLink className="mr-2 h-4 w-4" /> Open full PC page
+                </Link>
+              </Button>
+            </div>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
   );
 }
 

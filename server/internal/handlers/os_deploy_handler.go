@@ -1108,15 +1108,20 @@ type osDeployPC struct {
 // liveActivity fills the live fields of p (raw MAC in mac).
 func (h *OSDeployHandler) liveActivity(ctx context.Context, p *osDeployPC, mac string) {
 	now := time.Now()
-	var ver string
+	var ver, liveIPs string
 	var seen time.Time
-	tracked := h.pool.QueryRow(ctx, `SELECT COALESCE(client_version, ''), last_seen_at FROM machines
+	tracked := h.pool.QueryRow(ctx, `SELECT COALESCE(client_version, ''), last_seen_at, COALESCE(ip_addresses, '') FROM machines
 		WHERE regexp_replace(lower(mac_address), '[^0-9a-f]', '', 'g') LIKE '%' || $1 || '%'
-		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&ver, &seen) == nil
+		ORDER BY last_seen_at DESC NULLS LAST LIMIT 1`, mac).Scan(&ver, &seen, &liveIPs) == nil
 	if tracked {
 		p.TrackerVersion = strings.TrimSuffix(ver, ".0")
 		p.TrackerLastSeenAt = &seen
 		p.TrackerOnline = now.Sub(seen) < 3*time.Minute && now.Sub(seen) > -time.Minute
+		// Show the PC's CURRENT address (from the live machines row), not the one captured at
+		// install time, so the installed view never shows a stale IP.
+		if live := lowestLANIPv4(liveIPs); live != "" {
+			p.IP = live
+		}
 	}
 	// Drivers installing right now (first start, after the tracker): show that before anything else.
 	if p.DriversTotal > 0 && p.DriversDone < p.DriversTotal && p.DriversUpdatedAt != nil {
@@ -1416,6 +1421,76 @@ func (h *OSDeployHandler) Wake(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]int{"sent": sent})
 }
 
+// RenameMachine handles PATCH /api/v1/machines/:id/identity {hostname, staticIp} from the PCs
+// page. It renames / re-IPs a PC by reusing OS Deployment's apply_identity push, so it works for
+// PCs installed through OS Deployment (a name change reboots the PC after ~45 s).
+func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
+	if err := h.allowed(c); err != nil {
+		return err
+	}
+	ctx := c.Request().Context()
+	machineUUID := strings.TrimSpace(c.Param("id"))
+	var mac string
+	if err := h.pool.QueryRow(ctx, `SELECT COALESCE(mac_address,'') FROM machines WHERE id = $1::uuid`, machineUUID).Scan(&mac); err != nil {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	nm := normMAC(mac)
+	if nm == "" {
+		return apiErr(c, http.StatusBadRequest, "This PC has no MAC address on record, so its name or IP cannot be changed from here.")
+	}
+	var id int64
+	if err := h.pool.QueryRow(ctx, `SELECT id FROM os_deploy_pcs WHERE mac = $1 LIMIT 1`, nm).Scan(&id); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Changing the name or IP from here needs the PC to have been installed through OS Deployment.")
+	}
+	var req struct {
+		Hostname *string `json:"hostname"`
+		StaticIP *string `json:"staticIp"` // "" = switch the PC back to DHCP
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	identityChanged := false
+	if req.Hostname != nil {
+		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
+		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
+			return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
+		}
+		if hn != "" {
+			var other string
+			if err := h.pool.QueryRow(ctx, `SELECT mac FROM os_deploy_pcs WHERE upper(hostname) = $1 AND id <> $2 LIMIT 1`, hn, id).Scan(&other); err == nil {
+				return apiErr(c, http.StatusConflict, "Another PC ("+prettyMAC(other)+") already uses the name "+hn)
+			}
+		}
+		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET hostname = $2, updated_at = NOW() WHERE id = $1`, id, hn); err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to save")
+		}
+		identityChanged = true
+	}
+	if req.StaticIP != nil {
+		s, err := h.loadSettings(ctx)
+		if err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to load settings")
+		}
+		ip, err := h.validStaticIP(ctx, *req.StaticIP, id, s.StaticPrefix, s.StaticGateway)
+		if err != nil {
+			return apiErr(c, http.StatusBadRequest, err.Error())
+		}
+		if _, err := h.pool.Exec(ctx, `UPDATE os_deploy_pcs SET static_ip = $2, updated_at = NOW() WHERE id = $1`, id, ip); err != nil {
+			return apiErr(c, http.StatusConflict, "That static IP is already set for another PC")
+		}
+		identityChanged = true
+	}
+	out := map[string]any{"ok": true}
+	if identityChanged {
+		applied, detail := h.queueApplyIdentity(ctx, id)
+		out["applied"] = applied
+		if detail != "" {
+			out["detail"] = detail
+		}
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
 // UpdatePC handles PATCH /api/v1/os-deploy/pcs/:id {hostname, staticIp, keyId}.
 // For an already-installed PC, hostname/staticIp changes also queue apply_identity so the
 // tracker applies them on Windows (name change reboots the PC).
@@ -1552,7 +1627,7 @@ type applyIdentitySecret struct {
 	Prefix        int      `json:"prefix"`
 	Gateway       string   `json:"gateway"`
 	DNS           []string `json:"dns"`
-	MAC           string   `json:"mac"` // pretty MAC for Get-NetAdapter match
+	MAC           string   `json:"mac"`           // pretty MAC for Get-NetAdapter match
 	ReleaseStatic bool     `json:"releaseStatic"` // empty staticIp → enable DHCP on the PC
 }
 

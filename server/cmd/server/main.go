@@ -609,6 +609,8 @@ func main() {
 	machineSelf.GET("/driver-plan", osDeployHandler.MachineDriverPlan) // tracker 0.0.50+: install drivers on running PCs
 	machineSelf.POST("/driver-report", osDeployHandler.MachineDriverReport)
 	osDeployHandler.Start(sweepCtx)
+	// Rename / change the IP of a PC from the PCs page (reuses OS Deployment's apply_identity push).
+	machinesAdmin.PATCH("/:id/identity", osDeployHandler.RenameMachine)
 
 	// Network Deploy: scan a subnet for online PCs, show what we know about each, and push the
 	// tracker to one PC (remote install with that PC's admin account) or hand back a command.
