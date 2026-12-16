@@ -52,7 +52,10 @@ function isStale(m: Machine): boolean {
 function matchesStatus(m: Machine, status: string): boolean {
   switch (status) {
     case 'online': return m.online;
-    case 'offline': return !m.online;
+    // Updating PCs are counted on their own, not as "offline" — the agent is briefly
+    // down to replace itself during an update, which is not a real outage.
+    case 'offline': return !m.online && !m.updating;
+    case 'updating': return !!m.updating;
     case 'assigned': return liveAssignments(m).length > 0;
     case 'unassigned': return liveAssignments(m).length === 0;
     case 'restrictions_off': return hasRestrictionsOff(m);
@@ -88,6 +91,7 @@ interface BulkAction {
 const FILTERS: FilterDef[] = [
   { key: '', label: 'All PCs', icon: Laptop, tint: 'bg-muted text-foreground', value: 'text-foreground', card: true },
   { key: 'online', label: 'Online', icon: Wifi, tint: 'bg-emerald-500/10 text-emerald-600', value: 'text-emerald-600', card: true },
+  { key: 'updating', label: 'Updating', icon: RefreshCw, tint: 'bg-amber-500/10 text-amber-600', value: 'text-amber-600', card: true },
   { key: 'offline', label: 'Offline', icon: WifiOff, tint: 'bg-muted text-muted-foreground', value: 'text-muted-foreground', card: true },
   { key: 'assigned', label: 'Assigned', icon: UserCheck, tint: 'bg-teal-500/10 text-teal-600', value: 'text-teal-600' },
   { key: 'unassigned', label: 'No employees', icon: UserX, tint: 'bg-sky-500/10 text-sky-600', value: 'text-sky-600', card: true },
