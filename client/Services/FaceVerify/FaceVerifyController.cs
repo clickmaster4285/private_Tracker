@@ -23,6 +23,16 @@ public sealed class FaceVerifyController : IDisposable
     private int _poseIndex;
     private int _poseFailStreak;
     private bool _requireHeadTurn;
+    private string _challengeGesture = ""; // "left" | "right" | "nod", chosen at random per unlock
+
+    /// <summary>Directional liveness prompt for the chosen random gesture.</summary>
+    private string GesturePrompt() => _challengeGesture switch
+    {
+        "left" => "Liveness check: slowly turn your head to your LEFT.",
+        "right" => "Liveness check: slowly turn your head to your RIGHT.",
+        "nod" => "Liveness check: slowly nod your head down, then up.",
+        _ => "Look at the camera and slowly turn your head left, then right.",
+    };
     private bool _frontVerifiedThisRun;
     private double _effectiveThreshold = 0.8;
     private const double FaceGateUnlockThreshold = 0.6;
@@ -198,14 +208,25 @@ public sealed class FaceVerifyController : IDisposable
             // ALPHA_FACE_REQUIRE_HEAD_TURN=false falls back to the old motion-only check.
             _requireHeadTurn = Environment.GetEnvironmentVariable("ALPHA_FACE_REQUIRE_HEAD_TURN")
                 is not ("0" or "false" or "False" or "FALSE");
-            _engine = new FaceRecognitionEngine { SharedFramesOnly = trackerOwnsCamera, RequireHeadTurn = _requireHeadTurn };
+            // Pick a RANDOM gesture per unlock (simple mode only): a pre-recorded replay cannot know
+            // which gesture will be demanded, so it fails. The multi-pose "first" wizard turns the
+            // head on its own, so it keeps the both-turns check.
+            _challengeGesture = (_requireHeadTurn && _mode != "first")
+                ? new[] { "left", "right", "nod" }[Random.Shared.Next(3)]
+                : "";
+            _engine = new FaceRecognitionEngine
+            {
+                SharedFramesOnly = trackerOwnsCamera,
+                RequireHeadTurn = _requireHeadTurn,
+                RequiredGesture = _challengeGesture,
+            };
             await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold,
                 floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0), _cts.Token);
 
             StatusDetail = _mode == "first"
                 ? $"Step {_poseIndex + 1} of {_poseQueue.Count}: {FacePoseCatalog.Label(CurrentPoseId() ?? "front")}"
                 : _requireHeadTurn
-                    ? "Look at the camera and slowly turn your head left, then right."
+                    ? GesturePrompt()
                     : "Keep looking at the camera.";
             RaiseChanged();
 
@@ -479,10 +500,16 @@ public sealed class FaceVerifyController : IDisposable
             }
 
             if (result.Detail is "no_face" or "multiple_faces" or "low_quality" or "pad_static" or "failed"
-                or "align_failed" or "no_templates" or "too_far" or "too_close"
+                or "align_failed" or "no_templates" or "too_far" or "too_close" or "turn_head"
                 || result.Detail.StartsWith("detect_error", StringComparison.Ordinal))
             {
-                if (result.Detail.StartsWith("streak_", StringComparison.Ordinal)
+                if (result.Detail == "turn_head")
+                {
+                    // Face recognised; now the liveness gesture. Guidance, not an error.
+                    StatusIsProblem = false;
+                    StatusDetail = GesturePrompt();
+                }
+                else if (result.Detail.StartsWith("streak_", StringComparison.Ordinal)
                     || result.Detail == "spacing")
                 {
                     StatusIsProblem = false;
@@ -497,7 +524,7 @@ public sealed class FaceVerifyController : IDisposable
                         "multiple_faces" => "More than one person is in front of the camera. Only you may be in view. "
                             + "The screen unlocks once only your face is visible.",
                         "pad_static" => _requireHeadTurn
-                            ? "Liveness check: turn your head slowly left, then right."
+                            ? GesturePrompt()
                             : "Please move slightly. A static image was rejected.",
                         "low_quality" => "Please move closer or improve the lighting.",
                         "too_far" => "Too far. Please sit 50 to 70 cm from the camera.",

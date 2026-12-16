@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Text.Json;
 using client.Configuration;
 using client.Core;
@@ -116,10 +117,24 @@ public static class RuntimeFeatureFlags
     /// <summary>Webcam 24/7 (ignore the shift): the web's PC setting, else ALPHA_WEBCAM_ALWAYS_ON.</summary>
     public static bool WebcamAlwaysOn(AppConfig c) => Pc?.WebcamAlwaysOn ?? c.WebcamAlwaysOn;
 
+    /// <summary>Seat label for this PC set on the web (e.g. "Seat 12 · Room 702 · Floor 7"); "" if none.</summary>
+    public static string SeatLabel()
+    {
+        var p = Pc;
+        if (p == null) return "";
+        var parts = new[] { p.Seat, p.Room, p.Floor }
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s!.Trim());
+        return string.Join("  ·  ", parts);
+    }
+
     private sealed class PcSettingsFile
     {
         public int? AwayLockSec { get; set; }
         public bool? WebcamAlwaysOn { get; set; }
+        public string? Seat { get; set; }
+        public string? Room { get; set; }
+        public string? Floor { get; set; }
     }
 
     // Restrictions removed (TrackingStop): camera off — it waits and comes back once they are re-added.

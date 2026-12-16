@@ -99,25 +99,61 @@ public sealed class FaceRecognitionEngine : IDisposable
 
     /// <summary>Nose offset / eye distance needed on each side (about 12-15 degrees of head turn).</summary>
     private const double YawSide = 0.12;
+    private const double PitchDelta = 0.10; // nose rise/fall over eye distance for a nod
     private const long YawWindowMs = 12000;
     private readonly List<(long T, double R)> _yawWin = new();
+    private readonly List<(long T, double P)> _pitchWin = new();
+
+    /// <summary>
+    /// Randomized liveness challenge for the face lock: "left" | "right" | "nod" demands exactly that
+    /// gesture, so a pre-recorded replay cannot know which to show. Empty = the gate's "both turns".
+    /// </summary>
+    public string RequiredGesture { get; set; } = "";
 
     private void TrackYaw(ScrfdFace f)
     {
         var eye = Math.Abs(f.Re.X - f.Le.X);
         if (eye < 8) return;
-        var r = (f.Nt.X - (f.Le.X + f.Re.X) / 2.0) / eye;
         var now = Environment.TickCount64;
+        var r = (f.Nt.X - (f.Le.X + f.Re.X) / 2.0) / eye;        // yaw: nose left/right of eye centre
         _yawWin.Add((now, r));
         _yawWin.RemoveAll(x => now - x.T > YawWindowMs);
+        var p = (f.Nt.Y - (f.Le.Y + f.Re.Y) / 2.0) / eye;        // pitch: nose above/below the eye line
+        _pitchWin.Add((now, p));
+        _pitchWin.RemoveAll(x => now - x.T > YawWindowMs);
     }
 
+    private void ClearGesture() { _yawWin.Clear(); _pitchWin.Clear(); }
+
+    /// <summary>A real left AND right turn (the Face Gate's default when no specific gesture is set).</summary>
     private bool HeadTurnSeen()
     {
         if (_yawWin.Count < 2) return false;
         double min = double.MaxValue, max = double.MinValue;
         foreach (var (_, r) in _yawWin) { if (r < min) min = r; if (r > max) max = r; }
         return max >= YawSide && min <= -YawSide;
+    }
+
+    /// <summary>The required gesture seen within the window (or both turns when no gesture is set).</summary>
+    private bool GestureSeen()
+    {
+        if (string.IsNullOrEmpty(RequiredGesture)) return HeadTurnSeen();
+        double ymin = double.MaxValue, ymax = double.MinValue;
+        foreach (var (_, r) in _yawWin) { if (r < ymin) ymin = r; if (r > ymax) ymax = r; }
+        double prange = 0;
+        if (_pitchWin.Count >= 2)
+        {
+            double pmin = double.MaxValue, pmax = double.MinValue;
+            foreach (var (_, p) in _pitchWin) { if (p < pmin) pmin = p; if (p > pmax) pmax = p; }
+            prange = pmax - pmin;
+        }
+        return RequiredGesture switch
+        {
+            "right" => _yawWin.Count >= 2 && ymax >= YawSide,
+            "left" => _yawWin.Count >= 2 && ymin <= -YawSide,
+            "nod" => prange >= PitchDelta,
+            _ => HeadTurnSeen(),
+        };
     }
 
     /// <summary>
@@ -323,10 +359,13 @@ public sealed class FaceRecognitionEngine : IDisposable
             // delivers, down to 480p. We keep the FIRST size the camera confirms by a read-back, so a
             // webcam that cannot do a size is never left stuck on a failed request (which would fall
             // back to a tiny default). A 480p-only webcam simply stays 480p — a hardware limit.
+            // Only two negotiations (1080p then 720p) instead of a four-step descending probe, so the
+            // camera opens fast. 720p is the floor we aim for; a webcam that cannot do either keeps its
+            // own default (a hardware limit). ALPHA_FACE_CAM_WIDTH/HEIGHT overrides the preferred size.
             var envW = ReadEnvInt("ALPHA_FACE_CAM_WIDTH", 0);
             var envH = ReadEnvInt("ALPHA_FACE_CAM_HEIGHT", 0);
             if (envW > 0 && envH > 0 && TryApplyCameraSize(cam, probe, envW, envH)) return;
-            foreach (var (w, h) in new[] { (1920, 1080), (1600, 900), (1280, 720), (640, 480) })
+            foreach (var (w, h) in new[] { (1920, 1080), (1280, 720) })
                 if (TryApplyCameraSize(cam, probe, w, h)) return;
         }
         catch
@@ -343,7 +382,7 @@ public sealed class FaceRecognitionEngine : IDisposable
             cam.Set(VideoCaptureProperties.FrameWidth, w);
             cam.Set(VideoCaptureProperties.FrameHeight, h);
             var ok = false;
-            for (var i = 0; i < 5 && !ok; i++) ok = cam.Read(probe) && !probe.Empty();
+            for (var i = 0; i < 2 && !ok; i++) ok = cam.Read(probe) && !probe.Empty();
             return ok && probe.Width >= w && probe.Height >= h;
         }
         catch { return false; }
@@ -658,7 +697,7 @@ public sealed class FaceRecognitionEngine : IDisposable
                 _streakOwner = owner;
 
                 var padOk = _matchStreak < RequiredMatchStreak
-                    || (RequireHeadTurn ? HeadTurnSeen() : _motionAccum >= MinMotionPx);
+                    || (RequireHeadTurn ? GestureSeen() : _motionAccum >= MinMotionPx);
                 var matched = _matchStreak >= RequiredMatchStreak && padOk;
                 if (RequireHeadTurn && _matchStreak >= RequiredMatchStreak && !padOk)
                 {
@@ -683,7 +722,7 @@ public sealed class FaceRecognitionEngine : IDisposable
                     };
                 }
                 if (matched && RequireHeadTurn)
-                    _yawWin.Clear(); // the next sign-in needs a new turn
+                    ClearGesture(); // the next sign-in needs a new gesture
                 if (_matchStreak >= RequiredMatchStreak && !padOk)
                 {
                     ResetMatchStreak();

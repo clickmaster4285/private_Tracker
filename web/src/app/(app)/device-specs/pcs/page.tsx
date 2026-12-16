@@ -807,6 +807,36 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
                   mono
                   value={hw?.productKey || (hw?.productKeyPartial ? `•••••-•••••-•••••-•••••-${hw.productKeyPartial}` : undefined)}
                 />
+                <Field
+                  label="Secure Boot"
+                  value={
+                    hw?.secureBoot === undefined
+                      ? undefined
+                      : hw.secureBoot === true
+                      ? <span className="font-medium text-emerald-600">On</span>
+                      : hw.secureBoot === false
+                      ? <span className="font-medium text-amber-600">Off</span>
+                      : <span className="text-muted-foreground">Legacy BIOS</span>
+                  }
+                />
+                <Field
+                  label="TPM"
+                  value={
+                    hw?.tpmPresent === undefined ? undefined
+                    : hw.tpmPresent
+                      ? `${hw.tpmVersion ? `v${hw.tpmVersion}` : 'Present'}${hw.tpmEnabled === false ? ' (disabled)' : ''}`
+                      : <span className="text-amber-600">Not present</span>
+                  }
+                />
+                <Field
+                  label="BitLocker"
+                  value={
+                    hw?.bitlocker === undefined ? undefined
+                    : hw.bitlocker === 'on'
+                      ? <span className="font-medium text-emerald-600">Encrypted</span>
+                      : <span className="font-medium text-amber-600">Not encrypted</span>
+                  }
+                />
               </Section>
 
               <Section title="People & place" icon={Users}>

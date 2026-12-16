@@ -1095,7 +1095,7 @@ public sealed class MachineAccountWorker : BackgroundService
     private sealed record ServerCommand(string Id, string Kind, string User, string? Password);
     private sealed record AdminSetting(string Account, bool Protect);
     private sealed record SyncResponse(List<ServerAccount>? Accounts, List<ServerCommand>? Commands, AdminSetting? Admin, bool FaceGate = false, PcSettings? PcSettings = null, long PolicyVersion = 0, WallpaperServerState? Wallpaper = null);
-    private sealed record PcSettings(int AwayLockSec, bool WebcamAlwaysOn);
+    private sealed record PcSettings(int AwayLockSec, bool WebcamAlwaysOn, string Seat = "", string Room = "", string Floor = "");
 
     /// <summary>
     /// Per-PC settings from the web (PC detail page) for the tracker in every session:
@@ -1107,7 +1107,14 @@ public sealed class MachineAccountWorker : BackgroundService
         try
         {
             var path = Path.Combine(DlpDataPaths.DlpRoot, "pc_settings.json");
-            var json = System.Text.Json.JsonSerializer.Serialize(new { awayLockSec = s.AwayLockSec, webcamAlwaysOn = s.WebcamAlwaysOn });
+            var json = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                awayLockSec = s.AwayLockSec,
+                webcamAlwaysOn = s.WebcamAlwaysOn,
+                seat = s.Seat,
+                room = s.Room,
+                floor = s.Floor,
+            });
             if (File.Exists(path) && File.ReadAllText(path) == json) return;
             Directory.CreateDirectory(DlpDataPaths.DlpRoot);
             File.WriteAllText(path + ".tmp", json);

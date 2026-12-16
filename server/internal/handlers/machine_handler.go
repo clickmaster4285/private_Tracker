@@ -472,12 +472,13 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 		crow.Close()
 	}
 
-	var adminAccount string
+	var adminAccount, seat, room, floor string
 	var adminProtect, faceGate, webcamAlways bool
 	var awayLockSec int
-	_ = h.pool.QueryRow(ctx, `SELECT admin_account, admin_protect, face_gate, away_lock_sec, webcam_always_on
+	_ = h.pool.QueryRow(ctx, `SELECT admin_account, admin_protect, face_gate, away_lock_sec, webcam_always_on,
+		seat, room, floor
 		FROM machines WHERE id = $1`, mid).
-		Scan(&adminAccount, &adminProtect, &faceGate, &awayLockSec, &webcamAlways)
+		Scan(&adminAccount, &adminProtect, &faceGate, &awayLockSec, &webcamAlways, &seat, &room, &floor)
 	// Latest published DLP policy version: the PC pulls the policy as soon as this changes
 	// (NotifyAll wakes its long-poll on publish), even when no tracker socket is connected.
 	var policyVersion int64
@@ -490,6 +491,9 @@ func (h *MachineHandler) Sync(c echo.Context) error {
 		"pcSettings": map[string]any{
 			"awayLockSec":    awayLockSec,
 			"webcamAlwaysOn": webcamAlways,
+			"seat":           seat,
+			"room":           room,
+			"floor":          floor,
 		},
 		"policyVersion": policyVersion,
 	}

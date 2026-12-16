@@ -69,13 +69,14 @@ public sealed class WatermarkService : BackgroundService
         var exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe)) return;
         var pc = Environment.MachineName;
+        // Seat / room / floor set on the web (PC page), delivered via pc_settings.json; PC name if none.
+        var seat = RuntimeFeatureFlags.SeatLabel();
         try
         {
             _proc = Process.Start(new ProcessStartInfo
             {
                 FileName = exe,
-                // seat is delivered by the server later; PC name stands in until then.
-                Arguments = $"--watermark --officer=\"{Sanitize(officer)}\" --seat=\"\" --pc=\"{Sanitize(pc)}\" --parent={Environment.ProcessId}",
+                Arguments = $"--watermark --officer=\"{Sanitize(officer)}\" --seat=\"{Sanitize(seat)}\" --pc=\"{Sanitize(pc)}\" --parent={Environment.ProcessId}",
                 UseShellExecute = false,
                 CreateNoWindow = true,
             });

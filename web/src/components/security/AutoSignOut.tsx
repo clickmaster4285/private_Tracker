@@ -94,8 +94,8 @@ export default function AutoSignOut({ enabled }: { enabled: boolean }) {
         if (total <= 0) return leave('expired');
         if (total <= 300 && !warnedTotal.current) {
           warnedTotal.current = true;
-          toast.warning('You will be signed out in 5 minutes', {
-            description: 'The longest allowed session time is almost reached. Save your work; you can sign in again straight away.',
+          toast.warning('Your session will end soon', {
+            description: 'You are approaching the maximum session length and will be signed out in about 5 minutes. Please save your work. You can sign in again immediately.',
             duration: 30_000,
           });
         }
@@ -154,10 +154,11 @@ export default function AutoSignOut({ enabled }: { enabled: boolean }) {
     <Dialog open={secondsLeft !== null} onOpenChange={(v) => !v && stay()}>
       <DialogContent className="max-w-sm">
         <DialogHeader>
-          <DialogTitle>Are you still there?</DialogTitle>
+          <DialogTitle>Session about to time out</DialogTitle>
           <DialogDescription>
-            Nobody has used the console for a while. For safety you will be signed out in{' '}
-            <b className="text-foreground">{secondsLeft ?? 0} second(s)</b>.
+            You have been inactive for a while. For your security, you will be signed out in{' '}
+            <b className="text-foreground">{secondsLeft ?? 0} second{secondsLeft === 1 ? '' : 's'}</b>.
+            Select Stay signed in to continue.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

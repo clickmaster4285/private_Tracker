@@ -686,6 +686,13 @@ export interface MachineHardware {
   productKey?: string;
   /** Last 5 characters of the installed product key. */
   productKeyPartial?: string;
+  /** Secure Boot: true = on, false = off, null = legacy BIOS / unknown. */
+  secureBoot?: boolean | null;
+  tpmPresent?: boolean;
+  tpmEnabled?: boolean;
+  tpmVersion?: string;
+  /** BitLocker: 'on' | 'off' (absent = not reported). */
+  bitlocker?: string;
 }
 
 export interface MachineLocalAccount {

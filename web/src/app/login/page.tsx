@@ -52,8 +52,8 @@ function LoginForm() {
     : ended === 'suspended' ? 'Your account was suspended. Contact your administrator.'
     : ended === 'deleted' ? 'Your account was removed. Contact your administrator.'
     : ended === 'logout' ? 'You logged out in another tab.'
-    : ended === 'idle' ? 'You were signed out because nobody used the console for a while.'
-    : ended === 'expired' ? 'You were signed out because the longest allowed session time was reached.'
+    : ended === 'idle' ? 'For your security, you were signed out after a period of inactivity. Please sign in again to continue.'
+    : ended === 'expired' ? 'For your security, your session reached its maximum length and was ended. Please sign in again to continue.'
     : ended === 'security' ? 'An administrator reset the second factor of your account. Sign in again.'
     : ended ? 'Your session ended. Sign in again to continue.'
     : '';

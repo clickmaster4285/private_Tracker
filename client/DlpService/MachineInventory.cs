@@ -75,7 +75,38 @@ internal static class MachineInventory
             var key = Str(o["OA3xOriginalProductKey"]);
             if (!string.IsNullOrWhiteSpace(key)) hw["productKey"] = key;
         });
+        // Security posture: Secure Boot (registry), TPM, BitLocker.
+        hw["secureBoot"] = ReadSecureBoot(); // true = on, false = off, null = legacy BIOS / unknown
+        hw["tpmPresent"] = false;
+        WmiNs(@"root\CIMV2\Security\MicrosoftTpm", "SELECT IsEnabled_InitialValue, SpecVersion FROM Win32_Tpm", o =>
+        {
+            hw["tpmPresent"] = true;
+            if (o["IsEnabled_InitialValue"] is bool en) hw["tpmEnabled"] = en;
+            var spec = Str(o["SpecVersion"]); // e.g. "2.0, 0, 1.38"
+            if (spec.Length > 0) hw["tpmVersion"] = spec.Split(',')[0].Trim();
+        });
+        // BitLocker: ProtectionStatus per fixed volume (1 = protected/on, 0 = off).
+        bool anyVol = false, anyOn = false;
+        WmiNs(@"root\CIMV2\Security\MicrosoftVolumeEncryption",
+            "SELECT ProtectionStatus FROM Win32_EncryptableVolume", o =>
+        {
+            anyVol = true;
+            if (o["ProtectionStatus"] is uint ps && ps == 1) anyOn = true;
+        });
+        if (anyVol) hw["bitlocker"] = anyOn ? "on" : "off";
         return hw;
+    }
+
+    /// <summary>Secure Boot from the firmware state key. null = the key is absent (legacy BIOS / unknown).</summary>
+    private static bool? ReadSecureBoot()
+    {
+        try
+        {
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+            return k?.GetValue("UEFISecureBootEnabled") is int i ? i == 1 : (bool?)null;
+        }
+        catch { return null; }
     }
 
     // ─── Local accounts ─────────────────────────────────────────────────────
@@ -685,6 +716,23 @@ internal static class MachineInventory
             }
         }
         catch { /* best effort */ }
+    }
+
+    /// <summary>WMI query against a specific namespace (TPM / BitLocker live outside root\CIMV2).</summary>
+    private static void WmiNs(string ns, string query, Action<ManagementBaseObject> each)
+    {
+        try
+        {
+            var scope = new ManagementScope(ns);
+            scope.Connect();
+            using var searcher = new ManagementObjectSearcher(scope, new ObjectQuery(query));
+            using var results = searcher.Get();
+            foreach (var o in results)
+            {
+                using (o) each(o);
+            }
+        }
+        catch { /* namespace may be absent (no TPM / BitLocker) */ }
     }
 
     private static string Str(object? v) => (v?.ToString() ?? "").Trim();
