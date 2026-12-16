@@ -240,7 +240,7 @@ public static class ScreenGuardLockHost
             _surface = new CiisLockSurface();
             var v = _surface.View;
             v.BannerTitle = title;
-            v.BannerDetail = "This PC is locked by the security policy and the incident has been reported to your administrator.";
+            v.BannerDetail = "This PC is locked by security policy. Your administrator has been notified.";
             v.BannerWarning = true;
             v.CameraBadge = badge;
             v.CenterTitle = primary ? "PC LOCKED" : "This screen is locked";

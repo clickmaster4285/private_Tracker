@@ -315,18 +315,38 @@ public sealed class FaceRecognitionEngine : IDisposable
     {
         try
         {
-            var w = ReadEnvInt("ALPHA_FACE_CAM_WIDTH", 1280);
-            var h = ReadEnvInt("ALPHA_FACE_CAM_HEIGHT", 720);
-            if (w <= 0 || h <= 0)
-                return; // explicitly disabled → keep the camera's own default
+            // MJPG first: many webcams only deliver 720p+ at usable fps over MJPG, not raw YUY2.
             try { cam.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G')); } catch { /* some drivers reject */ }
-            cam.Set(VideoCaptureProperties.FrameWidth, w);
-            cam.Set(VideoCaptureProperties.FrameHeight, h);
+
+            using var probe = new Mat();
+            // Admin override wins if both are set, then the largest common size the camera really
+            // delivers, down to 480p. We keep the FIRST size the camera confirms by a read-back, so a
+            // webcam that cannot do a size is never left stuck on a failed request (which would fall
+            // back to a tiny default). A 480p-only webcam simply stays 480p — a hardware limit.
+            var envW = ReadEnvInt("ALPHA_FACE_CAM_WIDTH", 0);
+            var envH = ReadEnvInt("ALPHA_FACE_CAM_HEIGHT", 0);
+            if (envW > 0 && envH > 0 && TryApplyCameraSize(cam, probe, envW, envH)) return;
+            foreach (var (w, h) in new[] { (1920, 1080), (1600, 900), (1280, 720), (640, 480) })
+                if (TryApplyCameraSize(cam, probe, w, h)) return;
         }
         catch
         {
-            // Driver may reject the resolution — the camera then stays at its default; harmless.
+            // Driver may reject everything — the camera then stays at its default; harmless.
         }
+    }
+
+    /// <summary>Request a capture size and keep it only if the camera actually delivers a frame that big.</summary>
+    private static bool TryApplyCameraSize(VideoCapture cam, Mat probe, int w, int h)
+    {
+        try
+        {
+            cam.Set(VideoCaptureProperties.FrameWidth, w);
+            cam.Set(VideoCaptureProperties.FrameHeight, h);
+            var ok = false;
+            for (var i = 0; i < 5 && !ok; i++) ok = cam.Read(probe) && !probe.Empty();
+            return ok && probe.Width >= w && probe.Height >= h;
+        }
+        catch { return false; }
     }
 
     private static int ReadEnvInt(string key, int fallback)

@@ -22,6 +22,7 @@ public sealed class FaceVerifyController : IDisposable
     private IReadOnlyList<string> _poseQueue = Array.Empty<string>();
     private int _poseIndex;
     private int _poseFailStreak;
+    private bool _requireHeadTurn;
     private bool _frontVerifiedThisRun;
     private double _effectiveThreshold = 0.8;
     private const double FaceGateUnlockThreshold = 0.6;
@@ -47,11 +48,11 @@ public sealed class FaceVerifyController : IDisposable
     internal static (string Title, string Detail, bool Warning) DescribeTrigger(string? trigger) => (trigger ?? "") switch
     {
         "multiple_persons" => ("MORE THAN ONE PERSON DETECTED",
-            "More than one person was in front of this screen. Only you may be in front of the camera — "
-            + "the screen unlocks when only your face is seen.", true),
+            "More than one person was in front of this screen. Only you may be at the camera. "
+            + "The screen unlocks once only your face is visible to the camera.", true),
         "stranger" => ("UNKNOWN PERSON DETECTED",
-            "Someone who is not the signed-in employee was in front of this screen. "
-            + "The screen unlocks when your own face is seen.", true),
+            "Someone who is not the signed-in officer was in front of this screen. "
+            + "The screen unlocks once the camera recognises your face.", true),
         "away" => ("YOU LEFT THE PC",
             "Your face was not seen for a while, so the screen was locked. Look at the camera to continue.", false),
         "camera_off" => ("CAMERA NOT AVAILABLE",
@@ -192,13 +193,20 @@ public sealed class FaceVerifyController : IDisposable
             bool trackerOwnsCamera;
             try { trackerOwnsCamera = RuntimeFeatureFlags.Webcam(AppConfig.FromEnv()); }
             catch { trackerOwnsCamera = false; }
-            _engine = new FaceRecognitionEngine { SharedFramesOnly = trackerOwnsCamera };
+            // Liveness: require a real left+right head turn to unlock (same anti-spoof as the Face
+            // Gate), not just motion — a moving photo / video replay cannot turn a head in 3D.
+            // ALPHA_FACE_REQUIRE_HEAD_TURN=false falls back to the old motion-only check.
+            _requireHeadTurn = Environment.GetEnvironmentVariable("ALPHA_FACE_REQUIRE_HEAD_TURN")
+                is not ("0" or "false" or "False" or "FALSE");
+            _engine = new FaceRecognitionEngine { SharedFramesOnly = trackerOwnsCamera, RequireHeadTurn = _requireHeadTurn };
             await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold,
                 floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0), _cts.Token);
 
             StatusDetail = _mode == "first"
                 ? $"Step {_poseIndex + 1} of {_poseQueue.Count}: {FacePoseCatalog.Label(CurrentPoseId() ?? "front")}"
-                : "Keep looking at the camera.";
+                : _requireHeadTurn
+                    ? "Look at the camera and slowly turn your head left, then right."
+                    : "Keep looking at the camera.";
             RaiseChanged();
 
             await RunPreviewAndMatchAsync(_cts.Token);
@@ -485,13 +493,15 @@ public sealed class FaceVerifyController : IDisposable
                     StatusIsProblem = true;
                     StatusDetail = result.Detail switch
                     {
-                        "no_face" => "No face detected — center your face.",
-                        "multiple_faces" => "More than one person is in front of the camera — only you may be in view. "
-                            + "The screen unlocks when only your face is seen.",
-                        "pad_static" => "Move slightly — static image rejected.",
-                        "low_quality" => "Move closer / improve lighting.",
-                        "too_far" => "Too far — sit 50–70 cm from the camera.",
-                        "too_close" => "Too close — sit 50–70 cm from the camera.",
+                        "no_face" => "No face detected. Please center your face in the camera.",
+                        "multiple_faces" => "More than one person is in front of the camera. Only you may be in view. "
+                            + "The screen unlocks once only your face is visible.",
+                        "pad_static" => _requireHeadTurn
+                            ? "Liveness check: turn your head slowly left, then right."
+                            : "Please move slightly. A static image was rejected.",
+                        "low_quality" => "Please move closer or improve the lighting.",
+                        "too_far" => "Too far. Please sit 50 to 70 cm from the camera.",
+                        "too_close" => "Too close. Please sit 50 to 70 cm from the camera.",
                         _ =>
                             $"Not matched (score {result.Score:0.000}). {(_mode == "first" ? FacePoseCatalog.Label(CurrentPoseId() ?? "front") : "Keep looking.")}",
                     };

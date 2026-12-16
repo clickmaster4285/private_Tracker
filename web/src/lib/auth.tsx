@@ -3,7 +3,8 @@
 import React, { createContext, useContext, useEffect, ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAppDispatch, useAppSelector } from './store/hooks';
-import { checkAuth, loginUser, logoutUser, clearError } from './store/redux';
+import { checkAuth, loginUser, logoutUser, setUser } from './store/redux';
+import { isLoginChallenge, type LoginChallenge } from './api';
 import { useQueryClient } from '@/components/providers';
 
 export type UserRole = 'super_admin' | 'org_admin' | 'hr_admin' | 'manager' | 'employee' | 'security_analyst' | 'it_admin' | 'auditor' | 'company_admin';
@@ -65,7 +66,10 @@ const FALLBACK_USERS: AuthUser[] = [
 
 interface AuthContextType {
   user: AuthUser | null;
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  /** Password step. `challenge` is set when a code from the authenticator app is still needed. */
+  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; challenge?: LoginChallenge }>;
+  /** Marks the browser signed in after the code step passed. */
+  completeLogin: (user: import('./api').AuthUser) => void;
   logout: () => void;
   isLoading: boolean;
   isAuthenticated: boolean;
@@ -87,10 +91,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = async (email: string, password: string) => {
     try {
       const result = await dispatch(loginUser({ email, password })).unwrap();
+      if (isLoginChallenge(result)) return { success: false, challenge: result };
       return { success: true };
     } catch (err) {
       return { success: false, error: typeof err === 'string' ? err : 'Login failed' };
     }
+  };
+
+  const completeLogin = (user: import('./api').AuthUser) => {
+    dispatch(setUser(user));
   };
 
   const queryClient = useQueryClient();
@@ -108,6 +117,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       value={{
         user: mappedUser,
         login,
+        completeLogin,
         logout,
         isLoading,
         isAuthenticated,

@@ -47,6 +47,7 @@ func Setup(
 	cameraAttendanceHandler *handlers.CameraAttendanceHandler,
 	runtimeSettingsHandler *handlers.RuntimeSettingsHandler,
 	webSessionHandler *handlers.WebSessionHandler,
+	loginSecurityHandler *handlers.LoginSecurityHandler,
 ) {
 	// ─────────────────────────────
 	// Global Middleware
@@ -118,6 +119,10 @@ func Setup(
 	a := e.Group("/api/v1/auth")
 	a.POST("/login", authHandler.Login, loginRL.Middleware(byIP))
 	a.POST("/refresh", authHandler.Refresh)
+	if loginSecurityHandler != nil {
+		// Second step of a sign-in (code from the authenticator app); same limiter as /login.
+		a.POST("/login/verify", loginSecurityHandler.LoginVerify, loginRL.Middleware(byIP))
+	}
 	a.POST("/employee-login", authHandler.EmployeeLogin, loginRL.Middleware(byIP))
 
 	// Public releases from the server's setup folder (RELEASES_DIR).
@@ -269,6 +274,23 @@ func Setup(
 		protected.DELETE("/auth/sessions/users/:userId", webSessionHandler.RevokeUser)
 		protected.GET("/auth/session-ticket", webSessionHandler.Ticket)
 		e.GET("/api/v1/auth/session-events", webSessionHandler.Events)
+	}
+
+	// Stronger sign-in (migration 129): own second factor, automatic sign-out clock, and
+	// Settings → Login Security.
+	if loginSecurityHandler != nil {
+		protected.POST("/auth/activity", loginSecurityHandler.Activity)
+		protected.GET("/auth/2fa", loginSecurityHandler.TwoFactorStatus)
+		protected.POST("/auth/2fa/setup", loginSecurityHandler.TwoFactorSetup)
+		protected.POST("/auth/2fa/enable", loginSecurityHandler.TwoFactorEnable)
+		protected.POST("/auth/2fa/disable", loginSecurityHandler.TwoFactorDisable)
+		protected.POST("/auth/2fa/recovery-codes", loginSecurityHandler.TwoFactorRecoveryCodes)
+		protected.GET("/auth/security", loginSecurityHandler.GetSettings)
+		protected.PUT("/auth/security", loginSecurityHandler.PutSettings)
+		protected.GET("/auth/security/events", loginSecurityHandler.Events)
+		protected.GET("/auth/security/accounts", loginSecurityHandler.Accounts)
+		protected.DELETE("/auth/security/accounts/:id/2fa", loginSecurityHandler.ResetAccount)
+		protected.POST("/auth/security/accounts/:id/unlock", loginSecurityHandler.UnlockAccount)
 	}
 
 	// Users

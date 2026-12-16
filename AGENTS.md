@@ -3,6 +3,65 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-15: **Stronger console sign-in: second factor, console-only, automatic sign-out (server + web).**
+>   Migration **129**: `auth_security_settings` (one row), `auth_allowed_networks`, `user_two_factor`
+>   (secret sealed AES-GCM with `LOGIN_2FA_KEY`, else JWT_SECRET), `user_recovery_codes` (SHA-256),
+>   `users.failed_logins / locked_until`, `web_sessions.last_active_at / two_factor`, `auth_login_events`.
+>   **Second factor:** 6-digit code from a phone authenticator app (`internal/totp`, RFC 6238, no internet
+>   needed, each code accepted once, `LOGIN_2FA_SKEW_STEPS` 1) + 10 one-time recovery codes.
+>   `POST /auth/login` now answers either the user + cookies, or `{twoFactor: code|setup, challenge}` with NO
+>   session; `POST /auth/login/verify {challenge, code}` finishes (5 tries / 5 min per ticket). "Second factor
+>   for every account" on → an account without one sets it up at its next sign-in. Own account (My Profile):
+>   `GET /auth/2fa`, `POST /auth/2fa/setup|enable|disable|recovery-codes` (password asked again; a wrong
+>   password / code there is 422, not 401). **Console only:** sign-in, refresh and EVERY JWT request are
+>   refused (403) from a PC outside the list; `internal/clientip` believes X-Forwarded-For only from this
+>   server's own addresses / `TRUSTED_PROXIES` and reads it from the right (Echo's `RealIP` trusts anybody).
+>   The server itself is always allowed. **Automatic sign-out:** the server ends a session (reason `idle` /
+>   `expired`, refresh tokens too) after `idle_minutes` (default 30) without a person, or
+>   `max_session_hours` (default 12). "A person" = mouse / keyboard reported by `POST /auth/activity`
+>   (web `AutoSignOut` in `ProtectedRoute`: 60 s warning, asks the server so tabs agree); background
+>   refreshes do not count. Control Room and live-view theater count as present while visible.
+>   **Lock:** 5 wrong passwords / codes → 15 min (429 + Retry-After); never for a sign-in at the server
+>   itself. **Settings → Login Security** (`/settings/security`, RBAC `settings/security`; changes = company
+>   admin): `GET|PUT /auth/security`, `/auth/security/events` (sign-in log, 1 year),
+>   `/auth/security/accounts`, `DELETE …/accounts/:id/2fa` (lost phone, ends that account's sign-ins),
+>   `POST …/accounts/:id/unlock`. Guards: the list must contain the saving admin's own PC; "for every
+>   account" needs the saving admin to have a second factor. Emergency (`server/.env`, then restart):
+>   `LOGIN_2FA_RESET_EMAIL=`, `LOGIN_CONSOLE_ONLY_OFF=true`. Verified: Go build / vet / tests (RFC vectors,
+>   forwarded-address cases), migration 129 twice + the whole flow over HTTP handlers on the real DB with
+>   temporary table copies (nothing kept), `npx tsc --noEmit`. NOT opened in a browser; no QR code yet
+>   (the key is typed into the app — a QR needs the `qrcode.react` package). ⚠️ After the restart the
+>   30 min / 12 h sign-out applies to everybody at once. Restart API (**129**); redeploy web; grant
+>   "Login Security" per role.
+>
+> - 2026-12-15: **Offline Windows + Defender update source (server + web + DlpService).** The PCs
+>   have no internet, so Windows Update and Defender's own definition download never worked; only the
+>   tracker updated offline. Now an administrator copies Microsoft's files into the server folder
+>   `OS_UPDATES_DIR` (default `server/updates`, git-ignored): `defender\mpam-fe.exe` (definitions;
+>   `ops/os-updates/get-defender-definitions.ps1` fetches it on any internet PC) and
+>   `windows\*.msu` or `windows\<build>\*.msu` (only PCs on that Windows build). No update is known
+>   by name: kind = folder, KB / Windows 10-11 / CPU type = Microsoft's file name; whether an update
+>   fits is decided by Windows on the PC. **Server:** `services.OSUpdateService` (30 s scan, SHA-256
+>   cached, files changed < 45 s ago are held back as "still copying", revision of the file set),
+>   `handlers.OSUpdateHandler`: machine-token `GET /machines/self/os-updates/manifest?build=&family=&arch=`,
+>   `GET …/os-updates/file/:id` (Range; `OS_UPDATES_DOWNLOAD_MAX_CONCURRENT` 8 → 429 + Retry-After),
+>   `POST …/os-updates/report`; JWT + RBAC **`os-updates`** `GET /os-updates?search=&state=&page=`
+>   (state current | behind | restart | failed | never, summary, files) and `GET /os-updates/:id/installs`.
+>   Migration **127** `machine_os_update_status` + `machine_os_update_installs`. **PC
+>   (`OsUpdateWorker`, every `OS_UPDATES_CHECK_EVERY_MIN` 30):** resumable download to
+>   `updates\os\`, size + SHA-256 against the manifest; definitions run only with an intact Microsoft
+>   signature (`MicrosoftSignature`, WinVerifyTrust without network); `.msu` installed with
+>   `wusa.exe /quiet /norestart` (a wrong signature is refused; 0x240006 = already installed,
+>   0x80240017 = not for this PC). The PC is never restarted — "restart needed" is reported. Failed
+>   file: again after 2 h, 3 tries; a replaced file (new SHA-256) starts fresh. Web "Update signatures"
+>   also wakes the worker. Local switch `ALPHA_OS_UPDATES` (default true). **Web:** `/os-updates`
+>   (Security & DLP → Windows & Antivirus Updates): tiles, files on the server, URL filters, infinite
+>   scroll, per-PC details. Verified: Go build / vet / tests (`os_update_service_test.go`), migration
+>   127 twice + every endpoint on the real DB with temporary tables (nothing kept), DlpService 0/0,
+>   `MicrosoftSignatureTests`, `npx tsc --noEmit`. NOT yet run on a real PC (mpam-fe / wusa as SYSTEM).
+>   Not covered: drivers / Office / Store apps, `.cab` updates, feature upgrades, automatic restart.
+>   Restart API (**127**), grant "Windows & Antivirus Updates" per role, rebuild Windows Setup.
+>
 > - 2026-12-14: **A tracker sign-in the server does not know is adopted instead of refused forever
 >   (server).** CAU-933BF5 after uninstall + reinstall: the tracker in the Windows profile
 >   (`%LocalAppData%\AlphaAITracker` survives an uninstall) kept its old device token, this database had

@@ -106,6 +106,8 @@ internal static class ClientFlagsStore
         public bool? OfflineTamperSiren { get; set; }
         public bool? WifiAlerts { get; set; }
         public bool? WifiBlock { get; set; }
+        // Read by the tracker (RuntimeFeatureFlags/WatermarkService): null = not published → watermark on.
+        public bool? Watermark { get; set; }
 
         public static ClientFlagsDto From(ClientFlags f) => new()
         {
@@ -134,6 +136,7 @@ internal static class ClientFlagsStore
             OfflineTamperSiren = f.OfflineTamperSiren,
             WifiAlerts = f.WifiAlerts,
             WifiBlock = f.WifiBlock,
+            Watermark = f.Watermark,
         };
 
         public ClientFlags ToFlags() => new()
@@ -163,6 +166,7 @@ internal static class ClientFlagsStore
             OfflineTamperSiren = OfflineTamperSiren,
             WifiAlerts = WifiAlerts,
             WifiBlock = WifiBlock,
+            Watermark = Watermark,
         };
     }
 }

@@ -116,8 +116,33 @@ func (h *AuthHandler) Login(c echo.Context) error {
 		})
 	}
 
-	resp, err := h.authService.Login(c.Request().Context(), &req, c.RealIP(), c.Request().UserAgent())
+	ctx := c.Request().Context()
+	addr, fromServer := c.RealIP(), false
+	if sec := h.authService.Security(); sec != nil {
+		// The address the sign-in rules trust (a forwarded header is believed only from our
+		// own proxy), not whatever the caller typed into X-Forwarded-For.
+		addr, fromServer = sec.ClientAddr(c.Request()), sec.IsServerItself(c.Request())
+		if err := sec.CheckNetwork(ctx, c.Request()); err != nil {
+			if errors.Is(err, services.ErrNetworkNotAllowed) {
+				sec.Log(ctx, "", req.Email, addr, c.Request().UserAgent(), services.LoginBlockedNetwork, "")
+			}
+			return securityError(c, err)
+		}
+	}
+
+	resp, challenge, err := h.authService.Login(ctx, &req, addr, c.Request().UserAgent(), fromServer)
 	if err != nil {
+		var locked *services.AccountLockedError
+		if errors.As(err, &locked) || errors.Is(err, services.ErrSecurityUnavailable) {
+			return securityError(c, err)
+		}
+		if !errors.Is(err, services.ErrBadCredentials) && !errors.Is(err, services.ErrAccountSuspended) {
+			c.Logger().Errorf("login: %v", err)
+			return c.JSON(http.StatusInternalServerError, dto.APIError{
+				Code:    http.StatusInternalServerError,
+				Message: "Sign-in failed on the server. Try again.",
+			})
+		}
 		// 403 (not 401) for a suspended account: the credentials were valid, the
 		// account is simply not authorized, and the web shows the message as-is.
 		if errors.Is(err, services.ErrAccountSuspended) {
@@ -130,6 +155,11 @@ func (h *AuthHandler) Login(c echo.Context) error {
 			Code:    http.StatusUnauthorized,
 			Message: err.Error(),
 		})
+	}
+
+	if challenge != nil {
+		// Password accepted, but no session yet: the code step (POST /auth/login/verify) decides.
+		return c.JSON(http.StatusOK, challenge)
 	}
 
 	setAuthCookies(c, resp.Token, time.Now().Add(h.jwtCfg.AccessExpiry), resp.RefreshToken, resp.RefreshExpiresAt)
@@ -151,7 +181,17 @@ func (h *AuthHandler) Refresh(c echo.Context) error {
 		})
 	}
 
-	resp, err := h.authService.RefreshSession(c.Request().Context(), rawRefresh, c.RealIP())
+	addr := c.RealIP()
+	if sec := h.authService.Security(); sec != nil {
+		addr = sec.ClientAddr(c.Request())
+		// "Console only": a refresh cookie carried to another PC cannot revive the session.
+		// The cookies are kept, so the same browser works again from an allowed PC.
+		if err := sec.CheckNetwork(c.Request().Context(), c.Request()); err != nil {
+			return securityError(c, err)
+		}
+	}
+
+	resp, err := h.authService.RefreshSession(c.Request().Context(), rawRefresh, addr)
 	if err != nil {
 		// The session check could not run (DB down): keep the cookies, ask the web to retry.
 		if errors.Is(err, services.ErrSessionUnavailable) {

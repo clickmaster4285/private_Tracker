@@ -1,5 +1,5 @@
 import { createSlice, configureStore, createAsyncThunk, PayloadAction } from '@reduxjs/toolkit';
-import { authApi, type AuthUser } from '@/lib/api';
+import { authApi, isLoginChallenge, type AuthUser } from '@/lib/api';
 
 // ──────────────────────────
 // Auth Slice
@@ -105,9 +105,13 @@ const authSlice = createSlice({
     });
     builder.addCase(loginUser.fulfilled, (state, action) => {
       state.isLoading = false;
-      state.isAuthenticated = true;
-      state.user = action.payload.user;
       state.error = null;
+      // A challenge (code still needed) is not a sign-in: the login page finishes it and
+      // then calls setUser.
+      if (!isLoginChallenge(action.payload)) {
+        state.isAuthenticated = true;
+        state.user = action.payload.user;
+      }
     });
     builder.addCase(loginUser.rejected, (state, action) => {
       state.isLoading = false;

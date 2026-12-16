@@ -442,6 +442,11 @@ const navSections: NavSection[] = [
             path: "/backups",
             module: "backups",
           },
+          {
+            label: "Windows & Antivirus Updates",
+            path: "/os-updates",
+            module: "os-updates",
+          },
         ],
       },
       {
@@ -525,6 +530,11 @@ const navSections: NavSection[] = [
             path: "/settings/sessions",
             module: "settings/sessions",
           },
+          {
+            label: "Login Security",
+            path: "/settings/security",
+            module: "settings/security",
+          },
           // Hidden for now (2026-12-11): placeholder pages — nothing on them is saved or applied.
           // {
           //   label: "Notifications",
@@ -540,11 +550,6 @@ const navSections: NavSection[] = [
           //   label: "Compliance",
           //   path: "/settings/compliance",
           //   module: "settings/compliance",
-          // },
-          // {
-          //   label: "Security",
-          //   path: "/settings/security",
-          //   module: "settings/security",
           // },
         ],
       },

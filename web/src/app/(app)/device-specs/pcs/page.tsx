@@ -478,7 +478,7 @@ function PcsPageInner() {
                           {m.macAddress || '—'}
                         </td>
                         <td className="px-4 py-3">
-                          <OnlineBadge online={m.online} />
+                          <OnlineBadge online={m.online} updating={m.updating} />
                           {m.lastUninstall?.status === 'applied' && (
                             <span
                               className="ml-2 rounded bg-destructive/10 px-1.5 py-0.5 text-xs font-medium text-destructive"
@@ -691,7 +691,7 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
                 <Monitor className="h-5 w-5 text-primary" /> {m.hostname || m.machineId}
               </SheetTitle>
               <SheetDescription className="flex flex-wrap items-center gap-2">
-                <OnlineBadge online={m.online} />
+                <OnlineBadge online={m.online} updating={m.updating} />
                 {m.clientVersion && <span className="text-xs">Tracker v{m.clientVersion.replace(/\.0$/, '')}</span>}
               </SheetDescription>
             </SheetHeader>
@@ -790,6 +790,23 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
                   value={hw?.ramMb ? `${(hw.ramMb / 1024).toFixed(1)} GB` : ''} />
                 <Field label={<span className="inline-flex items-center gap-1"><HardDrive className="h-3.5 w-3.5" /> Disk</span>}
                   value={hw?.diskGb ? `${hw.diskGb} GB${hw.diskFreeGb !== undefined && hw.diskFreeGb !== null ? ` (${hw.diskFreeGb} GB free)` : ''}` : ''} />
+                <Field
+                  label="Windows activation"
+                  value={
+                    hw?.windowsLicenseStatus === undefined
+                      ? undefined
+                      : hw.windowsLicenseStatus === 1
+                      ? <span className="font-medium text-emerald-600">Activated</span>
+                      : [2, 3, 6].includes(hw.windowsLicenseStatus)
+                      ? <span className="font-medium text-amber-600">Activated (grace period)</span>
+                      : <span className="font-medium text-red-600">Not activated</span>
+                  }
+                />
+                <Field
+                  label="Product key"
+                  mono
+                  value={hw?.productKey || (hw?.productKeyPartial ? `•••••-•••••-•••••-•••••-${hw.productKeyPartial}` : undefined)}
+                />
               </Section>
 
               <Section title="People & place" icon={Users}>
@@ -806,7 +823,7 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
 
               <Button asChild variant="outline" className="w-full">
                 <Link href={`/device-specs/pcs/${m.id}`}>
-                  <ExternalLink className="mr-2 h-4 w-4" /> Open full PC page
+                  <ExternalLink className="mr-2 h-4 w-4" /> Manage PC
                 </Link>
               </Button>
             </div>

@@ -157,6 +157,9 @@ public static class RuntimeFeatureFlags
     public static bool LiveStream(AppConfig c) =>
         c.StreamEnabled && (Current?.LiveStream ?? true);
 
+    /// <summary>On-screen watermark (web Runtime Policies "On-screen watermark"). Absent (older server) = on.</summary>
+    public static bool Watermark() => Current?.Watermark ?? true;
+
     private sealed class FlagsFile
     {
         public bool FaceVerify { get; set; } = true;
@@ -168,5 +171,6 @@ public static class RuntimeFeatureFlags
         public bool? ScreenGuardWatch { get; set; }
         public bool? ScreenGuardEarbuds { get; set; }
         public bool? ScreenCaptureBlock { get; set; }
+        public bool? Watermark { get; set; }
     }
 }

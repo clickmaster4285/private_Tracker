@@ -65,6 +65,21 @@ func JWTAuth(authService *services.AuthService) echo.MiddlewareFunc {
 				})
 			}
 
+			// "Console only": a signed-in browser that is carried to (or copied to) a PC
+			// outside the allowed list stops working at once.
+			if err := authService.CheckNetwork(c.Request().Context(), c.Request()); err != nil {
+				if errors.Is(err, services.ErrNetworkNotAllowed) {
+					return c.JSON(http.StatusForbidden, dto.APIError{
+						Code:    http.StatusForbidden,
+						Message: err.Error(),
+					})
+				}
+				return c.JSON(http.StatusServiceUnavailable, dto.APIError{
+					Code:    http.StatusServiceUnavailable,
+					Message: "Sign-in rules unavailable, try again",
+				})
+			}
+
 			c.Set("user_id", claims.UserID)
 			c.Set("session_id", claims.SessionID)
 
@@ -95,7 +110,8 @@ func OptionalAuth(authService *services.AuthService) echo.MiddlewareFunc {
 			if tokenString != "" {
 				claims, err := authService.ValidateToken(tokenString)
 				if err == nil && claims.Issuer == "alpha-ai-tracker" &&
-					authService.CheckSession(c.Request().Context(), claims) == nil {
+					authService.CheckSession(c.Request().Context(), claims) == nil &&
+					authService.CheckNetwork(c.Request().Context(), c.Request()) == nil {
 					c.Set("user_id", claims.UserID)
 					c.Set("session_id", claims.SessionID)
 				}

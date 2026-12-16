@@ -37,6 +37,9 @@ vendor/
 # ── Screenshot media (ops-owned disk; not source) ──
 /media/**
 
+# ── Offline Windows / Defender update files (Microsoft binaries copied in by an admin) ──
+/updates/**
+
 # ── face_worker (Python) ──────────
 /face_worker/.venv/
 /face_worker/cascades/

@@ -79,6 +79,8 @@ internal sealed class ClientFlags
     public bool? WifiAlerts { get; init; }
     /// <summary>Switch the Wi-Fi adapters off (null = older server → not blocked).</summary>
     public bool? WifiBlock { get; init; }
+    /// <summary>On-screen watermark (officer / seat / time) across every monitor (null = older server → on).</summary>
+    public bool? Watermark { get; init; }
 }
 
 internal sealed class DeviceControlEntry
@@ -280,6 +282,7 @@ internal static class PolicyBundleParser
             DiskChangeAlerts = Optional(cf, "diskChangeAlerts"),
             OfflineTamperSiren = Optional(cf, "offlineTamperSiren"),
             WifiAlerts = Optional(cf, "wifiAlerts"),
+        Watermark = Optional(cf, "watermark"),
             WifiBlock = Optional(cf, "wifiBlock"),
         };
 

@@ -162,7 +162,7 @@ export default function PcDetailPage() {
           </div>
           <div>
             <h1 className="flex items-center gap-2 text-2xl font-semibold">
-              {m.hostname || m.machineId} <OnlineBadge online={m.online} />
+              {m.hostname || m.machineId} <OnlineBadge online={m.online} updating={m.updating} />
             </h1>
             <p className="font-mono text-sm text-muted-foreground">
               {m.ipAddresses.join(', ') || '—'} · v{m.clientVersion || '?'}

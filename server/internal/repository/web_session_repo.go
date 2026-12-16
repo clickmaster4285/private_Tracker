@@ -27,6 +27,10 @@ type WebSessionState struct {
 	UserDeleted bool
 	Revoked     bool
 	ExpiresAt   time.Time
+	// CreatedAt = sign-in time; LastActiveAt = last time a person used the console in this
+	// session (migration 129). Both drive the automatic sign-out.
+	CreatedAt    time.Time
+	LastActiveAt time.Time
 }
 
 // WebSessionRow is one live session for the Active Sessions list.
@@ -54,12 +58,12 @@ type WebSessionListParams struct {
 }
 
 // Create inserts a new session and returns its id.
-func (r *WebSessionRepo) Create(ctx context.Context, userID, ip, userAgent string, expiresAt time.Time) (string, error) {
+func (r *WebSessionRepo) Create(ctx context.Context, userID, ip, userAgent string, expiresAt time.Time, twoFactor bool) (string, error) {
 	var id string
 	err := r.pool.QueryRow(ctx,
-		`INSERT INTO web_sessions (user_id, ip_address, user_agent, expires_at)
-		 VALUES ($1, $2, $3, $4) RETURNING id`,
-		userID, ip, userAgent, expiresAt).Scan(&id)
+		`INSERT INTO web_sessions (user_id, ip_address, user_agent, expires_at, two_factor)
+		 VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		userID, ip, userAgent, expiresAt, twoFactor).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("insert web session: %w", err)
 	}
@@ -72,11 +76,11 @@ func (r *WebSessionRepo) State(ctx context.Context, sessionID string) (*WebSessi
 	var status *string
 	var deletedAt, revokedAt *time.Time
 	err := r.pool.QueryRow(ctx,
-		`SELECT s.user_id, u.status, u.deleted_at, s.revoked_at, s.expires_at
+		`SELECT s.user_id, u.status, u.deleted_at, s.revoked_at, s.expires_at, s.created_at, s.last_active_at
 		   FROM web_sessions s
 		   JOIN users u ON u.id = s.user_id
 		  WHERE s.id = $1`, sessionID).
-		Scan(&s.UserID, &status, &deletedAt, &revokedAt, &s.ExpiresAt)
+		Scan(&s.UserID, &status, &deletedAt, &revokedAt, &s.ExpiresAt, &s.CreatedAt, &s.LastActiveAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -105,7 +109,15 @@ func (r *WebSessionRepo) Extend(ctx context.Context, sessionID, ip string, expir
 	return nil
 }
 
-// TouchLastSeen stamps last activity.
+// TouchActive records that a person used the console in this session just now.
+func (r *WebSessionRepo) TouchActive(ctx context.Context, sessionID string) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE web_sessions SET last_active_at = NOW(), last_seen_at = NOW()
+		  WHERE id = $1 AND revoked_at IS NULL`, sessionID)
+	return err
+}
+
+// TouchLastSeen stamps the last request.
 func (r *WebSessionRepo) TouchLastSeen(ctx context.Context, sessionID string) error {
 	_, err := r.pool.Exec(ctx,
 		`UPDATE web_sessions SET last_seen_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, sessionID)

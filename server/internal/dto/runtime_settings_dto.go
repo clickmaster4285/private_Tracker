@@ -37,4 +37,5 @@ type UpdateRuntimeSettingsRequest struct {
 	OfflineTamperSiren *bool `json:"offlineTamperSiren"`
 	WifiAlerts         *bool `json:"wifiAlerts"`
 	WifiBlock          *bool `json:"wifiBlock"`
+	Watermark          *bool `json:"watermark"`
 }

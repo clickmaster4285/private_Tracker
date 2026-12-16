@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Camera, KeyRound, Layers, MapPin, ScanFace, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
+import { Camera, KeyRound, Layers, MapPin, RefreshCw, ScanFace, ShieldCheck, UserMinus, UserPlus, Wifi, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -39,7 +39,14 @@ export function errMsg(e: unknown) {
   return e instanceof ApiError ? e.message : e instanceof Error ? e.message : 'Request failed';
 }
 
-export function OnlineBadge({ online }: { online: boolean }) {
+export function OnlineBadge({ online, updating }: { online: boolean; updating?: boolean }) {
+  if (updating) {
+    return (
+      <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-600">
+        <RefreshCw className="h-3 w-3 animate-spin" /> Updating…
+      </Badge>
+    );
+  }
   return online ? (
     <Badge variant="outline" className="gap-1 border-emerald-500/30 text-emerald-600">
       <Wifi className="h-3 w-3" /> Online
@@ -94,6 +101,11 @@ export function OverviewSection({ machine: m }: { machine: Machine }) {
     ['CPU', hw.cpu ? `${hw.cpu}${hw.cores ? ` · ${hw.cores} cores` : ''}` : '—'],
     ['Memory', hw.ramMb ? `${(hw.ramMb / 1024).toFixed(1)} GB` : '—'],
     ['Disk', hw.diskGb ? `${hw.diskGb} GB (${hw.diskFreeGb ?? 0} GB free)` : '—'],
+    ['Windows activation', hw.windowsLicenseStatus === undefined ? '—'
+      : hw.windowsLicenseStatus === 1 ? <span key="act" className="font-medium text-emerald-600">Activated</span>
+      : [2, 3, 6].includes(hw.windowsLicenseStatus) ? <span key="act" className="font-medium text-amber-600">Activated (grace period)</span>
+      : <span key="act" className="font-medium text-red-600">Not activated</span>],
+    ['Product key', <span key="pk" className="font-mono text-xs">{hw.productKey || (hw.productKeyPartial ? `•••••-•••••-•••••-•••••-${hw.productKeyPartial}` : '—')}</span>],
     ['Alpha version', m.clientVersion || '—'],
     ['Registered', formatDateTime(m.registeredAt)],
     ['Last seen', formatDateTime(m.lastSeenAt)],

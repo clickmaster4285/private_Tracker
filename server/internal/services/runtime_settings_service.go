@@ -80,7 +80,7 @@ func (s *RuntimeSettingsService) Current() models.OrgRuntimeSettings {
 		DownloadBlock: false, UploadBlock: false, PortBlock: true,
 		ScreenGuardWatch: true, ScreenGuardEarbuds: true, ClockSync: true, ScreenCaptureBlock: true,
 		DiskChangeAlerts: true, OfflineTamperSiren: true,
-		WifiAlerts: true, WifiBlock: false,
+		WifiAlerts: true, WifiBlock: false, Watermark: true,
 	}
 }
 
@@ -224,6 +224,7 @@ func (s *RuntimeSettingsService) Update(ctx context.Context, req dto.UpdateRunti
 	put("offlineTamperSiren", req.OfflineTamperSiren)
 	put("wifiAlerts", req.WifiAlerts)
 	put("wifiBlock", req.WifiBlock)
+	put("watermark", req.Watermark)
 
 	cascadeRuntimePatch(patch)
 

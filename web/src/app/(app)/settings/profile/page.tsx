@@ -35,6 +35,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import TwoFactorCard from '@/components/security/TwoFactorCard';
 
 const PASSWORD_MIN = 6;
 
@@ -623,6 +624,9 @@ export default function ProfilePage() {
           </div>
         </motion.section>
       </div>
+
+      {/* ─── Second factor for this account ─────────────────────────────── */}
+      <TwoFactorCard />
 
       {/* ─── Module access ──────────────────────────────────────────────── */}
       <motion.section

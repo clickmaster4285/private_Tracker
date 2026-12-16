@@ -43,6 +43,8 @@ type OrgRuntimeSettings struct {
 	WifiAlerts bool `json:"wifiAlerts"`
 	// Switch the PCs' Wi-Fi adapters off (migration 123). Default off.
 	WifiBlock bool `json:"wifiBlock"`
+	// On-screen watermark (officer / seat / time) on the PCs (migration 128). Default on.
+	Watermark bool `json:"watermark"`
 	UpdatedAt          time.Time `json:"updatedAt"`
 	UpdatedBy          *string   `json:"updatedBy,omitempty"`
 }
@@ -81,6 +83,8 @@ type ClientFlagsWire struct {
 	// nil = published before migration 123: omitted, the PC uses its default (alerts on, block off).
 	WifiAlerts *bool `json:"wifiAlerts,omitempty"`
 	WifiBlock  *bool `json:"wifiBlock,omitempty"`
+	// nil = published before migration 128: omitted, the PC uses its default (watermark on).
+	Watermark *bool `json:"watermark,omitempty"`
 }
 
 func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
@@ -88,6 +92,7 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 	watch, earbuds, clock, capture := s.ScreenGuardWatch, s.ScreenGuardEarbuds, s.ClockSync, s.ScreenCaptureBlock
 	disk, siren := s.DiskChangeAlerts, s.OfflineTamperSiren
 	wifiAlerts, wifiBlock := s.WifiAlerts, s.WifiBlock
+	watermark := s.Watermark
 	return ClientFlagsWire{
 		UsbBlock:           s.UsbBlock,
 		FileTransferBlock:  s.DownloadBlock || s.UploadBlock,
@@ -115,5 +120,6 @@ func (s OrgRuntimeSettings) ToWire() ClientFlagsWire {
 		OfflineTamperSiren: &siren,
 		WifiAlerts:         &wifiAlerts,
 		WifiBlock:          &wifiBlock,
+		Watermark:          &watermark,
 	}
 }

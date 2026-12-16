@@ -44,6 +44,8 @@ import (
 // MachineHandler serves the /api/v1/machines endpoints.
 type MachineHandler struct {
 	pool       *pgxpool.Pool
+	// Per-PC certificate check (device_cert_verify.go); nil = not wired.
+	certGate *DeviceCertHandler
 	redis      *goredis.Client
 	installKey string
 
@@ -162,6 +164,11 @@ type machineView struct {
 	ClientVersion string                  `json:"clientVersion"`
 	Status        string                  `json:"status"`
 	Online        bool                    `json:"online"`
+	// Updating: the PC is briefly offline because it is applying a tracker update (it said
+	// goodbye with reason "update"). The web shows "Updating…" instead of "Offline".
+	Updating      bool                    `json:"updating"`
+	GoodbyeAt     *time.Time              `json:"-"`
+	GoodbyeReason string                  `json:"-"`
 	RegisteredAt  time.Time               `json:"registeredAt"`
 	LastSeenAt    time.Time               `json:"lastSeenAt"`
 	Assignments   []machineAssignmentView `json:"assignments"`
@@ -242,6 +249,11 @@ func (h *MachineHandler) Register(c echo.Context) error {
 	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.MachineID) == "" {
 		return apiErr(c, http.StatusBadRequest, "machineId is required")
 	}
+	if h.certGate != nil {
+		if ok, gerr := h.certGate.RegisterGate(c, clip(req.MachineID, 255)); !ok {
+			return gerr
+		}
+	}
 
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
@@ -275,6 +287,9 @@ func (h *MachineHandler) Register(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]string{"machineUuid": id, "machineToken": raw})
 }
 
+// SetDeviceCertGate wires the per-PC certificate check into MachineAuth and Register.
+func (h *MachineHandler) SetDeviceCertGate(g *DeviceCertHandler) { h.certGate = g }
+
 // MachineAuth authenticates "Authorization: Machine <token>" and stores the machine UUID.
 func (h *MachineHandler) MachineAuth(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
@@ -297,6 +312,11 @@ func (h *MachineHandler) MachineAuth(next echo.HandlerFunc) echo.HandlerFunc {
 			return apiErr(c, http.StatusForbidden, "This PC is disabled")
 		}
 		c.Set("machineUuid", id)
+		if h.certGate != nil {
+			if ok, gerr := h.certGate.MachineAuthGate(c, id); !ok {
+				return gerr
+			}
+		}
 		return next(c)
 	}
 }
@@ -767,7 +787,7 @@ func (h *MachineHandler) List(c echo.Context) error {
 		SELECT id, machine_id, hostname, ip_addresses, mac_address, os_name, os_version,
 		       client_version, status, registered_at, last_seen_at,
 		       hardware, local_accounts, admin_account, admin_protect, admin_status, pc_status, face_gate,
-		       away_lock_sec, webcam_always_on, seat, room, floor
+		       away_lock_sec, webcam_always_on, seat, room, floor, goodbye_at, goodbye_reason
 		FROM machines ORDER BY lower(hostname), registered_at`)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
@@ -781,13 +801,21 @@ func (h *MachineHandler) List(c echo.Context) error {
 		if err := rows.Scan(&m.ID, &m.MachineID, &m.Hostname, &ips, &m.MacAddress, &m.OsName,
 			&m.OsVersion, &m.ClientVersion, &m.Status, &m.RegisteredAt, &m.LastSeenAt,
 			&hw, &accts, &m.AdminAccount, &m.AdminProtect, &m.AdminStatus, &pcs, &m.FaceGate,
-			&m.AwayLockSec, &m.WebcamAlways, &m.Seat, &m.Room, &m.Floor); err != nil {
+			&m.AwayLockSec, &m.WebcamAlways, &m.Seat, &m.Room, &m.Floor, &m.GoodbyeAt, &m.GoodbyeReason); err != nil {
 			rows.Close()
 			return apiErr(c, http.StatusInternalServerError, "Failed to read PCs")
 		}
 		m.IPAddresses = splitIPs(ips)
 		m.Hardware, m.LocalAccounts, m.PcStatus = json.RawMessage(hw), json.RawMessage(accts), json.RawMessage(pcs)
 		m.Online = time.Since(m.LastSeenAt) < 90*time.Second
+		// Applying an update: it said goodbye "update" and has NOT synced since (it is between the
+		// old tracker stopping and the new one checking in). Shown regardless of the 90 s online
+		// window, so even a quick update is visible; clears the moment the PC syncs again (its
+		// last_seen advances past the goodbye) or after 10 min. The goodbye sets last_seen = goodbye,
+		// so a 2 s slack distinguishes "just said goodbye" from "has synced since".
+		m.Updating = m.GoodbyeReason == "update" && m.GoodbyeAt != nil &&
+			time.Since(*m.GoodbyeAt) < 10*time.Minute &&
+			!m.LastSeenAt.After(m.GoodbyeAt.Add(2*time.Second))
 		m.SupportsTrackingStop = versionAtLeast(m.ClientVersion, trackingStopMinVersion)
 		machines = append(machines, m)
 		byID[m.ID] = m

@@ -58,6 +58,9 @@ builder.Services.AddHttpClient("update-download", c =>
     // Multi-hundred-MB installers — same ceiling as the Avalonia AppUpdateService.
     c.Timeout = TimeSpan.FromMinutes(15);
 });
+// Per-PC certificate: every machine-token call from any client is signed with this PC's key.
+builder.Services.ConfigureHttpClientDefaults(b => b.AddHttpMessageHandler(() => new MachineRequestSigningHandler()));
+builder.Services.AddHostedService<DeviceCertWorker>(); // enrols / renews the PC's certificate
 
 builder.Services.AddSingleton<SilentUpdateState>();
 builder.Services.AddSingleton<SilentUpdateWorker>();
@@ -91,6 +94,7 @@ builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone fro
 builder.Services.AddHostedService<DriverInstallWorker>(); // OS Deployment PCs: vendor drivers via pnputil from the server share
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
+builder.Services.AddHostedService<OsUpdateWorker>(); // offline Windows + Defender updates from the server (migration 127)
 builder.Services.AddHostedService<BackupWorker>();   // PC Backup: restic + VSS every X days (migration 108)
 // One desktop wallpaper for every account, set on the web (never paused; only Remove / uninstall clear it).
 builder.Services.AddHostedService<WallpaperWorker>();

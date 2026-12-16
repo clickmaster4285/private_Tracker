@@ -360,7 +360,7 @@ public sealed class MachineAccountWorker : BackgroundService
     private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt, string Action = "blocked");
 
     private static readonly System.Collections.Concurrent.ConcurrentQueue<PendingAlert> PendingAlerts = new();
-    private static readonly HttpClient AlertHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient AlertHttp = MachineRequestSigningHandler.NewClient(TimeSpan.FromSeconds(15)); // signed: per-PC certificate
     private static readonly SemaphoreSlim AlertFlushGate = new(1, 1);
     private static DlpConfig? _alertCfg;
 

@@ -310,6 +310,38 @@ func main() {
 	accessChecker := services.NewAccessChecker(userRepo, rbacRepo)
 	runtimeSettingsHandler := handlers.NewRuntimeSettingsHandler(runtimeSettingsService, accessChecker)
 	webSessionHandler := handlers.NewWebSessionHandler(webSessionService, accessChecker)
+
+	// Stronger console sign-in (migration 129): second factor, allowed PCs, automatic
+	// sign-out, lock after wrong attempts, sign-in log.
+	twoFactorKey := cfg.LoginSecurity.TwoFactorKey
+	if twoFactorKey == "" {
+		twoFactorKey = cfg.JWT.Secret
+	}
+	loginSecurityService, err := services.NewLoginSecurityService(repository.NewLoginSecurityRepo(pool), services.LoginSecurityOptions{
+		Key: twoFactorKey, Issuer: cfg.LoginSecurity.Issuer, SkewSteps: cfg.LoginSecurity.SkewSteps,
+		TrustedProxies: cfg.LoginSecurity.TrustedProxies, ConsoleOnlyOff: cfg.LoginSecurity.ConsoleOnlyOff,
+	})
+	if err != nil {
+		log.Fatalf("login security: %v", err)
+	}
+	authService.SetSecurity(loginSecurityService)
+	webSessionService.SetLimits(loginSecurityService.SessionLimits)
+	loginSecurityService.StartPrune(context.Background())
+	if cfg.LoginSecurity.ConsoleOnlyOff {
+		log.Printf("[login-security] WARNING: LOGIN_CONSOLE_ONLY_OFF=true — the allowed-PC list is ignored. Remove it from .env once the list is repaired.")
+	}
+	if email := cfg.LoginSecurity.ResetEmail; email != "" {
+		had, rerr := loginSecurityService.ResetByEmail(context.Background(), email)
+		switch {
+		case rerr != nil:
+			log.Printf("[login-security] LOGIN_2FA_RESET_EMAIL=%s: %v", email, rerr)
+		case had:
+			log.Printf("[login-security] WARNING: second factor of %s REMOVED (LOGIN_2FA_RESET_EMAIL). Remove that line from .env now.", email)
+		default:
+			log.Printf("[login-security] LOGIN_2FA_RESET_EMAIL=%s: that account has no second factor. Remove the line from .env.", email)
+		}
+	}
+	loginSecurityHandler := handlers.NewLoginSecurityHandler(authService, loginSecurityService, webSessionService, accessChecker, cfg.JWT)
 	controlRoomService := services.NewControlRoomService(accessChecker, cfg.CCTV.ControlRoomMaxViewer, 30*time.Second)
 	controlRoomHandler := handlers.NewControlRoomHandler(controlRoomService, accessChecker, cctvLive, streamHub.ICEServers)
 
@@ -450,7 +482,7 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
-	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler, webSessionHandler)
+	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler, webSessionHandler, loginSecurityHandler)
 	// CIIS sync status for the web Employees page (signed-in web users only).
 	e.GET("/api/v1/integration/ciis/status", jobs.StatusHandler(pool, ciisSync != nil), appMiddleware.JWTAuth(authService))
 	if ciisSync != nil {
@@ -576,6 +608,23 @@ func main() {
 	backupsAdmin.PUT("/:id/drives", backupHandler.SetDrives)
 	backupHandler.StartPrune(sweepCtx)
 
+	// Offline Windows + Defender updates (migration 127): Microsoft's update files copied into
+	// OS_UPDATES_DIR are downloaded and installed by every PC (machine token); web page /os-updates.
+	osUpdateService := services.NewOSUpdateService(cfg.OSUpdates.Dir)
+	if err := osUpdateService.EnsureDirs(); err != nil {
+		log.Printf("[server] WARNING: updates dir %s: %v", osUpdateService.Dir(), err)
+	} else {
+		log.Printf("[server] Windows / Defender updates served from %s (defender\\mpam-fe.exe, windows\\*.msu)", osUpdateService.Dir())
+	}
+	osUpdateHandler := handlers.NewOSUpdateHandler(pool, osUpdateService, accessChecker,
+		cfg.OSUpdates.DownloadMaxConcurrent, cfg.OSUpdates.DownloadRetryAfterSec, cfg.OSUpdates.CheckEveryMin)
+	machineSelf.GET("/os-updates/manifest", osUpdateHandler.MachineManifest)
+	machineSelf.GET("/os-updates/file/:id", osUpdateHandler.MachineFile)
+	machineSelf.POST("/os-updates/report", osUpdateHandler.MachineReport)
+	osUpdatesAdmin := e.Group("/api/v1/os-updates", appMiddleware.JWTAuth(authService))
+	osUpdatesAdmin.GET("", osUpdateHandler.List)
+	osUpdatesAdmin.GET("/:id/installs", osUpdateHandler.Installs)
+
 	// OS Deployment (migration 112): network boot (PXE) + unattended Windows install on new PCs.
 	// Public /pxe/* routes are used by iPXE / WinPE / the new Windows (per-install token in the
 	// URL); /os-deploy/* is the admin page (RBAC "os-deployment").
@@ -626,13 +675,17 @@ func main() {
 	netDeployAdmin.GET("/installs", netDeployHandler.Installs)
 
 	// Per-PC client certificates (device identity). Issues/revokes certs signed by the server's
-	// own Alpha Device CA; enforcement (nginx mTLS) is switched on later, once every PC enrolled.
+	// own Alpha Device CA. Every PC call is signed with the PC's key and checked in MachineAuth
+	// (device_cert_verify.go); DEVICE_CERT_MODE=enforce once /device-certs/rollout shows all PCs ok.
 	deviceCertHandler, err := handlers.NewDeviceCertHandler(pool, cfg.Backup.CredentialKey, accessChecker)
 	if err != nil {
 		log.Fatalf("device cert handler: %v", err)
 	}
 	machineSelf.POST("/enroll-cert", deviceCertHandler.Enroll) // tracker enrols, gets its cert
 	machineSelf.GET("/device-ca", deviceCertHandler.DeviceCA)  // tracker fetches the CA cert
+	machineSelf.GET("/device-cert", deviceCertHandler.SelfStatus) // tracker: must I enrol?
+	machineHandler.SetDeviceCertGate(deviceCertHandler)          // signature check on every PC call (DEVICE_CERT_MODE)
+	log.Printf("[server] per-PC certificate check: DEVICE_CERT_MODE=%s", handlers.DeviceCertMode())
 	machinesAdmin.GET("/:id/cert", deviceCertHandler.MachineCert)
 	machinesAdmin.POST("/:id/revoke-cert", deviceCertHandler.RevokeCert)
 
@@ -641,7 +694,8 @@ func main() {
 	machinesAdmin.POST("/removal-requests/:reqId/approve", machineHandler.ApproveRemoval)
 	machinesAdmin.POST("/removal-requests/:reqId/reject", machineHandler.RejectRemoval)
 	machinesAdmin.POST("/removal-requests/:reqId/cancel", machineHandler.CancelRemoval)
-	e.GET("/api/v1/device-ca/cert", deviceCertHandler.CADownload, appMiddleware.JWTAuth(authService)) // for nginx
+	e.GET("/api/v1/device-ca/cert", deviceCertHandler.CADownload, appMiddleware.JWTAuth(authService))
+	e.GET("/api/v1/device-certs/rollout", deviceCertHandler.Rollout, appMiddleware.JWTAuth(authService))
 
 	// Per-employee / per-PC DLP rule sets (migration 091). Nothing blocked by default;
 	// the effective set is laid over each device's policy pull.

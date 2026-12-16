@@ -238,11 +238,24 @@ public sealed class AntivirusGuardWorker : BackgroundService
         "scan_quick" => DefenderGuard.QuickScan(),
         "scan_full" => DefenderGuard.FullScan(),
         "scan_custom" => DefenderGuard.CustomScan(cmd.Arg),
-        "update_signatures" => DefenderGuard.UpdateSignatures(),
+        "update_signatures" => UpdateSignaturesAnySource(),
         "remove_threats" => DefenderGuard.RemoveThreats(),
         "restore_threat" => DefenderGuard.RestoreThreat(cmd.Arg),
         _ => (false, "unknown_command_type"),
     };
+
+    /// <summary>
+    /// Web "Update signatures": on a PC without internet Defender's own download fails, so the
+    /// offline source on the server (<see cref="OsUpdateWorker"/>) is asked for a pass right away too.
+    /// </summary>
+    private static (bool Ok, string Detail) UpdateSignaturesAnySource()
+    {
+        OsUpdateSignals.Request();
+        var (ok, detail) = DefenderGuard.UpdateSignatures();
+        return ok
+            ? (true, detail)
+            : (false, detail + " — Microsoft's servers were not reached; the server's offline update folder is being checked now");
+    }
 
     private async Task<List<CommandItem>> PullCommandsAsync(CancellationToken ct)
     {

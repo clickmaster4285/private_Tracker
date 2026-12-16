@@ -99,6 +99,7 @@ var rbacCatalog = []moduleSeed{
 			{Key: "antivirus", Name: "Antivirus", Route: "/antivirus"},
 			{Key: "screen-guard", Name: "Screen Capture Guard", Route: "/screen-guard"},
 			{Key: "backups", Name: "PC Backups", Route: "/backups"},
+			{Key: "os-updates", Name: "Windows & Antivirus Updates", Route: "/os-updates"},
 		},
 	},
 	{
@@ -135,7 +136,7 @@ var rbacCatalog = []moduleSeed{
 			{Key: "settings/notifications", Name: "Notification Config", Route: "/settings/notifications"},
 			{Key: "settings/billing", Name: "Billing & Subscription", Route: "/settings/billing"},
 			{Key: "settings/compliance", Name: "GDPR & Compliance", Route: "/settings/compliance"},
-			{Key: "settings/security", Name: "Security Settings", Route: "/settings/security"},
+			{Key: "settings/security", Name: "Login Security", Route: "/settings/security"},
 		},
 	},
 	{

@@ -54,6 +54,15 @@ type DeviceCertHandler struct {
 	caCert *x509.Certificate
 	caKey  *ecdsa.PrivateKey
 	caPEM  string
+
+	// Signature checks (device_cert_verify.go).
+	keyMu    sync.Mutex
+	keys     map[string]cachedDeviceKey // machine UUID -> live cert public key
+	sigMu    sync.Mutex
+	sigSeen  map[string]time.Time // recent signatures (replay guard)
+	sigSwept time.Time
+	seenMu   sync.Mutex
+	seen     map[string]time.Time // throttle for recording results
 }
 
 func NewDeviceCertHandler(pool *pgxpool.Pool, credentialKey string, access *services.AccessChecker) (*DeviceCertHandler, error) {
@@ -61,7 +70,8 @@ func NewDeviceCertHandler(pool *pgxpool.Pool, credentialKey string, access *serv
 	if err != nil {
 		return nil, fmt.Errorf("device cert key: %w", err)
 	}
-	return &DeviceCertHandler{pool: pool, sealKey: key, access: access}, nil
+	return &DeviceCertHandler{pool: pool, sealKey: key, access: access,
+		keys: map[string]cachedDeviceKey{}, sigSeen: map[string]time.Time{}, seen: map[string]time.Time{}}, nil
 }
 
 func (h *DeviceCertHandler) guard(c echo.Context) error {
@@ -223,6 +233,18 @@ func (h *DeviceCertHandler) Enroll(c echo.Context) error {
 	if err := csr.CheckSignature(); err != nil {
 		return apiErr(c, http.StatusBadRequest, "The CSR signature does not verify")
 	}
+	if pk, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok || pk.Curve != elliptic.P256() {
+		return apiErr(c, http.StatusBadRequest, "The CSR key must be ECDSA P-256")
+	}
+	// A PC that already holds a live certificate may only replace it with a request signed by that
+	// certificate's key; otherwise a copied machine token could swap in an attacker's key.
+	// (A PC that lost its key — new disk, re-imaged — needs its certificate revoked on the PCs page.)
+	if pub, _, kerr := h.liveKey(c.Request().Context(), machineUUID); kerr == nil && pub != nil {
+		if res, _ := c.Get("deviceCertResult").(string); res != CertOK {
+			return apiErr(c, http.StatusConflict,
+				"This PC already has a device certificate and this request is not signed by its key ("+res+"). Revoke the certificate on the PCs page to enrol again.")
+		}
+	}
 
 	caCert, caKey, caPEM, err := h.ensureCA(c)
 	if err != nil {
@@ -252,11 +274,12 @@ func (h *DeviceCertHandler) Enroll(c echo.Context) error {
 	_, _ = h.pool.Exec(ctx, `UPDATE device_certs SET revoked_at = NOW(), revoked_by = 'superseded'
 		WHERE machine_uuid = $1::uuid AND revoked_at IS NULL`, machineUUID)
 	if _, err := h.pool.Exec(ctx, `INSERT INTO device_certs
-		(machine_uuid, serial, fingerprint, subject, not_before, not_after)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6)`,
-		machineUUID, serial.Text(16), fp, machineUUID, tmpl.NotBefore, tmpl.NotAfter); err != nil {
+		(machine_uuid, serial, fingerprint, subject, not_before, not_after, cert_pem)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)`,
+		machineUUID, serial.Text(16), fp, machineUUID, tmpl.NotBefore, tmpl.NotAfter, certPEM); err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Could not record the certificate")
 	}
+	h.forgetKey(machineUUID)
 
 	return c.JSON(http.StatusOK, map[string]any{
 		"certificate":   certPEM,
@@ -334,5 +357,6 @@ func (h *DeviceCertHandler) RevokeCert(c echo.Context) error {
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Could not revoke the certificate")
 	}
+	h.forgetKey(id)
 	return c.JSON(http.StatusOK, map[string]any{"revoked": tag.RowsAffected()})
 }

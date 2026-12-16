@@ -11,7 +11,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'next/navigation';
-import { AlertTriangle, ChevronDown, ChevronRight, Loader2, Monitor, Search, Siren, User, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, Loader2, Monitor, Search, Siren, User, X } from 'lucide-react';
 import { dlpApi, screenGuardApi, type AlertGroupCounts, type AlertPcGroup, type DlpAlert } from '@/lib/api';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { ACTION_LABELS, ALERT_TYPE_LABELS, titleize } from '@/lib/dlp-labels';
@@ -357,10 +357,12 @@ function AlertsInner() {
             </span>
           )}
           <button
+            type="button"
             onClick={() => setFilters({ group: 'pc', pc: '', emp: '', open: '' })}
-            className="text-primary hover:underline"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/5 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
           >
-            ← Back to all systems
+            <ArrowLeft className="h-4 w-4" />
+            Back to all systems
           </button>
         </div>
       )}

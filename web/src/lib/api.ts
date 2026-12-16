@@ -93,6 +93,7 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     response.status === 401 &&
     !options._retried &&
     endpoint !== '/auth/login' &&
+    endpoint !== '/auth/login/verify' &&
     endpoint !== '/auth/refresh'
   ) {
     if (!refreshInFlight) {
@@ -200,6 +201,110 @@ export interface LoginResponse {
   user: AuthUser;
 }
 
+/** What a phone authenticator app needs to add the account. */
+export interface TwoFactorSetupInfo {
+  /** The set-up key, typed into the app. */
+  secret: string;
+  /** otpauth:// link (the same information as the key). */
+  url: string;
+  serverTime: string;
+}
+
+/** Password accepted, but a code is still needed (no session yet). */
+export interface LoginChallenge {
+  /** code = enter the app's code; setup = this account must set up the app now. */
+  twoFactor: 'code' | 'setup';
+  challenge: string;
+  setup?: TwoFactorSetupInfo;
+  expiresInSeconds: number;
+}
+
+export interface LoginVerifyResponse {
+  user: AuthUser;
+  /** Only after a set-up at sign-in: shown once. */
+  recoveryCodes?: string[] | null;
+  usedRecovery: boolean;
+}
+
+export function isLoginChallenge(r: LoginResponse | LoginChallenge): r is LoginChallenge {
+  return typeof (r as LoginChallenge).challenge === 'string';
+}
+
+export interface TwoFactorStatus {
+  enabled: boolean;
+  enabledAt: string | null;
+  recoveryCodesLeft: number;
+  /** The rules demand a second factor: it cannot be switched off. */
+  required: boolean;
+  serverTime: string;
+}
+
+/** Time left before the automatic sign-out (-1 = no limit). */
+export interface SessionClock {
+  idleMinutes: number;
+  idleSecondsLeft: number;
+  totalSecondsLeft: number;
+}
+
+export interface AllowedNetwork {
+  network: string;
+  label: string;
+}
+
+export interface LoginSecuritySettings {
+  requireTwoFactor: boolean;
+  idleMinutes: number;
+  maxSessionHours: number;
+  consoleOnly: boolean;
+  maxFailedLogins: number;
+  lockoutMinutes: number;
+  networks: AllowedNetwork[];
+}
+
+export interface LoginSecurityResponse {
+  settings: LoginSecuritySettings;
+  updatedAt: string;
+  canEdit: boolean;
+  /** This PC's address as the server sees it. */
+  yourAddress: string;
+  youAreAtServer: boolean;
+  youHaveTwoFactor: boolean;
+  serverTime: string;
+}
+
+export interface LoginEvent {
+  id: number;
+  userId: string;
+  userName: string;
+  email: string;
+  ipAddress: string;
+  userAgent: string;
+  result: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface LoginAccount {
+  id: string;
+  name: string;
+  email: string;
+  roleName: string;
+  isAdmin: boolean;
+  status: string;
+  twoFactorEnabled: boolean;
+  twoFactorSince: string | null;
+  lockedUntil: string | null;
+  lastSignInAt: string | null;
+}
+
+interface LoginSecurityPage<T> {
+  data: T[];
+  total: number;
+  page: number;
+  perPage: number;
+  totalPages: number;
+}
+
 // ── Self-service profile (GET /api/v1/auth/profile) ────────────────────────
 
 /** One navigation module surfaced on the profile page, with the count of
@@ -246,11 +351,20 @@ export interface AuthCheckResponse {
 }
 
 export const authApi = {
+  /** Password step. Returns the signed-in user, or a challenge when a code is still needed. */
   login: (email: string, password: string) =>
-    request<LoginResponse>('/auth/login', {
+    request<LoginResponse | LoginChallenge>('/auth/login', {
       method: 'POST',
       body: { email, password },
     }),
+
+  /** Code step of a sign-in. */
+  loginVerify: (challenge: string, code: string) =>
+    request<LoginVerifyResponse>('/auth/login/verify', { method: 'POST', body: { challenge, code } }),
+
+  /** Report activity (a person used the console) and read the time left before sign-out. */
+  activity: (active: boolean) =>
+    request<SessionClock>('/auth/activity', { method: 'POST', body: { active } }),
 
   logout: () =>
     request<{ message: string }>('/auth/logout', {
@@ -269,6 +383,35 @@ export const authApi = {
   /** Rotate the refresh_token cookie into a fresh access_token cookie.
    * Resolves true when the session was revived; false when it is unrecoverable. */
   refresh: (): Promise<boolean> => performRefresh(),
+};
+
+/** The signed-in user's own second factor (Settings -> My Profile). */
+export const twoFactorApi = {
+  status: () => request<TwoFactorStatus>('/auth/2fa'),
+  /** code is needed only when a second factor already exists (moving to another phone). */
+  setup: (password: string, code?: string) =>
+    request<TwoFactorSetupInfo>('/auth/2fa/setup', { method: 'POST', body: { password, code: code ?? '' } }),
+  enable: (code: string) =>
+    request<{ recoveryCodes: string[] }>('/auth/2fa/enable', { method: 'POST', body: { code } }),
+  disable: (password: string, code: string) =>
+    request<{ ok: boolean }>('/auth/2fa/disable', { method: 'POST', body: { password, code } }),
+  renewRecoveryCodes: (password: string, code: string) =>
+    request<{ recoveryCodes: string[] }>('/auth/2fa/recovery-codes', { method: 'POST', body: { password, code } }),
+};
+
+/** Settings -> Login Security. */
+export const loginSecurityApi = {
+  get: () => request<LoginSecurityResponse>('/auth/security'),
+  save: (settings: LoginSecuritySettings) =>
+    request<LoginSecurityResponse>('/auth/security', { method: 'PUT', body: settings }),
+  events: (params: { page?: number; perPage?: number; search?: string; result?: string }) =>
+    request<LoginSecurityPage<LoginEvent>>('/auth/security/events', { params }),
+  accounts: (params: { page?: number; perPage?: number; search?: string }) =>
+    request<LoginSecurityPage<LoginAccount> & { withTwoFactor: number }>('/auth/security/accounts', { params }),
+  resetTwoFactor: (userId: string) =>
+    request<{ ok: boolean; sessionsEnded: number }>(`/auth/security/accounts/${encodeURIComponent(userId)}/2fa`, { method: 'DELETE' }),
+  unlock: (userId: string) =>
+    request<{ ok: boolean }>(`/auth/security/accounts/${encodeURIComponent(userId)}/unlock`, { method: 'POST' }),
 };
 
 // ──────────────────────────
@@ -456,6 +599,8 @@ export interface Machine {
   clientVersion: string;
   status: 'active' | 'disabled';
   online: boolean;
+  /** Briefly offline because it is applying a tracker update (said goodbye "update"). */
+  updating?: boolean;
   registeredAt: string;
   lastSeenAt: string;
   assignments: MachineAssignment[];
@@ -533,6 +678,14 @@ export interface MachineHardware {
   diskFreeGb?: number;
   os?: string;
   osBuild?: string;
+  /** Windows activation: true = activated, false = not activated. */
+  windowsActivated?: boolean;
+  /** Raw SoftwareLicensing LicenseStatus (1 = activated, 0 = not, 2/3/6 = grace, 5 = notify). */
+  windowsLicenseStatus?: number;
+  /** Full 25-char product key from the firmware (OEM machines). */
+  productKey?: string;
+  /** Last 5 characters of the installed product key. */
+  productKeyPartial?: string;
 }
 
 export interface MachineLocalAccount {
@@ -3247,6 +3400,79 @@ export const backupsApi = {
 };
 
 // ──────────────────────────
+// Windows & Antivirus Updates — offline update source (server updates folder, migration 127)
+// ──────────────────────────
+
+export type OsUpdateState = 'current' | 'behind' | 'restart' | 'failed' | 'never';
+
+/** One Microsoft update file in the server's updates folder. */
+export interface OsUpdateFile {
+  id: number;
+  kind: 'defender' | 'windows';
+  name: string;
+  kb: string;
+  arch: string;
+  family: string;
+  /** Sub-folder = Windows build the file is for; "" = every build. */
+  build: string;
+  size: number;
+  sha256: string;
+  modifiedAt: string;
+}
+
+export interface OsUpdatePc {
+  id: string;
+  hostname: string;
+  online: boolean;
+  clientVersion: string;
+  employees: string[];
+  state: OsUpdateState;
+  osVersion: string;
+  osBuild: string;
+  signatureVersion: string;
+  signatureUpdatedAt: string | null;
+  /** The PC has the definition package that is on the server now. */
+  defenderCurrent: boolean;
+  defenderInstalledAt: string | null;
+  installedUpdates: number;
+  pendingUpdates: number;
+  failedUpdates: number;
+  pendingReboot: boolean;
+  lastError: string;
+  reportedAt: string | null;
+}
+
+export interface OsUpdateListResponse {
+  data: OsUpdatePc[];
+  page: number;
+  perPage: number;
+  total: number;
+  totalPages: number;
+  summary: {
+    total: number; current: number; behind: number; restart: number; failed: number; never: number;
+    definitionsOld: number; definitionsLatest: number;
+  };
+  source: { dir: string; rev: string; files: OsUpdateFile[]; settling: number; checkEveryMin: number };
+}
+
+export interface OsUpdateInstall {
+  sha256: string;
+  name: string;
+  kind: 'defender' | 'windows';
+  kb: string;
+  result: 'installed' | 'already_installed' | 'not_applicable' | 'failed';
+  exitCode: number;
+  detail: string;
+  updatedAt: string;
+}
+
+export const osUpdatesApi = {
+  list: (params?: { search?: string; state?: string; page?: number; perPage?: number }) =>
+    request<OsUpdateListResponse>('/os-updates', { params: params as Record<string, string | number | undefined> }),
+  installs: (machineId: string) => request<{ data: OsUpdateInstall[] }>(`/os-updates/${machineId}/installs`),
+};
+
+// ──────────────────────────
 // OS Deployment — network boot (PXE) + unattended Windows install on new PCs
 // ──────────────────────────
 
@@ -3844,6 +4070,8 @@ export interface RuntimeSettings {
   wifiAlerts: boolean;
   /** Switch the Wi-Fi adapters of the PCs off. Default off. */
   wifiBlock: boolean;
+  /** Faint, click-through on-screen watermark (officer / seat / time) across every monitor. Default on. */
+  watermark: boolean;
   updatedAt: string;
   updatedBy?: string | null;
   hybridKeys: string[];

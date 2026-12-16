@@ -402,6 +402,26 @@ if (args.Contains("--screenguard-lock"))
     return;
 }
 
+// On-screen watermark: a faint, click-through overlay (officer / seat / time) across every
+// monitor, so a photo of a screen identifies who leaked it. Spawned by the tracker while an
+// officer is signed in; exits when the tracker (parent) exits.
+if (args.Contains("--watermark"))
+{
+    client.Services.CliConsole.DetachForGui();
+    if (!OperatingSystem.IsWindows())
+        return;
+    string ArgVal(string key) =>
+        args.FirstOrDefault(a => a.StartsWith(key, StringComparison.Ordinal))?[key.Length..] ?? "";
+    var wmOfficer = ArgVal("--officer=");
+    var wmSeat = ArgVal("--seat=");
+    var wmPc = ArgVal("--pc=");
+    var wmParent = int.TryParse(ArgVal("--parent="), out var wpp) ? wpp : 0;
+#if FACE_WINFORMS_LOCKER
+    client.Services.Watermark.WatermarkOverlay.Run(wmOfficer, wmSeat, wmPc, wmParent);
+#endif
+    return;
+}
+
 // Face Gate screen: the only program of the hidden AlphaGate account (its Windows shell).
 // Recognises the employee at the camera and asks the DLP service to open their profile.
 if (args.Contains("--face-gate"))
@@ -736,6 +756,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<client.Services.Wa
 // Away lock: no face at the camera for 60 s (Face Gate PCs) → face lock screen, back by face.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.FaceVerify.AwayLockWatcher>();
+// On-screen watermark (officer / seat / time) while an officer is signed in.
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.Watermark.WatermarkService>();
 // Every blocked browser download attempt → one alert (reads the browsers' own History).
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.Security.DownloadBlockAlertWatcher>();

@@ -54,6 +54,27 @@ internal static class MachineInventory
             hw["os"] = Str(o["Caption"]);
             hw["osBuild"] = Str(o["BuildNumber"]);
         });
+        // Windows activation status + product key (SoftwareLicensing, root\CIMV2).
+        // ApplicationID 55c92734-… is the Windows OS licence; only the installed SKU carries a
+        // PartialProductKey. LicenseStatus: 1 = Activated, 0 = Not activated, 2/3/6 = grace, 5 = notify.
+        Wmi("SELECT LicenseStatus, PartialProductKey FROM SoftwareLicensingProduct " +
+            "WHERE ApplicationID = '55c92734-d682-4d71-983e-d6ec3f16059f'", o =>
+        {
+            var partial = Str(o["PartialProductKey"]);
+            if (string.IsNullOrWhiteSpace(partial)) return; // SKU rows without a key
+            if (o["LicenseStatus"] is uint st)
+            {
+                hw["windowsLicenseStatus"] = (int)st;
+                hw["windowsActivated"] = st == 1;
+            }
+            hw["productKeyPartial"] = partial; // last 5 characters
+        });
+        // The full product key embedded in the firmware (OEM machines) — the real 25-char key.
+        Wmi("SELECT OA3xOriginalProductKey FROM SoftwareLicensingService", o =>
+        {
+            var key = Str(o["OA3xOriginalProductKey"]);
+            if (!string.IsNullOrWhiteSpace(key)) hw["productKey"] = key;
+        });
         return hw;
     }
 

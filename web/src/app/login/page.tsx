@@ -3,9 +3,10 @@
 import { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { motion } from 'framer-motion';
-import { Eye, EyeOff, Shield, LogIn, Activity, Users, BarChart3, Lock, Zap, Globe } from 'lucide-react';
+import { Eye, EyeOff, Shield, LogIn, Activity, Users, BarChart3, Lock, Zap, Globe, KeyRound, Copy, ArrowLeft } from 'lucide-react';
 import { APP_NAME, APP_SHORT_NAME } from '@/config';
 import { useAuth } from '@/lib/auth';
+import { authApi, type AuthUser as ApiUser, type LoginChallenge } from '@/lib/api';
 import { getLandingPath } from '@/components/layout/AppSidebar';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -31,12 +32,17 @@ const stats = [
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { login, isAuthenticated, isLoading: authLoading, user } = useAuth();
+  const { login, completeLogin, isAuthenticated, isLoading: authLoading, user } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  // Second step: the password was right and a code from the authenticator app is needed.
+  const [challenge, setChallenge] = useState<LoginChallenge | null>(null);
+  const [code, setCode] = useState('');
+  // After a set-up at sign-in the recovery codes are shown once, before the console opens.
+  const [recovery, setRecovery] = useState<{ codes: string[]; user: ApiUser } | null>(null);
 
   const redirectTo = searchParams.get('redirect');
   // Set when this browser was logged out from elsewhere (see useSessionEvents).
@@ -46,6 +52,9 @@ function LoginForm() {
     : ended === 'suspended' ? 'Your account was suspended. Contact your administrator.'
     : ended === 'deleted' ? 'Your account was removed. Contact your administrator.'
     : ended === 'logout' ? 'You logged out in another tab.'
+    : ended === 'idle' ? 'You were signed out because nobody used the console for a while.'
+    : ended === 'expired' ? 'You were signed out because the longest allowed session time was reached.'
+    : ended === 'security' ? 'An administrator reset the second factor of your account. Sign in again.'
     : ended ? 'Your session ended. Sign in again to continue.'
     : '';
 
@@ -64,7 +73,11 @@ function LoginForm() {
 
     try {
       const result = await login(email, password);
-      if (result.success) {
+      if (result.challenge) {
+        setChallenge(result.challenge);
+        setCode('');
+        setPassword('');
+      } else if (result.success) {
         toast.success('Welcome back!', {
           description: 'You have been logged in successfully.',
         });
@@ -80,6 +93,40 @@ function LoginForm() {
       toast.error('Connection error', {
         description: 'Could not connect to the server. Is the backend running?',
       });
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const backToPassword = () => {
+    setChallenge(null);
+    setCode('');
+    setError('');
+  };
+
+  const handleCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!challenge) return;
+    setError('');
+    setIsLoading(true);
+    try {
+      const res = await authApi.loginVerify(challenge.challenge, code.trim());
+      if (res.recoveryCodes && res.recoveryCodes.length > 0) {
+        setRecovery({ codes: res.recoveryCodes, user: res.user });
+        setChallenge(null);
+      } else {
+        if (res.usedRecovery) {
+          toast.warning('A recovery code was used', { description: 'That code will not work again. Make new ones on My Profile if few are left.' });
+        }
+        completeLogin(res.user);
+      }
+    } catch (err) {
+      const e2 = err as { message?: string; detail?: string; status?: number };
+      setCode('');
+      if (e2.detail === 'restart' || e2.status === 429 || e2.status === 403) {
+        setChallenge(null); // the ticket is gone: start again with e-mail + password
+      }
+      setError(e2.message || 'Could not check the code. Is the server running?');
     } finally {
       setIsLoading(false);
     }
@@ -195,8 +242,15 @@ function LoginForm() {
             </div>
           </div>
           <div className="mb-8">
-            <h2 className="text-3xl font-display font-extrabold text-foreground mb-2">Welcome back</h2>
-            <p className="text-muted-foreground text-sm">Sign in with your company admin credentials</p>
+            <h2 className="text-3xl font-display font-extrabold text-foreground mb-2">
+              {recovery ? 'Save your recovery codes' : challenge?.twoFactor === 'setup' ? 'Set up your second factor' : challenge ? 'Enter your code' : 'Welcome back'}
+            </h2>
+            <p className="text-muted-foreground text-sm">
+              {recovery ? 'These open your account if you lose the phone. They are shown only now.'
+                : challenge?.twoFactor === 'setup' ? 'Every console account needs an authenticator app. It takes a minute and works without internet.'
+                : challenge ? 'Open the authenticator app on your phone and type the 6-digit code for this console.'
+                : 'Sign in with your company admin credentials'}
+            </p>
           </div>
           {endedMessage && !error && (
             <div className="mb-5 p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-sm">
@@ -208,6 +262,78 @@ function LoginForm() {
               <span className="text-lg">⚠️</span> {error}
             </motion.div>
           )}
+          {recovery && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-2 p-4 rounded-xl border border-border bg-muted/40 font-mono text-sm text-foreground">
+                {recovery.codes.map((c) => <span key={c}>{c}</span>)}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Write them down or print them and keep them locked away — not on this PC. Each code works once, in place of the
+                6-digit code.
+              </p>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" className="flex-1" onClick={() => {
+                  navigator.clipboard?.writeText(recovery.codes.join('\n')).then(() => toast.success('Copied'), () => toast.error('Could not copy — write them down'));
+                }}>
+                  <Copy className="w-4 h-4 mr-2" /> Copy
+                </Button>
+                <Button type="button" className="flex-1 gradient-primary text-primary-foreground" onClick={() => completeLogin(recovery.user)}>
+                  I saved them — continue
+                </Button>
+              </div>
+            </div>
+          )}
+          {challenge && !recovery && (
+            <form onSubmit={handleCode} className="space-y-5">
+              {challenge.twoFactor === 'setup' && challenge.setup && (
+                <div className="p-4 rounded-xl border border-border bg-muted/40 text-sm space-y-3">
+                  <ol className="list-decimal pl-5 space-y-1.5 text-foreground">
+                    <li>On your phone open Google Authenticator or Microsoft Authenticator (any authenticator app works).</li>
+                    <li>Add an account and choose <b>Enter a setup key</b>.</li>
+                    <li>Account name: your e-mail. Key (time based):</li>
+                  </ol>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 font-mono text-base tracking-wider break-all text-foreground">
+                      {challenge.setup.secret.replace(/(.{4})/g, '$1 ').trim()}
+                    </code>
+                    <Button type="button" variant="outline" size="sm" onClick={() => {
+                      navigator.clipboard?.writeText(challenge.setup!.secret).then(() => toast.success('Key copied'), () => toast.error('Could not copy — type it'));
+                    }}>
+                      <Copy className="w-4 h-4" />
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    The phone&apos;s clock must agree with the server&apos;s (server time now:{' '}
+                    {new Date(challenge.setup.serverTime).toLocaleTimeString()}). A phone on automatic time is fine.
+                  </p>
+                </div>
+              )}
+              <div>
+                <label className="block text-sm font-medium text-foreground mb-1.5">
+                  {challenge.twoFactor === 'setup' ? 'Code the app shows now' : '6-digit code'}
+                </label>
+                <Input value={code} onChange={e => setCode(e.target.value)} autoFocus autoComplete="one-time-code" inputMode={challenge.twoFactor === 'setup' ? 'numeric' : 'text'}
+                  placeholder={challenge.twoFactor === 'setup' ? '123456' : '123456  or a recovery code'} required maxLength={16}
+                  className="w-full text-lg tracking-widest font-mono" />
+                {challenge.twoFactor === 'code' && (
+                  <p className="text-xs text-muted-foreground mt-1.5">Lost the phone? Type one of your recovery codes instead, or ask the company administrator to reset your second factor.</p>
+                )}
+              </div>
+              <Button type="submit" disabled={isLoading || code.trim().length < 6} className="w-full gradient-primary text-primary-foreground py-6 rounded-xl text-sm font-semibold hover:opacity-90 transition-all duration-200 shadow-lg shadow-primary/25">
+                {isLoading ? (
+                  <motion.div animate={{ rotate: 360 }} transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}>
+                    <Shield className="w-5 h-5" />
+                  </motion.div>
+                ) : (
+                  <><KeyRound className="w-5 h-5 mr-2" /> {challenge.twoFactor === 'setup' ? 'Finish set-up and sign in' : 'Sign In'}</>
+                )}
+              </Button>
+              <button type="button" onClick={backToPassword} className="w-full text-xs text-muted-foreground hover:text-foreground inline-flex items-center justify-center gap-1">
+                <ArrowLeft className="w-3 h-3" /> Back to e-mail and password
+              </button>
+            </form>
+          )}
+          {!challenge && !recovery && (
           <form onSubmit={handleSubmit} className="space-y-5">
             <div>
               <label className="block text-sm font-medium text-foreground mb-1.5">Email</label>
@@ -232,6 +358,7 @@ function LoginForm() {
               )}
             </Button>
           </form>
+          )}
           <p className="mt-8 text-center text-xs text-muted-foreground">&copy; {new Date().getFullYear()} {APP_NAME}. All rights reserved.</p>
         </motion.div>
       </div>

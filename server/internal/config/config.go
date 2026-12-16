@@ -61,6 +61,11 @@ type Config struct {
 
 	// Backup: per-PC restic repositories (migration 108).
 	Backup BackupConfig
+	// OSUpdates: offline Windows + Defender update source (migration 127).
+	OSUpdates OSUpdatesConfig
+
+	// LoginSecurity: second factor / allowed PCs for the web console (migration 129).
+	LoginSecurity LoginSecurityConfig
 
 	// OSDeploy: network boot (PXE) + unattended Windows install on new PCs (migration 112).
 	OSDeploy OSDeployConfig
@@ -156,6 +161,25 @@ type BackupConfig struct {
 	RetryAfterSec int    // BACKUP_RETRY_AFTER_SEC (300)
 	CredentialKey string // BACKUP_CREDENTIAL_KEY, else CCTV key / JWT_SECRET (seals repo passwords)
 	PruneHourUTC  int    // BACKUP_PRUNE_HOUR_UTC (2) — daily forget --prune; -1 = off
+}
+
+// OSUpdatesConfig: Microsoft update files an administrator copies to the server for PCs without internet.
+type OSUpdatesConfig struct {
+	Dir                   string // OS_UPDATES_DIR (updates) — defender\mpam-fe.exe, windows\[<build>\]*.msu
+	DownloadMaxConcurrent int    // OS_UPDATES_DOWNLOAD_MAX_CONCURRENT (8); more PCs at once → 429 + Retry-After
+	DownloadRetryAfterSec int    // OS_UPDATES_DOWNLOAD_RETRY_AFTER_SEC (120)
+	CheckEveryMin         int    // OS_UPDATES_CHECK_EVERY_MIN (30) — how often each PC asks for the file list
+}
+
+// LoginSecurityConfig: the parts of the console sign-in rules that live in .env (the rest is
+// set on the web: Settings → Login Security).
+type LoginSecurityConfig struct {
+	TwoFactorKey   string // LOGIN_2FA_KEY, else JWT_SECRET — seals authenticator secrets; changing it voids every set-up
+	Issuer         string // LOGIN_2FA_ISSUER (Alpha Console) — account name shown in the phone app
+	SkewSteps      int    // LOGIN_2FA_SKEW_STEPS (1) — 30 s steps accepted either side of the server clock
+	TrustedProxies string // TRUSTED_PROXIES — extra proxy addresses whose X-Forwarded-For is believed (this server's own are always)
+	ResetEmail     string // LOGIN_2FA_RESET_EMAIL — emergency: remove this account's second factor at start
+	ConsoleOnlyOff bool   // LOGIN_CONSOLE_ONLY_OFF — emergency: ignore the allowed-PC list
 }
 
 type WallpaperConfig struct {
@@ -444,6 +468,20 @@ func Load() (*Config, error) {
 			RetryAfterSec: getEnvInt("BACKUP_RETRY_AFTER_SEC", 300),
 			CredentialKey: strings.TrimSpace(getEnv("BACKUP_CREDENTIAL_KEY", "")),
 			PruneHourUTC:  getEnvInt("BACKUP_PRUNE_HOUR_UTC", 2),
+		},
+		OSUpdates: OSUpdatesConfig{
+			Dir:                   strings.TrimSpace(getEnv("OS_UPDATES_DIR", "updates")),
+			DownloadMaxConcurrent: getEnvInt("OS_UPDATES_DOWNLOAD_MAX_CONCURRENT", 8),
+			DownloadRetryAfterSec: getEnvInt("OS_UPDATES_DOWNLOAD_RETRY_AFTER_SEC", 120),
+			CheckEveryMin:         getEnvInt("OS_UPDATES_CHECK_EVERY_MIN", 30),
+		},
+		LoginSecurity: LoginSecurityConfig{
+			TwoFactorKey:   strings.TrimSpace(getEnv("LOGIN_2FA_KEY", "")),
+			Issuer:         strings.TrimSpace(getEnv("LOGIN_2FA_ISSUER", "Alpha Console")),
+			SkewSteps:      getEnvInt("LOGIN_2FA_SKEW_STEPS", 1),
+			TrustedProxies: getEnv("TRUSTED_PROXIES", ""),
+			ResetEmail:     strings.TrimSpace(getEnv("LOGIN_2FA_RESET_EMAIL", "")),
+			ConsoleOnlyOff: getEnvBool("LOGIN_CONSOLE_ONLY_OFF", false),
 		},
 		OSDeploy: OSDeployConfig{
 			Enabled:      getEnvBool("PXE_ENABLED", false),

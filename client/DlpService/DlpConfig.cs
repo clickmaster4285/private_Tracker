@@ -156,6 +156,12 @@ public sealed class DlpConfig
     /// <summary>Days before quarantined items are auto-purged (0 = leave Defender default).</summary>
     public int AvQuarantinePurgeDays { get; init; } = 30;
 
+    /// <summary>
+    /// Offline Windows + Defender updates from the server's updates folder (<see cref="OsUpdateWorker"/>).
+    /// Per-PC emergency switch only (ALPHA_OS_UPDATES); nothing happens while the server folder is empty.
+    /// </summary>
+    public bool OsUpdates { get; init; } = true;
+
     /// <summary>Chrome-like silent updater (LocalSystem). Independent of <see cref="Enabled"/>.</summary>
     public bool UpdateEnabled { get; init; } = true;
     public int UpdateCheckIntervalSec { get; init; } = 60;
@@ -237,6 +243,7 @@ public sealed class DlpConfig
             AvScanCpuLimit = GetIntAllowZero("ALPHA_AV_SCAN_CPU_LIMIT", 50),
             AvQuarantinePurgeDays = GetIntAllowZero("ALPHA_AV_QUARANTINE_PURGE_DAYS", 30),
             // Mirror client defaults: on unless explicitly disabled.
+            OsUpdates = GetBool("ALPHA_OS_UPDATES", true),
             UpdateEnabled = GetBool("ALPHA_UPDATE_ENABLED", true),
             UpdateCheckIntervalSec = Math.Max(15, GetInt("ALPHA_UPDATE_CHECK_INTERVAL_SEC", 60)),
             UpdateAutoInstall = GetBool("ALPHA_UPDATE_AUTO_INSTALL", true),

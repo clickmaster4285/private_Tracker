@@ -639,7 +639,7 @@ function PcDetailsSheet({ row: r, job, onClose, onInstall, canInstall }: {
                   </Section>
                   <Button asChild variant="outline" className="w-full">
                     <Link href={`/device-specs/pcs/${t.machineUuid}`}>
-                      <ExternalLink className="mr-2 h-4 w-4" /> Open full PC page
+                      <ExternalLink className="mr-2 h-4 w-4" /> Manage PC
                     </Link>
                   </Button>
                 </>

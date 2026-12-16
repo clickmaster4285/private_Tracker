@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"time"
 
 	"github.com/alpha-ai-tracker/server/internal/config"
@@ -30,6 +31,35 @@ type AuthService struct {
 	jwtConfig   config.JWTConfig
 	adminCfg    config.AdminConfig
 	sessions    *WebSessionService
+	security    *LoginSecurityService
+}
+
+// SetSecurity wires the sign-in rules (migration 129): second factor, allowed PCs, lock
+// after wrong attempts, sign-in log. Without it sign-in works as before.
+func (s *AuthService) SetSecurity(sec *LoginSecurityService) { s.security = sec }
+
+// Security returns the sign-in rules service (nil when not wired).
+func (s *AuthService) Security() *LoginSecurityService { return s.security }
+
+// CheckNetwork refuses a request from a PC outside the allowed list ("console only").
+func (s *AuthService) CheckNetwork(ctx context.Context, r *http.Request) error {
+	if s.security == nil {
+		return nil
+	}
+	return s.security.CheckNetwork(ctx, r)
+}
+
+// CheckPassword reports whether pw is the user's current password (asked again before
+// changing the account's second factor).
+func (s *AuthService) CheckPassword(ctx context.Context, userID, pw string) (bool, error) {
+	user, err := s.repo.GetByID(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	if user == nil || pw == "" {
+		return false, nil
+	}
+	return bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(pw)) == nil, nil
 }
 
 // SetSessions wires the web-session service (migration 097). Required: without it no
@@ -173,32 +203,96 @@ func (s *AuthService) EnsureCompanyAdmin(ctx context.Context) error {
 // the refusal (as opposed to a 401 for bad credentials).
 var ErrAccountSuspended = errors.New("Account suspended. Contact your administrator.")
 
-// Login authenticates a user and returns JWT token + user info.
-// ip and userAgent are recorded on the new web session (Settings → Active Sessions).
-func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest, ip, userAgent string) (*dto.LoginResponse, error) {
+// ErrBadCredentials is the one answer for an unknown e-mail and a wrong password.
+var ErrBadCredentials = errors.New("invalid email or password")
+
+// Login checks e-mail + password. It returns either a signed-in response, or a challenge
+// when a code from the authenticator app is still needed (then no session exists yet).
+// ip and userAgent are recorded on the web session and in the sign-in log; fromServer =
+// the request comes from the server's own keyboard (never locked out).
+func (s *AuthService) Login(ctx context.Context, req *dto.LoginRequest, ip, userAgent string, fromServer bool) (*dto.LoginResponse, *LoginChallenge, error) {
+	sec := s.security
+	logEvent := func(userID, result, detail string) {
+		if sec != nil {
+			sec.Log(ctx, userID, req.Email, ip, userAgent, result, detail)
+		}
+	}
 	user, err := s.repo.GetByEmail(ctx, req.Email)
 	if err != nil {
-		return nil, fmt.Errorf("find user: %w", err)
+		return nil, nil, fmt.Errorf("find user: %w", err)
 	}
 	if user == nil {
-		return nil, fmt.Errorf("invalid email or password")
+		logEvent("", LoginUnknownUser, "")
+		return nil, nil, ErrBadCredentials
+	}
+	if sec != nil {
+		if err := sec.CheckLock(ctx, user.ID, fromServer); err != nil {
+			logEvent(user.ID, LoginLocked, "")
+			return nil, nil, err
+		}
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
-		return nil, fmt.Errorf("invalid email or password")
+		logEvent(user.ID, LoginBadPassword, "")
+		if sec != nil {
+			if lockErr := sec.Failure(ctx, user.ID); lockErr != nil && !fromServer {
+				logEvent(user.ID, LoginLocked, "Locked after repeated wrong passwords")
+				return nil, nil, lockErr
+			}
+		}
+		return nil, nil, ErrBadCredentials
 	}
 
 	// Account status is checked AFTER the password so the API never reveals to
 	// an unauthenticated caller whether an account exists / is suspended.
 	if user.Status == "suspended" {
-		return nil, ErrAccountSuspended
+		logEvent(user.ID, LoginSuspended, "")
+		return nil, nil, ErrAccountSuspended
 	}
 
+	if sec != nil {
+		challenge, err := sec.SecondStep(ctx, user.ID, user.Email)
+		if err != nil {
+			return nil, nil, err
+		}
+		if challenge != nil {
+			return nil, challenge, nil // the password was right; the code decides
+		}
+		sec.Success(ctx, user.ID)
+	}
+	resp, err := s.startSession(ctx, user, ip, userAgent, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	logEvent(user.ID, LoginOK, "")
+	return resp, nil, nil
+}
+
+// FinishSecondStep signs the user in after the code step passed.
+func (s *AuthService) FinishSecondStep(ctx context.Context, userID, ip, userAgent string) (*dto.LoginResponse, error) {
+	user, err := s.repo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("find user: %w", err)
+	}
+	if user == nil || user.DeletedAt != nil {
+		return nil, ErrBadCredentials
+	}
+	if user.Status == "suspended" {
+		return nil, ErrAccountSuspended
+	}
+	if s.security != nil {
+		s.security.Success(ctx, user.ID)
+	}
+	return s.startSession(ctx, user, ip, userAgent, true)
+}
+
+// startSession creates the web session and its tokens.
+func (s *AuthService) startSession(ctx context.Context, user *models.User, ip, userAgent string, twoFactor bool) (*dto.LoginResponse, error) {
 	if s.sessions == nil {
 		return nil, fmt.Errorf("web sessions unavailable")
 	}
 	sessionExpiresAt := time.Now().Add(s.jwtConfig.RefreshExpiry)
-	sessionID, err := s.sessions.Create(ctx, user.ID, ip, userAgent, sessionExpiresAt)
+	sessionID, err := s.sessions.Create(ctx, user.ID, ip, userAgent, sessionExpiresAt, twoFactor)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
 	}

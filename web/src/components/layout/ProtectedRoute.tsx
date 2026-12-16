@@ -6,6 +6,7 @@ import { useAuth } from "@/lib/auth";
 import { usePermissions } from "@/lib/permissions";
 import { Loader2 } from "lucide-react";
 import { useSessionEvents } from "@/lib/useSessionEvents";
+import AutoSignOut from "@/components/security/AutoSignOut";
 
 interface ProtectedRouteProps {
   children: React.ReactNode;
@@ -55,5 +56,11 @@ export default function ProtectedRoute({ children, module }: ProtectedRouteProps
     );
   }
 
-  return <>{children}</>;
+  return (
+    <>
+      {/* Automatic sign-out: warning + countdown; the server enforces the limit. */}
+      <AutoSignOut enabled />
+      {children}
+    </>
+  );
 }

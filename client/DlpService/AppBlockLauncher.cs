@@ -46,6 +46,11 @@ internal static class AppBlockLauncher
         if (launcher.Alive && (launcher.ProductOwned || AppProcessGuard.IsProductProcessName(launcher.Name)))
             return BlockOrigin.Product;
 
+        // Windows OS / shell component packages (widgets, web experience, Edge, frameworks) are
+        // activated by Windows itself in the background — a block is never a person opening an app.
+        if (packagedApp && IsWindowsComponentPackage(targetPath))
+            return BlockOrigin.Background;
+
         if (!launcher.Alive)
         {
             // The launcher is already gone: judge by what was blocked. Store / packaged apps are
@@ -141,6 +146,44 @@ internal static class AppBlockLauncher
     /// <summary>LocalSystem, LocalService, NetworkService.</summary>
     internal static bool IsServiceAccount(string? sid) =>
         sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20";
+
+    /// <summary>
+    /// A Windows OS / shell / framework package that Windows activates in the BACKGROUND on its own
+    /// (the widgets board, the web-experience feed, the Edge runtime, XAML / VCLibs / .NET frameworks,
+    /// shell hosts). Blocking one is not a person opening an app, so it must not raise an alert.
+    /// Matched on the package-family name — an OS-shell construct, not user software (see the
+    /// No-Hardcoded-Names Rule's allowed exceptions).
+    /// </summary>
+    internal static bool IsWindowsComponentPackage(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var n = name.Trim();
+        string[] prefixes =
+        {
+            "MicrosoftWindows.",            // Client.WebExperience, Client.CBS, Client.Core, UndockedDevKit…
+            "Microsoft.Windows.",           // StartMenuExperienceHost, ShellExperienceHost, Search, CloudExperienceHost…
+            "Microsoft.WidgetsPlatformRuntime",
+            "Microsoft.MicrosoftEdge",      // Edge (.Stable / .Dev / legacy) — background / startup activation
+            "Microsoft.UI.Xaml.",           // framework
+            "Microsoft.VCLibs.",            // framework
+            "Microsoft.NET.",               // framework
+            "Microsoft.Services.Store",
+            "Microsoft.Win32WebViewHost",
+            "Microsoft.AAD.BrokerPlugin",
+            "Microsoft.AccountsControl",
+            "Microsoft.AsyncTextService",
+            "Microsoft.CredDialogHost",
+            "Microsoft.ECApp",
+            "Microsoft.LockApp",
+            "Microsoft.XboxGameCallableUI",
+            "windows.immersivecontrolpanel",
+            "Windows.CBSPreview",
+            "Windows.PrintDialog",
+        };
+        foreach (var p in prefixes)
+            if (n.StartsWith(p, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
 
     /// <summary>
     /// Readable name for the blocked target. Packaged apps carry an Fqbn like

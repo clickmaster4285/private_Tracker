@@ -211,6 +211,13 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
         off: 'Live view is not available.',
         pcOverride: true,
       },
+      {
+        key: 'watermark',
+        label: 'On-screen watermark',
+        what: "Shows a faint, click-through watermark across every monitor with the signed-in officer's name, seat and the live time.",
+        on: 'The officer name, seat and time are tiled over the whole screen, so a photo of a screen shows who took it and when. It never blocks clicks or typing.',
+        off: 'No watermark is shown.',
+      },
     ],
   },
   {

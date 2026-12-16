@@ -327,7 +327,7 @@ internal static class FaceGate
 
     // ─── One-time password (F2 on the gate screen; server migration 122) ────
 
-    private static readonly HttpClient OtpHttp = new() { Timeout = TimeSpan.FromSeconds(12) };
+    private static readonly HttpClient OtpHttp = MachineRequestSigningHandler.NewClient(TimeSpan.FromSeconds(12)); // signed: per-PC certificate
     private static readonly SemaphoreSlim OtpGate = new(1, 1);
     private static DateTimeOffset _otpNextTry = DateTimeOffset.MinValue;
     internal static readonly TimeSpan OtpMinGap = TimeSpan.FromSeconds(3);

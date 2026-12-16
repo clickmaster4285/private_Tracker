@@ -24,6 +24,10 @@ const (
 	SessionReasonAdmin     = "admin"
 	SessionReasonSuspended = "suspended"
 	SessionReasonDeleted   = "deleted"
+	// Automatic sign-out (Settings → Login Security).
+	SessionReasonIdle    = "idle"    // nobody used the console for the set time
+	SessionReasonExpired = "expired" // the longest allowed session length was reached
+	SessionReasonReset   = "security" // an administrator reset this account's second factor
 )
 
 var (
@@ -51,6 +55,8 @@ const (
 type WebSessionService struct {
 	repo *repository.WebSessionRepo
 	rdb  *goredis.Client // nil = no cache, every check reads Postgres
+	// limits returns the automatic sign-out rules (0 = off); nil = no automatic sign-out.
+	limits func(ctx context.Context) (idle, max time.Duration)
 
 	mu      sync.Mutex
 	subs    map[string]map[chan []byte]struct{} // sessionID → open tabs
@@ -74,12 +80,64 @@ func NewWebSessionService(repo *repository.WebSessionRepo, rdb *goredis.Client) 
 	}
 }
 
-// Create starts a session at login.
-func (s *WebSessionService) Create(ctx context.Context, userID, ip, userAgent string, expiresAt time.Time) (string, error) {
+// SetLimits wires the automatic sign-out rules.
+func (s *WebSessionService) SetLimits(fn func(ctx context.Context) (idle, max time.Duration)) { s.limits = fn }
+
+// Create starts a session at login. twoFactor = a code was checked for this sign-in.
+func (s *WebSessionService) Create(ctx context.Context, userID, ip, userAgent string, expiresAt time.Time, twoFactor bool) (string, error) {
 	if len(userAgent) > 400 {
 		userAgent = userAgent[:400]
 	}
-	return s.repo.Create(ctx, userID, ip, userAgent, expiresAt)
+	return s.repo.Create(ctx, userID, ip, userAgent, expiresAt, twoFactor)
+}
+
+// overLimit returns the sign-out reason when a session passed an automatic limit ("" = fine).
+func overLimit(st *repository.WebSessionState, idle, max time.Duration, now time.Time) string {
+	if max > 0 && now.Sub(st.CreatedAt) >= max {
+		return SessionReasonExpired
+	}
+	if idle > 0 && now.Sub(st.LastActiveAt) >= idle {
+		return SessionReasonIdle
+	}
+	return ""
+}
+
+// SessionClock tells the browser how long this session may still run.
+type SessionClock struct {
+	IdleMinutes      int `json:"idleMinutes"`      // 0 = no sign-out for inactivity
+	IdleSecondsLeft  int `json:"idleSecondsLeft"`  // -1 = no limit
+	TotalSecondsLeft int `json:"totalSecondsLeft"` // -1 = no limit
+}
+
+// Activity is called by the browser: active = a person used the console since the last
+// call. It returns the time left, so every open tab of one session agrees.
+func (s *WebSessionService) Activity(ctx context.Context, sessionID string, active bool) (*SessionClock, error) {
+	if active {
+		if err := s.repo.TouchActive(ctx, sessionID); err != nil {
+			return nil, err
+		}
+	}
+	st, err := s.repo.State(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil || st.Revoked {
+		return nil, ErrSessionInvalid
+	}
+	out := &SessionClock{IdleSecondsLeft: -1, TotalSecondsLeft: -1}
+	if s.limits == nil {
+		return out, nil
+	}
+	idle, max := s.limits(ctx)
+	now := time.Now()
+	if idle > 0 {
+		out.IdleMinutes = int(idle / time.Minute)
+		out.IdleSecondsLeft = int(st.LastActiveAt.Add(idle).Sub(now).Seconds())
+	}
+	if max > 0 {
+		out.TotalSecondsLeft = int(st.CreatedAt.Add(max).Sub(now).Seconds())
+	}
+	return out, nil
 }
 
 // Extend keeps a session alive on refresh.
@@ -114,6 +172,16 @@ func (s *WebSessionService) Check(ctx context.Context, sessionID, userID string)
 	if st == nil || st.UserID != userID || st.Revoked || st.UserDeleted ||
 		st.UserStatus != "active" || !st.ExpiresAt.After(time.Now()) {
 		return ErrSessionInvalid
+	}
+	// Automatic sign-out: end the session for good (list, refresh tokens, open tabs).
+	if s.limits != nil {
+		idle, max := s.limits(ctx)
+		if reason := overLimit(st, idle, max, time.Now()); reason != "" {
+			if _, err := s.Revoke(ctx, sessionID, "", reason); err != nil {
+				log.Printf("[sessions] auto sign-out %s (%s): %v", sessionID, reason, err)
+			}
+			return ErrSessionInvalid
+		}
 	}
 	if s.rdb != nil {
 		// NX: never overwrite a "revoked" marker written by a concurrent revoke.
