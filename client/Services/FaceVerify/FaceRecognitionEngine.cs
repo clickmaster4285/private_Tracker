@@ -355,18 +355,13 @@ public sealed class FaceRecognitionEngine : IDisposable
             try { cam.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G')); } catch { /* some drivers reject */ }
 
             using var probe = new Mat();
-            // Admin override wins if both are set, then the largest common size the camera really
-            // delivers, down to 480p. We keep the FIRST size the camera confirms by a read-back, so a
-            // webcam that cannot do a size is never left stuck on a failed request (which would fall
-            // back to a tiny default). A 480p-only webcam simply stays 480p — a hardware limit.
-            // Only two negotiations (1080p then 720p) instead of a four-step descending probe, so the
-            // camera opens fast. 720p is the floor we aim for; a webcam that cannot do either keeps its
-            // own default (a hardware limit). ALPHA_FACE_CAM_WIDTH/HEIGHT overrides the preferred size.
+            // Fixed webcam stream resolution 1280x720 (720p, 16:9) — one negotiation, opens fast, and
+            // matches the always-on webcam everywhere. A webcam that cannot do 720p keeps its own
+            // default (a hardware limit). ALPHA_FACE_CAM_WIDTH/HEIGHT overrides the size.
             var envW = ReadEnvInt("ALPHA_FACE_CAM_WIDTH", 0);
             var envH = ReadEnvInt("ALPHA_FACE_CAM_HEIGHT", 0);
             if (envW > 0 && envH > 0 && TryApplyCameraSize(cam, probe, envW, envH)) return;
-            foreach (var (w, h) in new[] { (1920, 1080), (1280, 720) })
-                if (TryApplyCameraSize(cam, probe, w, h)) return;
+            TryApplyCameraSize(cam, probe, 1280, 720);
         }
         catch
         {
