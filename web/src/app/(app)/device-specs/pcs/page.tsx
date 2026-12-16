@@ -318,8 +318,8 @@ function PcsPageInner() {
         </div>
       </div>
 
-      {/* Stats cards — each one filters the list when clicked */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
+      {/* Stats cards — each one filters the list when clicked (all seven on one row at lg+) */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
         {FILTERS.filter((f) => f.card).map((c) => {
           const active = filters.status === c.key;
           const Icon = c.icon;
@@ -328,12 +328,12 @@ function PcsPageInner() {
               key={c.key || 'all'}
               onClick={() => setFilters({ status: active ? '' : c.key })}
               aria-pressed={active}
-              className={`group relative overflow-hidden rounded-xl border bg-card p-5 text-left shadow-sm outline-none transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary ${
+              className={`group relative overflow-hidden rounded-xl border bg-card p-4 text-left shadow-sm outline-none transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary ${
                 active ? 'border-primary ring-2 ring-primary' : 'border-border'
               }`}
             >
-              <div className="flex items-center gap-3">
-                <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${c.tint}`}>
+              <div className="flex items-center gap-2.5">
+                <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${c.tint}`}>
                   <Icon className="h-5 w-5" />
                 </span>
                 <div className="min-w-0">
