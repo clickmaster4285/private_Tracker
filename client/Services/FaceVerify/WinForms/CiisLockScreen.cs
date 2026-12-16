@@ -515,7 +515,9 @@ internal sealed class CiisLockSurface : Control
         {
             var state = g.Save();
             g.SetClip(path);
-            g.InterpolationMode = InterpolationMode.Bilinear; // ~15 fps: speed over quality
+            // 720p capture is downscaled into this ~2:1 box, so bicubic is crisp and cheap.
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             // Cover the box (crop, no bars): the camera fills it edge to edge.
             var scale = Math.Max(box.Width / cam.Width, box.Height / cam.Height);
             var w = cam.Width * scale;

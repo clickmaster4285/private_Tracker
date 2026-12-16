@@ -228,8 +228,10 @@ public sealed class FaceRecognitionEngine : IDisposable
             }
             Thread.Sleep(300); // tracker is still releasing it
         }
+        TrySetCaptureResolution(_cam);
         TryBoostCameraLowLight(_cam);
-        Console.Error.WriteLine("[face] Opened the webcam directly (shared frames unavailable)");
+        Console.Error.WriteLine("[face] Opened the webcam directly (shared frames unavailable) "
+            + (int)_cam.Get(VideoCaptureProperties.FrameWidth) + "x" + (int)_cam.Get(VideoCaptureProperties.FrameHeight));
     }
 
     /// <summary>Load SCRFD + buffalo_l recognition without opening the webcam.</summary>
@@ -298,6 +300,39 @@ public sealed class FaceRecognitionEngine : IDisposable
             inner = inner.InnerException;
         }
         return ex.InnerException?.Message;
+    }
+
+    /// <summary>
+    /// Ask the webcam for a higher capture resolution (default 1280×720, 16:9) so the lock-screen
+    /// preview is sharp and does not crop/zoom the face. The old default (the webcam's native, usually
+    /// 640×480 4:3) was upscaled ~1.6× into the ~2:1 preview box. Override with
+    /// <c>ALPHA_FACE_CAM_WIDTH</c> / <c>ALPHA_FACE_CAM_HEIGHT</c> (0/empty = leave the camera default).
+    /// MJPG is requested first — many webcams only deliver 720p+ at usable fps over MJPG, not raw YUY2.
+    /// Detection still resizes to 640 internally, so accuracy and the 50–70 cm distance band (ratios)
+    /// are unchanged.
+    /// </summary>
+    private static void TrySetCaptureResolution(VideoCapture cam)
+    {
+        try
+        {
+            var w = ReadEnvInt("ALPHA_FACE_CAM_WIDTH", 1280);
+            var h = ReadEnvInt("ALPHA_FACE_CAM_HEIGHT", 720);
+            if (w <= 0 || h <= 0)
+                return; // explicitly disabled → keep the camera's own default
+            try { cam.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G')); } catch { /* some drivers reject */ }
+            cam.Set(VideoCaptureProperties.FrameWidth, w);
+            cam.Set(VideoCaptureProperties.FrameHeight, h);
+        }
+        catch
+        {
+            // Driver may reject the resolution — the camera then stays at its default; harmless.
+        }
+    }
+
+    private static int ReadEnvInt(string key, int fallback)
+    {
+        var v = Environment.GetEnvironmentVariable(key);
+        return int.TryParse(v, out var n) && n >= 0 ? n : fallback;
     }
 
     /// <summary>Best-effort auto-exposure / gain for dim offices (DirectShow props vary by webcam).</summary>
