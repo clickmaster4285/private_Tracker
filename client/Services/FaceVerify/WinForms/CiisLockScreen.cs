@@ -518,11 +518,8 @@ internal sealed class CiisLockSurface : Control
             // 720p capture is downscaled into this ~2:1 box, so bicubic is crisp and cheap.
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            // Fit the WHOLE frame inside the box, keeping the camera's own aspect ratio (contain).
-            // The box is ~2:1 but the camera is 16:9, so "cover" cropped the top and bottom of the
-            // head into a wide, zoomed strip. "Contain" shows the natural picture with slim dark
-            // side margins (the box fill), so faces look normal and nothing is cut off.
-            var scale = Math.Min(box.Width / cam.Width, box.Height / cam.Height);
+            // Cover the box (crop, no bars): the camera fills it edge to edge.
+            var scale = Math.Max(box.Width / cam.Width, box.Height / cam.Height);
             var w = cam.Width * scale;
             var h = cam.Height * scale;
             g.DrawImage(cam, box.Left + (box.Width - w) / 2, box.Top + (box.Height - h) / 2, w, h);
