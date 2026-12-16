@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import {
   Users, UserCheck, Wifi, MonitorSmartphone, Globe, Radio,
-  AlertTriangle, AppWindow, Building2, Loader2, CalendarCheck,
+  AlertTriangle, AppWindow, Building2, Loader2, CalendarCheck, Laptop, ShieldAlert,
 } from 'lucide-react';
 import StatsCard from '@/components/ui/StatsCard';
 import type { DashboardSummaryResponse } from '@/lib/api';
@@ -52,6 +52,8 @@ export function DashboardStatGrid({
   if (!summary) return null;
 
   const { employees, activity, live } = summary;
+  const machines = summary.machines ?? { total: 0, online: 0, offline: 0, updating: 0, unassigned: 0 };
+  const alerts = summary.alerts ?? { open: 0, critical: 0, high: 0, last24h: 0 };
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6 gap-4">
@@ -83,12 +85,38 @@ export function DashboardStatGrid({
           delay={0.11}
         />
       </Link>
+      <Link href="/device-specs/pcs" className="block">
+        <StatsCard
+          title="PCs"
+          value={machines.total}
+          icon={Laptop}
+          subtitle={`${machines.online} online · ${machines.offline} offline${machines.updating > 0 ? ` · ${machines.updating} updating` : ''}`}
+          subtitleColor={machines.offline > 0 ? 'text-warning' : 'text-success'}
+          delay={0.13}
+        />
+      </Link>
+      <Link href="/alerts" className="block">
+        <StatsCard
+          title="Open alerts"
+          value={alerts.open}
+          icon={ShieldAlert}
+          subtitle={
+            alerts.critical > 0
+              ? `${alerts.critical} critical · ${alerts.high} high`
+              : alerts.high > 0
+              ? `${alerts.high} high`
+              : `${alerts.last24h} in last 24h`
+          }
+          subtitleColor={alerts.critical > 0 ? 'text-destructive' : alerts.high > 0 ? 'text-warning' : 'text-muted-foreground'}
+          delay={0.16}
+        />
+      </Link>
       <StatsCard
         title="Sessions"
         value={activity.sessions}
         icon={MonitorSmartphone}
         subtitle={`${activity.openSessions} open now`}
-        delay={0.14}
+        delay={0.19}
       />
       <StatsCard
         title="Web tabs"
@@ -111,7 +139,28 @@ export function DashboardStatGrid({
 
 export function AttentionStrip({ summary }: { summary?: DashboardSummaryResponse }) {
   if (!summary) return null;
-  const items: { label: string; href: string; tone: 'warning' | 'muted' }[] = [];
+  const items: { label: string; href: string; tone: 'warning' | 'muted' | 'danger' }[] = [];
+  if (summary.alerts && summary.alerts.critical > 0) {
+    items.push({
+      label: `${summary.alerts.critical} critical alert${summary.alerts.critical === 1 ? '' : 's'}`,
+      href: '/alerts?severity=critical&open=1',
+      tone: 'danger',
+    });
+  }
+  if (summary.alerts && summary.alerts.high > 0) {
+    items.push({
+      label: `${summary.alerts.high} high alert${summary.alerts.high === 1 ? '' : 's'}`,
+      href: '/alerts?severity=high&open=1',
+      tone: 'warning',
+    });
+  }
+  if (summary.machines && summary.machines.offline > 0) {
+    items.push({
+      label: `${summary.machines.offline} PC${summary.machines.offline === 1 ? '' : 's'} offline`,
+      href: '/device-specs/pcs?status=offline',
+      tone: 'warning',
+    });
+  }
   if (summary.employees.untracked > 0) {
     items.push({
       label: `${summary.employees.untracked} untracked employees`,
@@ -159,7 +208,9 @@ export function AttentionStrip({ summary }: { summary?: DashboardSummaryResponse
             key={item.label}
             href={item.href}
             className={`text-xs px-2.5 py-1 rounded-md border ${
-              item.tone === 'warning'
+              item.tone === 'danger'
+                ? 'border-destructive/40 text-destructive bg-destructive/5'
+                : item.tone === 'warning'
                 ? 'border-warning/40 text-warning bg-warning/5'
                 : 'border-border text-muted-foreground'
             } hover:opacity-80`}

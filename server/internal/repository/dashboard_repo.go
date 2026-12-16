@@ -171,6 +171,56 @@ func (r *DashboardRepo) MonitoringCounts(ctx context.Context) (DashboardMonitori
 	return out, nil
 }
 
+// DashboardMachineStats is the PC-fleet picture (fleet-wide, not department-scoped).
+type DashboardMachineStats struct {
+	Total, Online, Offline, Updating, Unassigned int
+}
+
+// MachineStats counts the registered PCs: online (checked in within 90s), updating
+// (reported a clean stop for an update in the last 10 min and not yet back), and
+// unassigned (no live employee). Offline is derived. Mirrors the PC-list online rule.
+func (r *DashboardRepo) MachineStats(ctx context.Context) (DashboardMachineStats, error) {
+	var s DashboardMachineStats
+	q := `
+		SELECT
+			COUNT(*),
+			COUNT(*) FILTER (WHERE last_seen_at > NOW() - INTERVAL '90 seconds'),
+			COUNT(*) FILTER (WHERE goodbye_reason = 'update' AND goodbye_at IS NOT NULL
+				AND goodbye_at > NOW() - INTERVAL '10 minutes'
+				AND last_seen_at <= goodbye_at + INTERVAL '2 seconds'),
+			COUNT(*) FILTER (WHERE NOT EXISTS (
+				SELECT 1 FROM machine_assignments a
+				WHERE a.machine_uuid = m.id AND a.status NOT IN ('removed', 'removing')))
+		FROM machines m`
+	if err := r.pool.QueryRow(ctx, q).Scan(&s.Total, &s.Online, &s.Updating, &s.Unassigned); err != nil {
+		return s, fmt.Errorf("dashboard machine stats: %w", err)
+	}
+	s.Offline = s.Total - s.Online
+	return s, nil
+}
+
+// DashboardAlertStats is the security-alert picture (fleet-wide).
+type DashboardAlertStats struct {
+	Open, Critical, High, Last24h int
+}
+
+// AlertStats counts open alerts (plus open critical/high) and everything raised in the
+// last 24 hours, from the dlp_alerts inbox that feeds /alerts.
+func (r *DashboardRepo) AlertStats(ctx context.Context) (DashboardAlertStats, error) {
+	var s DashboardAlertStats
+	q := `
+		SELECT
+			COUNT(*) FILTER (WHERE status = 'open'),
+			COUNT(*) FILTER (WHERE status = 'open' AND severity = 'critical'),
+			COUNT(*) FILTER (WHERE status = 'open' AND severity = 'high'),
+			COUNT(*) FILTER (WHERE occurred_at > NOW() - INTERVAL '24 hours')
+		FROM dlp_alerts`
+	if err := r.pool.QueryRow(ctx, q).Scan(&s.Open, &s.Critical, &s.High, &s.Last24h); err != nil {
+		return s, fmt.Errorf("dashboard alert stats: %w", err)
+	}
+	return s, nil
+}
+
 func (r *DashboardRepo) DeviceStats(ctx context.Context, departmentID *int) (DashboardDeviceStats, error) {
 	var out DashboardDeviceStats
 	// Always exclude devices whose employee has been deleted (orphan devices).

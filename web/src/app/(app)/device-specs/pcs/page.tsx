@@ -24,6 +24,7 @@ import { useMachineEvents } from '@/lib/useMachineEvents';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { LiveBadge, OnlineBadge, errMsg } from '@/components/pcs/PcParts';
 import { RestrictionsChip } from '@/components/pcs/Restrictions';
+import { BulkAssignDialog } from '@/components/pcs/BulkAssignDialog';
 
 /** How many employees still use this PC (ignoring ones being removed). */
 function liveAssignments(m: Machine) {
@@ -306,6 +307,7 @@ function PcsPageInner() {
         </div>
         <div className="flex items-center gap-2">
           <LiveBadge live={live} />
+          <BulkAssignDialog machines={machines} onDone={() => load(true)} />
           <Button variant="outline" size="sm" onClick={() => load()} disabled={loading}>
             <RefreshCw className={`mr-2 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </Button>

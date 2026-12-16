@@ -588,6 +588,20 @@ export interface MachineAssignment {
   pcTrackingStopped: boolean;
 }
 
+/** One pair's outcome from POST /machines/bulk-assign. */
+export interface BulkAssignOutcome {
+  machineId: string;
+  employeeId: string;
+  status: 'assigned' | 'failed';
+  windowsUser?: string;
+  error?: string;
+}
+export interface BulkAssignResult {
+  assigned: number;
+  failed: number;
+  results: BulkAssignOutcome[];
+}
+
 export interface Machine {
   id: string;
   machineId: string;
@@ -775,6 +789,9 @@ export const machinesApi = {
     request<{ status: string }>('/machines/' + machineId + '/assignments/' + encodeURIComponent(employeeId), {
       method: 'DELETE',
     }),
+  /** Assign many PC↔employee pairs at once (test setup). Each pair is reported independently. */
+  bulkAssign: (pairs: { machineId: string; employeeId: string }[]) =>
+    request<BulkAssignResult>('/machines/bulk-assign', { method: 'POST', body: { pairs } }),
   remove: (machineId: string) =>
     request<void>('/machines/' + machineId, { method: 'DELETE' }),
   eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
@@ -2418,6 +2435,19 @@ export interface DashboardSummaryResponse {
     seen24h: number;
     stale7d: number;
     versions: DashboardVersionRow[];
+  };
+  machines: {
+    total: number;
+    online: number;
+    offline: number;
+    updating: number;
+    unassigned: number;
+  };
+  alerts: {
+    open: number;
+    critical: number;
+    high: number;
+    last24h: number;
   };
   attendance: {
     date: string;

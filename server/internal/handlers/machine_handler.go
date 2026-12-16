@@ -899,69 +899,148 @@ func (h *MachineHandler) List(c echo.Context) error {
 }
 
 // Assign handles POST /api/v1/machines/:id/assignments {employeeId}.
-// Refuses a PC that has not checked in recently so employees are not parked on a
-// stale row that still looked like the right IP before exclusive-IP claiming.
 func (h *MachineHandler) Assign(c echo.Context) error {
-	ctx := c.Request().Context()
-	mid := c.Param("id")
-	var lastSeen time.Time
-	var hostname string
-	errSeen := h.pool.QueryRow(ctx, `SELECT hostname, last_seen_at FROM machines WHERE id = $1`, mid).
-		Scan(&hostname, &lastSeen)
-	if errors.Is(errSeen, pgx.ErrNoRows) {
-		return apiErr(c, http.StatusNotFound, "PC not found")
-	}
-	if errSeen == nil && time.Since(lastSeen) > 15*time.Minute {
-		return apiErr(c, http.StatusConflict,
-			"PC "+hostname+" has not checked in since "+lastSeen.Local().Format("15:04")+" — open the online PC (same IP may have moved)")
-	}
 	var req struct {
 		EmployeeID string `json:"employeeId"`
 	}
 	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.EmployeeID) == "" {
 		return apiErr(c, http.StatusBadRequest, "employeeId is required")
 	}
+	mid := c.Param("id")
+	status, user, code, msg := h.assignEmployeeToMachine(c.Request().Context(), mid, strings.TrimSpace(req.EmployeeID))
+	if code != 0 {
+		return apiErr(c, code, msg)
+	}
+	h.notify(mid)
+	out := map[string]string{"status": status}
+	if user != "" {
+		out["windowsUser"] = user
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+// assignEmployeeToMachine performs ONE PC↔employee assignment with all the Assign rules
+// (stale-PC refusal, employee existence, same-shift-on-same-PC clash, revive-or-insert).
+// It returns code==0 on success with a status ("assigned") and optional Windows user;
+// otherwise an HTTP status code + message. It does NOT notify the PC — the caller does, so a
+// bulk assign can notify each touched PC exactly once. Refuses a stale PC so employees are not
+// parked on a row that only looked like the right IP before exclusive-IP claiming.
+func (h *MachineHandler) assignEmployeeToMachine(ctx context.Context, mid, employeeID string) (status, user string, code int, msg string) {
+	var lastSeen time.Time
+	var hostname string
+	errSeen := h.pool.QueryRow(ctx, `SELECT hostname, last_seen_at FROM machines WHERE id = $1`, mid).
+		Scan(&hostname, &lastSeen)
+	if errors.Is(errSeen, pgx.ErrNoRows) {
+		return "", "", http.StatusNotFound, "PC not found"
+	}
+	if errSeen == nil && time.Since(lastSeen) > 15*time.Minute {
+		return "", "", http.StatusConflict,
+			"PC " + hostname + " has not checked in since " + lastSeen.Local().Format("15:04") + " (same IP may have moved)"
+	}
 	var name string
 	err := h.pool.QueryRow(ctx,
-		`SELECT name FROM employees WHERE employee_id = $1 AND deleted_at IS NULL`,
-		strings.TrimSpace(req.EmployeeID)).Scan(&name)
+		`SELECT name FROM employees WHERE employee_id = $1 AND deleted_at IS NULL`, employeeID).Scan(&name)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return apiErr(c, http.StatusNotFound, "Employee not found")
+		return "", "", http.StatusNotFound, "Employee not found"
 	}
 	if err != nil {
-		return apiErr(c, http.StatusInternalServerError, "Failed to load employee")
+		return "", "", http.StatusInternalServerError, "Failed to load employee"
 	}
 	// The same main shift is never held by two employees on the same PC.
-	if conflict, cerr := repository.MainShiftPCConflictForNewMember(ctx, h.pool, strings.TrimSpace(req.EmployeeID), mid); cerr != nil {
-		return apiErr(c, http.StatusInternalServerError, cerr.Error())
+	if conflict, cerr := repository.MainShiftPCConflictForNewMember(ctx, h.pool, employeeID, mid); cerr != nil {
+		return "", "", http.StatusInternalServerError, cerr.Error()
 	} else if conflict != "" {
-		return apiErr(c, http.StatusConflict, conflict)
+		return "", "", http.StatusConflict, conflict
 	}
-
 	// Already assigned (or being removed) on this PC → bring it back instead of duplicating.
 	tag, err := h.pool.Exec(ctx, `
 		UPDATE machine_assignments SET status = CASE WHEN windows_sid <> '' THEN 'created' ELSE 'pending' END,
 		       updated_at = NOW()
-		WHERE machine_uuid = $1 AND employee_id = $2 AND status <> 'removed'`, mid, req.EmployeeID)
+		WHERE machine_uuid = $1 AND employee_id = $2 AND status <> 'removed'`, mid, employeeID)
 	if err != nil {
-		return apiErr(c, http.StatusInternalServerError, "Failed to assign: "+err.Error())
+		return "", "", http.StatusInternalServerError, "Failed to assign: " + err.Error()
 	}
 	if tag.RowsAffected() > 0 {
-		h.notify(mid)
-		return c.JSON(http.StatusOK, map[string]string{"status": "assigned"})
+		return "assigned", "", 0, ""
 	}
-
-	user, err := h.pickWindowsUser(ctx, mid, name, req.EmployeeID)
+	user, err = h.pickWindowsUser(ctx, mid, name, employeeID)
 	if err != nil {
-		return apiErr(c, http.StatusInternalServerError, err.Error())
+		return "", "", http.StatusInternalServerError, err.Error()
 	}
 	if _, err := h.pool.Exec(ctx, `
 		INSERT INTO machine_assignments (machine_uuid, employee_id, windows_user)
-		VALUES ($1, $2, $3)`, mid, req.EmployeeID, user); err != nil {
-		return apiErr(c, http.StatusInternalServerError, "Failed to assign: "+err.Error())
+		VALUES ($1, $2, $3)`, mid, employeeID, user); err != nil {
+		return "", "", http.StatusInternalServerError, "Failed to assign: " + err.Error()
 	}
-	h.notify(mid)
-	return c.JSON(http.StatusOK, map[string]string{"status": "assigned", "windowsUser": user})
+	return "assigned", user, 0, ""
+}
+
+// BulkAssign handles POST /api/v1/machines/bulk-assign {pairs:[{machineId, employeeId}]}.
+// Assigns many PC↔employee pairs in one request for test setup. Each pair runs through the
+// same rules as Assign and is reported independently, so one clash (e.g. two testers sharing a
+// shift on a PC) never blocks the rest. Each touched PC is notified once.
+func (h *MachineHandler) BulkAssign(c echo.Context) error {
+	ctx := c.Request().Context()
+	var req struct {
+		Pairs []struct {
+			MachineID  string `json:"machineId"`
+			EmployeeID string `json:"employeeId"`
+		} `json:"pairs"`
+	}
+	if err := c.Bind(&req); err != nil {
+		return apiErr(c, http.StatusBadRequest, "Invalid request body")
+	}
+	if len(req.Pairs) == 0 {
+		return apiErr(c, http.StatusBadRequest, "No assignments were requested")
+	}
+	if len(req.Pairs) > 2000 {
+		return apiErr(c, http.StatusBadRequest, "Too many assignments in one request (max 2000)")
+	}
+	type result struct {
+		MachineID   string `json:"machineId"`
+		EmployeeID  string `json:"employeeId"`
+		Status      string `json:"status"` // assigned | failed
+		WindowsUser string `json:"windowsUser,omitempty"`
+		Error       string `json:"error,omitempty"`
+	}
+	results := make([]result, 0, len(req.Pairs))
+	touched := map[string]bool{}
+	assigned, failed := 0, 0
+	seen := map[string]bool{} // de-duplicate repeated pairs within one request
+	for _, p := range req.Pairs {
+		mid := strings.TrimSpace(p.MachineID)
+		eid := strings.TrimSpace(p.EmployeeID)
+		r := result{MachineID: mid, EmployeeID: eid}
+		if mid == "" || eid == "" {
+			r.Status, r.Error = "failed", "machineId and employeeId are both required"
+			failed++
+			results = append(results, r)
+			continue
+		}
+		if key := mid + "|" + eid; seen[key] {
+			continue
+		} else {
+			seen[key] = true
+		}
+		status, user, code, msg := h.assignEmployeeToMachine(ctx, mid, eid)
+		if code != 0 {
+			r.Status, r.Error = "failed", msg
+			failed++
+		} else {
+			r.Status, r.WindowsUser = status, user
+			assigned++
+			touched[mid] = true
+		}
+		results = append(results, r)
+	}
+	for mid := range touched {
+		h.notify(mid)
+	}
+	return c.JSON(http.StatusOK, map[string]any{
+		"assigned": assigned,
+		"failed":   failed,
+		"results":  results,
+	})
 }
 
 // Unassign handles DELETE /api/v1/machines/:id/assignments/:employeeId. The PC disables the

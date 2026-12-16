@@ -6,9 +6,8 @@ import { ReactScan } from "@/components/ReactScan";
 export const metadata: Metadata = {
   title: "CAU Customs Alpha Unit (CIIS Monitoring)",
   description: "CAU Customs Alpha Unit security monitoring console. Powered by CIIS.",
-  icons: {
-    icon: "/favicon.ico",
-  },
+  // Favicon + apple-touch icon come from the Customs logo via the Next file
+  // convention (app/icon.png, app/apple-icon.png) — no /favicon.ico override.
 };
 
 export default function RootLayout({
@@ -25,8 +24,7 @@ export default function RootLayout({
         <meta name="twitter:card" content="summary_large_image" />
         <meta name="twitter:title" content="CAU Customs Alpha Unit (CIIS Monitoring)" />
         <meta name="twitter:description" content="CAU Customs Alpha Unit security monitoring console. Powered by CIIS." />
-        <link rel="icon" type="image/png" href="/ciis-logo.png" />
-        <link rel="apple-touch-icon" href="/ciis-logo.png" />
+        <meta property="og:image" content="/ciis-logo.png" />
       </head>
       {/* Browser extensions (e.g. ColorZilla `cz-shortcut-listen`) add attributes to <body>. */}
       <body suppressHydrationWarning>

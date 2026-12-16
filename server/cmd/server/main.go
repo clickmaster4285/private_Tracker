@@ -541,6 +541,7 @@ func main() {
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
+	machinesAdmin.POST("/bulk-assign", machineHandler.BulkAssign) // many PC↔employee pairs at once (test setup)
 	machinesAdmin.POST("/:id/assignments", machineHandler.Assign)
 	machinesAdmin.DELETE("/:id/assignments/:employeeId", machineHandler.Unassign)
 	machinesAdmin.GET("/events-ticket", machineHandler.EventsTicket)

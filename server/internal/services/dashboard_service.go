@@ -117,6 +117,8 @@ func (s *DashboardService) computeSummary(ctx context.Context, p SummaryParams) 
 		activity   repository.DashboardActivityCounts
 		monitoring repository.DashboardMonitoringCounts
 		devices    repository.DashboardDeviceStats
+		machines   repository.DashboardMachineStats
+		alerts     repository.DashboardAlertStats
 		attendance dto.DashboardAttendance
 		topApps    []repository.DashboardTopAppRow
 		topDomains []repository.DashboardTopDomainRow
@@ -144,6 +146,16 @@ func (s *DashboardService) computeSummary(ctx context.Context, p SummaryParams) 
 	g.Go(func() error {
 		var err error
 		devices, err = s.repo.DeviceStats(gctx, p.DepartmentID)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		machines, err = s.repo.MachineStats(gctx) // fleet-wide, not department-scoped
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		alerts, err = s.repo.AlertStats(gctx) // fleet-wide, not department-scoped
 		return err
 	})
 	g.Go(func() error {
@@ -247,6 +259,13 @@ func (s *DashboardService) computeSummary(ctx context.Context, p SummaryParams) 
 		Devices: dto.DashboardDevices{
 			Active: devices.Active, Seen15m: devices.Seen15m, Seen24h: devices.Seen24h,
 			Stale7d: devices.Stale7d, Versions: versionRows,
+		},
+		Machines: dto.DashboardMachines{
+			Total: machines.Total, Online: machines.Online, Offline: machines.Offline,
+			Updating: machines.Updating, Unassigned: machines.Unassigned,
+		},
+		Alerts: dto.DashboardAlerts{
+			Open: alerts.Open, Critical: alerts.Critical, High: alerts.High, Last24h: alerts.Last24h,
 		},
 		Attendance:     attendance,
 		Live:           live,

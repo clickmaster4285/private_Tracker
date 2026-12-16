@@ -9,6 +9,8 @@ type DashboardSummaryResponse struct {
 	Activity       DashboardActivity        `json:"activity"`
 	Monitoring     DashboardMonitoring      `json:"monitoring"`
 	Devices        DashboardDevices         `json:"devices"`
+	Machines       DashboardMachines        `json:"machines"`
+	Alerts         DashboardAlerts          `json:"alerts"`
 	Attendance     DashboardAttendance      `json:"attendance"`
 	Live           DashboardLive            `json:"live"`
 	TopApps        []DashboardTopApp        `json:"topApps"`
@@ -50,6 +52,23 @@ type DashboardDevices struct {
 type DashboardVersionRow struct {
 	Version string `json:"version"`
 	Count   int    `json:"count"`
+}
+
+// DashboardMachines is the registered-PC fleet picture (fleet-wide).
+type DashboardMachines struct {
+	Total      int `json:"total"`
+	Online     int `json:"online"`
+	Offline    int `json:"offline"`
+	Updating   int `json:"updating"`
+	Unassigned int `json:"unassigned"`
+}
+
+// DashboardAlerts is the open-alert picture from the dlp_alerts inbox (fleet-wide).
+type DashboardAlerts struct {
+	Open     int `json:"open"`
+	Critical int `json:"critical"`
+	High     int `json:"high"`
+	Last24h  int `json:"last24h"`
 }
 
 // DashboardAttendance is today's attendance status breakdown across the
