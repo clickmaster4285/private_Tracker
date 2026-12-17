@@ -36,12 +36,12 @@ func TestStaticIPRules(t *testing.T) {
 }
 
 func TestSetupCompleteSwitchesToStaticIPLast(t *testing.T) {
-	plain := renderSetupComplete("http://192.168.50.253:8000", "0123456789abcdef0123456789abcdef", nil, nil)
+	plain := renderSetupComplete("http://192.168.50.253:8000", "0123456789abcdef0123456789abcdef", nil, nil, "")
 	if strings.Contains(plain, "New-NetIPAddress") {
 		t.Fatal("static IP step without a static IP")
 	}
 	sn := &staticNet{MAC: "38-A7-46-93-3D-F3", IP: "192.168.50.21", Prefix: 24, DNS: []string{"192.168.50.1"}}
-	out := renderSetupComplete("http://192.168.50.253:8000", "0123456789abcdef0123456789abcdef", sn, nil)
+	out := renderSetupComplete("http://192.168.50.253:8000", "0123456789abcdef0123456789abcdef", sn, nil, "")
 	for _, want := range []string{"'38-A7-46-93-3D-F3'", "-IPAddress '192.168.50.21' -PrefixLength 24", "-ServerAddresses '192.168.50.1'"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q", want)
@@ -88,7 +88,7 @@ func TestDriverPackagesFromFolder(t *testing.T) {
 		t.Fatalf("install.cmd: DISM step missing or out of order (copy=%d dism=%d reboot=%d)", iCopy, iDism, iReboot)
 	}
 	out := renderSetupComplete("http://192.168.50.253:8000", "0123456789abcdef0123456789abcdef",
-		&staticNet{MAC: "38-A7-46-93-3D-F3", IP: "192.168.50.21", Prefix: 24}, pk)
+		&staticNet{MAC: "38-A7-46-93-3D-F3", IP: "192.168.50.21", Prefix: 24}, pk, "")
 	iTracker, iReport, iStatic := strings.Index(out, "status=installed"), strings.Index(out, "call :drvrep"), strings.Index(out, "New-NetIPAddress")
 	if !(iTracker < iReport && iReport < iStatic) || !strings.Contains(out, "set DN=3") {
 		t.Fatalf("SetupComplete order tracker=%d report=%d static=%d", iTracker, iReport, iStatic)

@@ -86,10 +86,23 @@ internal static class OsIdentityApplier
             return null;
         }
 
-        var (exit, stdout, stderr) = RunPowerShell(
-            $"Rename-Computer -NewName '{EscapePs(want)}' -Force -ErrorAction Stop");
-        if (exit != 0)
-            return $"rename failed (exit {exit}): {Trim(stderr + " " + stdout)}";
+        // Rename-Computer takes only letters, digits and hyphens. Any other name (e.g. "6N-01(D)")
+        // is set straight through Windows as the NetBIOS name, which is what Windows shows as the
+        // computer name. Also the fallback when Rename-Computer refuses a name.
+        string? renameErr = null;
+        if (IsStandardName(want))
+        {
+            var (exit, stdout, stderr) = RunPowerShell(
+                $"Rename-Computer -NewName '{EscapePs(want)}' -Force -ErrorAction Stop");
+            if (exit != 0)
+                renameErr = $"rename failed (exit {exit}): {Trim(stderr + " " + stdout)}";
+        }
+        if (renameErr != null || !IsStandardName(want))
+        {
+            var directErr = SetNameDirect(want, log);
+            if (directErr != null)
+                return renameErr ?? directErr;
+        }
 
         log.LogWarning("OS identity: renamed {Old} → {New}; rebooting in 45 s", current, want);
         // Name only sticks after reboot. Give the sync a moment to report "applied".
@@ -98,7 +111,8 @@ internal static class OsIdentityApplier
             Process.Start(new ProcessStartInfo
             {
                 FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "shutdown.exe"),
-                Arguments = "/r /t 45 /c \"Alpha: computer name changed to " + want + "\"",
+                Arguments = "/r /t 45 /c \"Alpha: computer name changed to " +
+                            want.Replace("\"", "", StringComparison.Ordinal) + "\"",
                 UseShellExecute = false,
                 CreateNoWindow = true,
             });
@@ -107,6 +121,62 @@ internal static class OsIdentityApplier
         {
             return "renamed, but reboot could not be scheduled: " + ex.Message;
         }
+        return null;
+    }
+
+    /// <summary>Letters, digits and hyphens, not all digits: a name Rename-Computer accepts.</summary>
+    internal static bool IsStandardName(string name)
+    {
+        if (name.Length is 0 or > 63 || name[0] == '-' || name[^1] == '-')
+            return false;
+        var allDigits = true;
+        foreach (var ch in name)
+        {
+            if (!(char.IsAsciiLetterOrDigit(ch) || ch == '-'))
+                return false;
+            if (!char.IsAsciiDigit(ch))
+                allDigits = false;
+        }
+        return !allDigits;
+    }
+
+    /// <summary>The name without the characters a network (DNS) host name cannot hold.</summary>
+    internal static string DnsSafeName(string name)
+    {
+        var s = new string(name.Where(ch => char.IsAsciiLetterOrDigit(ch) || ch == '-').ToArray()).Trim('-');
+        return IsStandardName(s) ? s : "";
+    }
+
+    // COMPUTER_NAME_FORMAT
+    private const int ComputerNamePhysicalNetBIOS = 4;
+    private const int ComputerNamePhysicalDnsHostname = 5;
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetComputerNameExW(int nameType, string lpBuffer);
+
+    /// <summary>
+    /// Sets a name with special characters. The network (DNS) host name gets the name without
+    /// them (best effort; setting it also resets the NetBIOS name, so it goes first), then the
+    /// NetBIOS name gets the exact name. Both show after the restart. Returns null on success.
+    /// </summary>
+    private static string? SetNameDirect(string want, ILogger log)
+    {
+        if (want.Length > 15)
+            return "a computer name with special characters can be at most 15 characters (Windows limit)";
+
+        var dns = DnsSafeName(want);
+        if (dns.Length > 0 && !SetComputerNameExW(ComputerNamePhysicalDnsHostname, dns))
+            log.LogWarning("OS identity: network host name {Dns} not set (Windows error {Err})",
+                dns, System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+
+        if (!SetComputerNameExW(ComputerNamePhysicalNetBIOS, want))
+        {
+            var err = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            return $"Windows refused the computer name '{want}' (error {err})";
+        }
+        log.LogInformation("OS identity: computer name {Name} set directly (network host name {Dns})",
+            want, dns.Length > 0 ? dns : "unchanged");
         return null;
     }
 

@@ -54,9 +54,10 @@ const osDeployPermission = "os-deployment"
 var (
 	macHexRe      = regexp.MustCompile(`[^0-9a-f]`)
 	hostnameRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,14}$`)
-	// Computer name the admin types for an OS-deploy PC: valid hostname characters, no 15-char
-	// NetBIOS cap (Windows keeps the full name up to the 63-char DNS label limit).
-	computerNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
+	// A "standard" computer name (letters, digits, hyphen): Windows takes it as both its network
+	// (DNS) name and its NetBIOS name, up to 63 characters. Any other name is still accepted —
+	// see computerNameError — and is stored as the NetBIOS name only.
+	computerNameRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 	adminUserRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,20}$`)
 	deployTokenRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	stageRank     = map[string]int{"dhcp": 1, "tftp": 2, "ipxe": 3, "winpe": 4, "windows": 5, "tracker": 6}
@@ -482,6 +483,55 @@ func (h *OSDeployHandler) sourceFile(name string) string {
 	return ""
 }
 
+// computerNameError says why Windows cannot store hn as a computer name, or "" when it can.
+// Nothing is refused for style: brackets, underscores, dots etc. are fine. Only what Windows
+// itself can never hold is refused, so the admin hears it here and not as a failed rename on the PC.
+func computerNameError(hn string) string {
+	if hn == "" {
+		return ""
+	}
+	if len(hn) > 63 {
+		return "Computer name: at most 63 characters"
+	}
+	for _, r := range hn {
+		if r <= ' ' || r == 0x7f || strings.ContainsRune(`"/\[]:|<>+=;,?*`, r) {
+			return `Computer name: Windows does not allow spaces or any of " / \ [ ] : | < > + = ; , ? *`
+		}
+	}
+	if !standardComputerName(hn) && len([]rune(hn)) > 15 {
+		return "Computer name: a name with special characters can be at most 15 characters (Windows limit)"
+	}
+	return ""
+}
+
+// standardComputerName: letters, digits and hyphens only, not all digits.
+func standardComputerName(hn string) bool {
+	return computerNameRe.MatchString(hn) && strings.Trim(hn, "0123456789") != ""
+}
+
+// setupComputerName is the name written into the Windows Setup answer file. Setup stops with an
+// error on a non-standard name, so such a name goes in without its special characters; the exact
+// name is then set by SetupComplete.cmd (netbiosNameFor).
+func setupComputerName(prefix, hostname, mac string) string {
+	if hostname == "" || standardComputerName(hostname) {
+		return computerName(prefix, hostname, mac)
+	}
+	safe := strings.Trim(regexp.MustCompile(`[^A-Za-z0-9-]`).ReplaceAllString(hostname, ""), "-")
+	if !standardComputerName(safe) {
+		return computerName(prefix, "", mac)
+	}
+	return safe
+}
+
+// netbiosNameFor returns the exact name SetupComplete.cmd must set, or "" for a standard name
+// (Setup already set it).
+func netbiosNameFor(hostname string) string {
+	if hostname == "" || standardComputerName(hostname) {
+		return ""
+	}
+	return hostname
+}
+
 func computerName(prefix, hostname, mac string) string {
 	if hostname != "" {
 		return hostname
@@ -535,7 +585,7 @@ func (h *OSDeployHandler) File(c echo.Context) error {
 				sn.DNS = strings.Split(s.StaticDNS, ",")
 			}
 		}
-		return c.Blob(http.StatusOK, "text/plain", []byte(renderSetupComplete(h.cfg.HTTPBase, row.Token, sn, h.driverPackages())))
+		return c.Blob(http.StatusOK, "text/plain", []byte(renderSetupComplete(h.cfg.HTTPBase, row.Token, sn, h.driverPackages(), netbiosNameFor(row.Hostname))))
 	case "autounattend.xml":
 		s, err := h.loadSettings(ctx)
 		if err != nil {
@@ -554,7 +604,7 @@ func (h *OSDeployHandler) File(c echo.Context) error {
 		}
 		xmlText, err := renderUnattend(unattendData{
 			UEFI: row.Platform != "pcbios", Edition: s.Edition, ProductKey: key,
-			ComputerName: computerName(s.ComputerPrefix, row.Hostname, row.MAC), TimeZone: s.TimeZone,
+			ComputerName: setupComputerName(s.ComputerPrefix, row.Hostname, row.MAC), TimeZone: s.TimeZone,
 			AdminUser: s.AdminUser, AdminPass: pass, Language: h.cfg.Language,
 		})
 		if err != nil {
@@ -1465,8 +1515,8 @@ func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
-		if hn != "" && (!computerNameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-			return apiErr(c, http.StatusBadRequest, "Computer name: letters, digits or -")
+		if msg := computerNameError(hn); msg != "" {
+			return apiErr(c, http.StatusBadRequest, msg)
 		}
 		sec.Hostname = hn
 		if hn != "" {
@@ -1701,8 +1751,8 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	identityChanged := false
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
-		if hn != "" && (!computerNameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-			return apiErr(c, http.StatusBadRequest, "Computer name: letters, digits or -")
+		if msg := computerNameError(hn); msg != "" {
+			return apiErr(c, http.StatusBadRequest, msg)
 		}
 		if hn != "" {
 			var other string

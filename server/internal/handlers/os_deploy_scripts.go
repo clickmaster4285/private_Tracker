@@ -257,7 +257,9 @@ func staticIPCommand(sn *staticNet) string {
 	return `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "` + ps + `"`
 }
 
-func renderSetupComplete(base, token string, sn *staticNet, drivers []driverPkg) string {
+// netbiosName, when not empty, is a computer name with special characters (e.g. "6N-01(D)") that
+// Windows Setup cannot take: it is written as the NetBIOS name and shows after the next restart.
+func renderSetupComplete(base, token string, sn *staticNet, drivers []driverPkg, netbiosName string) string {
 	lines := []string{
 		`@echo off`,
 		`setlocal`,
@@ -267,6 +269,16 @@ func renderSetupComplete(base, token string, sn *staticNet, drivers []driverPkg)
 		`set TOKEN=` + token,
 		`mkdir "%DIR%" >nul 2>&1`,
 		`echo [%DATE% %TIME%] start >> "%LOG%"`,
+	}
+	if netbiosName != "" {
+		// '"' is never in a stored name (computerNameError); '%' must be doubled in a batch file.
+		lines = append(lines,
+			`reg add "HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName" /v ComputerName /t REG_SZ /d "`+
+				strings.ReplaceAll(netbiosName, "%", "%%")+`" /f >nul 2>&1`,
+			`echo [%DATE% %TIME%] computer name set, exit %ERRORLEVEL% (shows after restart) >> "%LOG%"`,
+		)
+	}
+	lines = append(lines,
 		`rem The answer files hold the admin password: remove them.`,
 		`del /f /q "%WINDIR%\Panther\unattend.xml" "%WINDIR%\Panther\unattend-original.xml" "%WINDIR%\Panther\Unattend\unattend.xml" "%WINDIR%\System32\Sysprep\unattend.xml" >nul 2>&1`,
 		`if /i not "%~f0"=="%DIR%\firstboot.cmd" copy /y "%~f0" "%DIR%\firstboot.cmd" >nul`,
@@ -288,7 +300,7 @@ func renderSetupComplete(base, token string, sn *staticNet, drivers []driverPkg)
 		`curl.exe -s -m 15 -o nul "%BASE%/api/v1/pxe/r/%TOKEN%?status=installed&host=%COMPUTERNAME%"`,
 		`del /f /q "%DIR%\AlphaSetup.exe" >nul 2>&1`,
 		`schtasks /delete /tn AlphaDeployFirstBoot /f >nul 2>&1`,
-	}
+	)
 	// Drivers were added to this Windows by DISM during setup (install.cmd); report the result.
 	lines = append(lines, driverReportLines(drivers)...)
 	if sn != nil {

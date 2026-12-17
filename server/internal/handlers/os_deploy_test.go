@@ -51,3 +51,32 @@ func TestDeployHelpers(t *testing.T) {
 		t.Fatal("install.cmd")
 	}
 }
+
+func TestComputerNameAcceptsSpecialCharacters(t *testing.T) {
+	for _, ok := range []string{"6N-01(D)", "CAU-ACC-01", "ROOM_702", "A.B", "LONG-STANDARD-NAME-OVER-15-CHARS", ""} {
+		if msg := computerNameError(ok); msg != "" {
+			t.Errorf("%q refused: %s", ok, msg)
+		}
+	}
+	for _, bad := range []string{"A B", `A"B`, `A\B`, "A:B", "A*B", "SPECIAL(NAME)-OVER-15", strings.Repeat("A", 64)} {
+		if computerNameError(bad) == "" {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if n := setupComputerName("CAU", "6N-01(D)", "001a2b3c4d5e"); n != "6N-01D" {
+		t.Errorf("setup name = %s", n)
+	}
+	if n := setupComputerName("CAU", "(((", "001a2b3c4d5e"); n != "CAU-3C4D5E" {
+		t.Errorf("setup name fallback = %s", n)
+	}
+	if n := setupComputerName("CAU", "RECEPTION-01", "001a2b3c4d5e"); n != "RECEPTION-01" {
+		t.Errorf("standard name changed: %s", n)
+	}
+	if netbiosNameFor("RECEPTION-01") != "" || netbiosNameFor("6N-01(D)") != "6N-01(D)" {
+		t.Error("netbiosNameFor")
+	}
+	out := renderSetupComplete("http://x", "0123456789abcdef0123456789abcdef", nil, nil, "50%(D)")
+	if !strings.Contains(out, `/v ComputerName /t REG_SZ /d "50%%(D)" /f`) {
+		t.Error("SetupComplete does not set the exact name")
+	}
+}
