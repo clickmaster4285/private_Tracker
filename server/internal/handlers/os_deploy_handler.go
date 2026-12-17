@@ -54,6 +54,9 @@ const osDeployPermission = "os-deployment"
 var (
 	macHexRe      = regexp.MustCompile(`[^0-9a-f]`)
 	hostnameRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,14}$`)
+	// Computer name the admin types for an OS-deploy PC: valid hostname characters, no 15-char
+	// NetBIOS cap (Windows keeps the full name up to the 63-char DNS label limit).
+	computerNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
 	adminUserRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,20}$`)
 	deployTokenRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	stageRank     = map[string]int{"dhcp": 1, "tftp": 2, "ipxe": 3, "winpe": 4, "windows": 5, "tracker": 6}
@@ -1462,8 +1465,8 @@ func (h *OSDeployHandler) RenameMachine(c echo.Context) error {
 
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
-		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-			return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
+		if hn != "" && (!computerNameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
+			return apiErr(c, http.StatusBadRequest, "Computer name: letters, digits or -")
 		}
 		sec.Hostname = hn
 		if hn != "" {
@@ -1698,8 +1701,8 @@ func (h *OSDeployHandler) UpdatePC(c echo.Context) error {
 	identityChanged := false
 	if req.Hostname != nil {
 		hn := strings.ToUpper(strings.TrimSpace(*req.Hostname))
-		if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-			return apiErr(c, http.StatusBadRequest, "Computer name: up to 15 letters, digits or -")
+		if hn != "" && (!computerNameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
+			return apiErr(c, http.StatusBadRequest, "Computer name: letters, digits or -")
 		}
 		if hn != "" {
 			var other string

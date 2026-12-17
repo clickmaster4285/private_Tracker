@@ -343,8 +343,8 @@ function EditPcDialog({ pc, onClose, staticNetwork }: {
         </DialogHeader>
         <div className="space-y-3 text-sm">
           <label className="space-y-1 block">
-            <span className="text-xs text-muted-foreground">Computer name (max 15 letters, digits or -; empty = automatic {pc?.computerName})</span>
-            <input value={name} onChange={(e) => setName(e.target.value.toUpperCase())} maxLength={15} className={field} />
+            <span className="text-xs text-muted-foreground">Computer name (letters, digits or -; empty = automatic {pc?.computerName})</span>
+            <input value={name} onChange={(e) => setName(e.target.value.toUpperCase())} maxLength={63} className={field} />
           </label>
           <label className="space-y-1 block">
             <span className="text-xs text-muted-foreground">

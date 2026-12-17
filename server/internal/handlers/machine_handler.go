@@ -926,16 +926,15 @@ func (h *MachineHandler) Assign(c echo.Context) error {
 // bulk assign can notify each touched PC exactly once. Refuses a stale PC so employees are not
 // parked on a row that only looked like the right IP before exclusive-IP claiming.
 func (h *MachineHandler) assignEmployeeToMachine(ctx context.Context, mid, employeeID string) (status, user string, code int, msg string) {
-	var lastSeen time.Time
+	// Verify the PC exists. We no longer refuse a stale/offline PC: assignments are keyed on the
+	// machine UUID (not its IP), so an assignment to a PC that is offline (e.g. mid-update) simply
+	// stays pending and applies when the PC checks back in. Blocking on last-seen made bulk assign
+	// fail for any fleet that goes "Updating"/offline during a rollout.
 	var hostname string
-	errSeen := h.pool.QueryRow(ctx, `SELECT hostname, last_seen_at FROM machines WHERE id = $1`, mid).
-		Scan(&hostname, &lastSeen)
+	errSeen := h.pool.QueryRow(ctx, `SELECT hostname FROM machines WHERE id = $1`, mid).
+		Scan(&hostname)
 	if errors.Is(errSeen, pgx.ErrNoRows) {
 		return "", "", http.StatusNotFound, "PC not found"
-	}
-	if errSeen == nil && time.Since(lastSeen) > 15*time.Minute {
-		return "", "", http.StatusConflict,
-			"PC " + hostname + " has not checked in since " + lastSeen.Local().Format("15:04") + " (same IP may have moved)"
 	}
 	var name string
 	err := h.pool.QueryRow(ctx,
