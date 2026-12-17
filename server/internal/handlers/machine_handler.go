@@ -699,6 +699,86 @@ func (h *MachineHandler) Uninstall(c echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]string{"status": "pending_approval"})
 }
 
+// StopSiren handles POST /api/v1/machines/:id/stop-siren (company admin): queue a stop_siren
+// command for ONE PC and wake it. The PC's DLP service stops the local tamper siren and snoozes
+// it briefly. Reaches only a PC that can still talk to the server; a genuinely offline PC silences
+// its own siren the moment it reconnects.
+func (h *MachineHandler) StopSiren(c echo.Context) error {
+	ctx := c.Request().Context()
+	userID, _ := c.Get("user_id").(string)
+	if h.access == nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check not configured")
+	}
+	_, isAdmin, _, err := h.access.Check(ctx, userID)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check failed")
+	}
+	if !isAdmin {
+		return apiErr(c, http.StatusForbidden, "Only the company admin can stop the siren")
+	}
+	id := c.Param("id")
+	var exists bool
+	if err := h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machines WHERE id=$1)`, id).Scan(&exists); err != nil || !exists {
+		return apiErr(c, http.StatusNotFound, "PC not found")
+	}
+	if err := h.queueStopSiren(ctx, id); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to queue stop siren: "+err.Error())
+	}
+	h.notify(id)
+	return c.JSON(http.StatusOK, map[string]string{"status": "queued"})
+}
+
+// StopSirenAll handles POST /api/v1/machines/stop-siren-all (company admin): queue a stop_siren
+// command for every PC seen in the last 2 minutes and wake each one.
+func (h *MachineHandler) StopSirenAll(c echo.Context) error {
+	ctx := c.Request().Context()
+	userID, _ := c.Get("user_id").(string)
+	if h.access == nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check not configured")
+	}
+	_, isAdmin, _, err := h.access.Check(ctx, userID)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check failed")
+	}
+	if !isAdmin {
+		return apiErr(c, http.StatusForbidden, "Only the company admin can stop the siren")
+	}
+	rows, err := h.pool.Query(ctx,
+		`SELECT id FROM machines WHERE last_seen_at > NOW() - INTERVAL '2 minutes'`)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to list PCs")
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	queued := 0
+	for _, id := range ids {
+		if h.queueStopSiren(ctx, id) == nil {
+			h.notify(id)
+			queued++
+		}
+	}
+	return c.JSON(http.StatusOK, map[string]any{"status": "queued", "count": queued})
+}
+
+// queueStopSiren inserts one pending stop_siren command for a PC, unless one is already waiting.
+func (h *MachineHandler) queueStopSiren(ctx context.Context, mid string) error {
+	var pending bool
+	_ = h.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM machine_commands
+		WHERE machine_uuid=$1 AND kind='stop_siren' AND status IN ('pending','sent'))`, mid).Scan(&pending)
+	if pending {
+		return nil
+	}
+	_, err := h.pool.Exec(ctx,
+		`INSERT INTO machine_commands (machine_uuid, kind, target_user) VALUES ($1, 'stop_siren', '')`, mid)
+	return err
+}
+
 // userName returns a user's display name ("" when unknown) for request/approval records.
 func (h *MachineHandler) userName(ctx context.Context, userID string) string {
 	var name string

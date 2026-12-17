@@ -794,6 +794,12 @@ export const machinesApi = {
     request<BulkAssignResult>('/machines/bulk-assign', { method: 'POST', body: { pairs } }),
   remove: (machineId: string) =>
     request<void>('/machines/' + machineId, { method: 'DELETE' }),
+  /** Silence the tamper siren on ONE PC (reaches it only while it can talk to the server). */
+  stopSiren: (machineId: string) =>
+    request<{ status: string }>('/machines/' + machineId + '/stop-siren', { method: 'POST' }),
+  /** Silence the tamper siren on every reachable PC at once. */
+  stopSirenAll: () =>
+    request<{ status: string; count: number }>('/machines/stop-siren-all', { method: 'POST' }),
   eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
   setFaceGate: (machineId: string, enabled: boolean) =>
     request<{ enabled: boolean }>('/machines/' + machineId + '/face-gate', { method: 'PUT', body: { enabled } }),

@@ -17,6 +17,7 @@ public sealed class OfflineTamperGuard : BackgroundService
     private readonly ILogger<OfflineTamperGuard> _log;
     private static volatile bool _offline;
     private static ILogger? _staticLog;
+    private static DateTimeOffset _snoozeUntil = DateTimeOffset.MinValue;
     private int _failStreak;
 
     public OfflineTamperGuard(DlpConfig cfg, IHttpClientFactory http, ILogger<OfflineTamperGuard> log)
@@ -43,10 +44,25 @@ public sealed class OfflineTamperGuard : BackgroundService
         }
     }
 
+    /// <summary>True while an admin "Stop siren" command is still holding the siren quiet.</summary>
+    internal static bool SirenSnoozed => DateTimeOffset.UtcNow < _snoozeUntil;
+
+    /// <summary>
+    /// Admin "Stop siren" (web): stop any siren sounding now and keep it quiet for a short window so
+    /// it cannot immediately re-sound from the same condition.
+    /// </summary>
+    internal static void StopAndSnooze(int minutes = 10)
+    {
+        _snoozeUntil = DateTimeOffset.UtcNow.AddMinutes(Math.Clamp(minutes, 1, 240));
+        TamperSiren.Stop();
+        _staticLog?.LogWarning("Tamper siren stopped by admin; snoozed {Minutes} min", minutes);
+    }
+
     /// <summary>Call from disk / USB / power detectors when something unusual happens.</summary>
     internal static void OnUnusualActivity(string reason)
     {
         if (!SirenEnabled) return;
+        if (SirenSnoozed) return;       // admin pressed Stop siren
         if (ConsolePause.Active) return; // admin at the screen / restrictions removed
         if (!IsOffline) return;
         _staticLog?.LogWarning("Offline tamper siren: {Reason}", reason);

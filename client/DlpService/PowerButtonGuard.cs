@@ -108,7 +108,7 @@ internal static class PowerButtonGuard
                 action: "alerted");
         }
         catch (Exception ex) { _log?.LogDebug(ex, "Power button alert failed"); }
-        if (OfflineTamperGuard.SirenEnabled)
+        if (OfflineTamperGuard.SirenEnabled && !OfflineTamperGuard.SirenSnoozed)
             TamperSiren.Sound(_log, seconds: 60);
     }
 

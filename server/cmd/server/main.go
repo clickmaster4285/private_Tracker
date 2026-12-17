@@ -541,7 +541,8 @@ func main() {
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
-	machinesAdmin.POST("/bulk-assign", machineHandler.BulkAssign) // many PC↔employee pairs at once (test setup)
+	machinesAdmin.POST("/bulk-assign", machineHandler.BulkAssign)   // many PC↔employee pairs at once (test setup)
+	machinesAdmin.POST("/stop-siren-all", machineHandler.StopSirenAll) // silence the tamper siren on every reachable PC
 	machinesAdmin.POST("/:id/assignments", machineHandler.Assign)
 	machinesAdmin.DELETE("/:id/assignments/:employeeId", machineHandler.Unassign)
 	machinesAdmin.GET("/events-ticket", machineHandler.EventsTicket)
@@ -552,7 +553,8 @@ func main() {
 	machinesAdmin.PUT("/:id/settings", machineHandler.SetSettings)
 	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
 	machineHandler.SetAccessChecker(accessChecker)
-	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall) // "Remove tracker" (company admin)
+	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall)   // "Remove tracker" (company admin)
+	machinesAdmin.POST("/:id/stop-siren", machineHandler.StopSiren) // silence the tamper siren on one PC
 	// "Remove / Re-add restrictions" for one employee on one PC (company admin; migration 103).
 	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
 	// One-time sign-in password for one employee on one PC (company admin; migration 122).

@@ -592,6 +592,12 @@ public sealed class MachineAccountWorker : BackgroundService
                 DiagnosticsCollector.Start(cmd.Id, auth.ServerUrl, auth.Token, _httpFactory, _logger);
                 _logger.LogInformation("Diagnostics requested from the web");
             }
+            else if (cmd.Kind == "stop_siren")
+            {
+                // "Stop siren" on the web: silence the tamper siren now and snooze it briefly.
+                OfflineTamperGuard.StopAndSnooze(10);
+                _logger.LogWarning("Tamper siren stopped from the web");
+            }
             else
             {
                 status = "failed"; error = "unknown command";

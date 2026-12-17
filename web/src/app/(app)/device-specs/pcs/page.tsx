@@ -5,7 +5,7 @@ import Link from 'next/link';
 import {
   ChevronRight, Laptop, Loader2, RefreshCw, Search, Wifi, WifiOff, UserX, UserCheck, ShieldOff,
   Trash2, ScanFace, ShieldCheck, Clock, Monitor, Cpu, MemoryStick, HardDrive, Users, MapPin,
-  Network, Pencil, Save, ExternalLink, User, Shield, type LucideIcon,
+  Network, Pencil, Save, ExternalLink, User, Shield, VolumeX, type LucideIcon,
 } from 'lucide-react';
 import { useMutation } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -25,6 +25,42 @@ import { useUrlQueryState } from '@/hooks/use-url-query-state';
 import { LiveBadge, OnlineBadge, errMsg } from '@/components/pcs/PcParts';
 import { RestrictionsChip } from '@/components/pcs/Restrictions';
 import { BulkAssignDialog } from '@/components/pcs/BulkAssignDialog';
+
+/** Header button: silence the offline tamper siren on every reachable PC at once. */
+function SilenceAllButton() {
+  const m = useMutation({
+    mutationFn: () => machinesApi.stopSirenAll(),
+    onSuccess: (r) =>
+      toast.success(
+        r.count > 0
+          ? `Stop siren sent to ${r.count} PC${r.count === 1 ? '' : 's'}`
+          : 'No reachable PCs to silence right now',
+      ),
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  return (
+    <Button variant="outline" size="sm" onClick={() => m.mutate()} disabled={m.isPending}
+      title="Silence the tamper siren on every PC that can reach the server">
+      {m.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <VolumeX className="mr-2 h-4 w-4" />}
+      Silence sirens
+    </Button>
+  );
+}
+
+/** Per-PC button: silence the tamper siren on one PC (reaches it only while it can talk to the server). */
+function StopSirenButton({ machineId }: { machineId: string }) {
+  const mut = useMutation({
+    mutationFn: () => machinesApi.stopSiren(machineId),
+    onSuccess: () => toast.success('Stop siren sent to this PC'),
+    onError: (e) => toast.error(errMsg(e)),
+  });
+  return (
+    <Button variant="outline" className="w-full" onClick={() => mut.mutate()} disabled={mut.isPending}>
+      {mut.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <VolumeX className="mr-2 h-4 w-4" />}
+      Stop siren
+    </Button>
+  );
+}
 
 /** How many employees still use this PC (ignoring ones being removed). */
 function liveAssignments(m: Machine) {
@@ -311,6 +347,7 @@ function PcsPageInner() {
         </div>
         <div className="flex items-center gap-2">
           <LiveBadge live={live} />
+          <SilenceAllButton />
           <BulkAssignDialog machines={machines} onDone={() => load(true)} />
           <Button variant="outline" size="sm" onClick={() => load()} disabled={loading}>
             <RefreshCw className={`mr-2 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
@@ -856,6 +893,8 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
                 <Field label="Registered" value={m.registeredAt ? formatDateTime(m.registeredAt) : ''} />
                 <Field label="Last seen" value={m.lastSeenAt ? formatDateTime(m.lastSeenAt) : ''} />
               </Section>
+
+              <StopSirenButton machineId={m.id} />
 
               <Button asChild variant="outline" className="w-full">
                 <Link href={`/device-specs/pcs/${m.id}`}>
