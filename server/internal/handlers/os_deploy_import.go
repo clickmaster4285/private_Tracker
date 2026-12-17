@@ -80,8 +80,8 @@ func (h *OSDeployHandler) importOne(ctx context.Context, r pcImportRow, s osDepl
 		return false, errors.New("MAC address missing or not 12 hex digits (e.g. 38-A7-46-93-3D-F3)")
 	}
 	hn := strings.ToUpper(strings.TrimSpace(r.Hostname))
-	if hn != "" && (!hostnameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
-		return false, errors.New("computer name: up to 15 letters, digits or - (" + hn + ")")
+	if hn != "" && (!computerNameRe.MatchString(hn) || strings.HasSuffix(hn, "-")) {
+		return false, errors.New("computer name: letters, digits or - (" + hn + ")")
 	}
 	key := strings.ToUpper(strings.TrimSpace(r.ProductKey))
 	if key != "" {
