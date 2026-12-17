@@ -708,7 +708,7 @@ function PcDetailsSheet({ machine, others, onClose, onSaved }: {
                 <div className="space-y-3 py-2">
                   <div className="space-y-1.5">
                     <Label htmlFor="pc-name">Computer name</Label>
-                    <Input id="pc-name" value={name} maxLength={15}
+                    <Input id="pc-name" value={name} maxLength={63}
                       onChange={(e) => setName(e.target.value.toUpperCase())} placeholder="e.g. CAU-OFFICE-07" />
                   </div>
                   <div className="space-y-1.5">
