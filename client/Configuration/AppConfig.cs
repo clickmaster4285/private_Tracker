@@ -239,6 +239,9 @@ public class AppConfig
     /// <summary>Max share of time ScreenGuard computes (rest = idle) — keeps CPU for live stream + apps.</summary>
     public double ScreenGuardMaxCpuDuty { get; init; } = 0.5;
     public int ScreenGuardOpenCvThreads { get; init; } = 1;
+    /// <summary>Keep ScreenGuard detecting (24/7) while the face lock / Face Gate is on screen, instead
+    /// of pausing for it. The CPU-duty budget still protects the face check. <c>ALPHA_SCREENGUARD_DURING_FACELOCK</c>.</summary>
+    public bool ScreenGuardDuringFaceLock { get; init; } = true;
     /// <summary>On a capture alert lock the screen with a warning; only an admin can unlock (web).</summary>
     public bool ScreenGuardLockOnAlert { get; init; } = true;
     /// <summary>
@@ -418,6 +421,7 @@ public class AppConfig
             ScreenGuardMotionThreshold = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MOTION_THRESHOLD"), 0), 0, 255),
             ScreenGuardIdleCaptureSec = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_IDLE_CAPTURE_SEC"), 5.0), 0.5, 600),
             ScreenGuardMaxCpuDuty = Math.Clamp(ParseDouble(GetEnv("ALPHA_SCREENGUARD_MAX_CPU_DUTY"), 0.5), 0.1, 1.0),
+            ScreenGuardDuringFaceLock = GetEnv("ALPHA_SCREENGUARD_DURING_FACELOCK") is not ("0" or "false" or "False"),
             ScreenGuardLockOnAlert = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ALERT") is not ("0" or "false" or "False"),
             ScreenGuardLockOnAnyPhone = GetEnv("ALPHA_SCREENGUARD_LOCK_ON_ANY_PHONE") is not ("0" or "false" or "False"),
             ScreenGuardMergedPhone = GetEnv("ALPHA_SCREENGUARD_MERGED_PHONE") is not ("0" or "false" or "False"),

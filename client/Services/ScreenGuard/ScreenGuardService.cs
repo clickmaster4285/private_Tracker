@@ -248,7 +248,10 @@ public sealed class ScreenGuardService : BackgroundService
         if (CheckCameraBlocked(bgr, yielding))
             return 500;
 
-        if (yielding && _warmedUp)
+        // ScreenGuard runs 24/7: it keeps detecting phones / people through the face lock and the
+        // Face Gate too, with no pause. The 50% CPU-duty budget below still protects the face check
+        // on weak PCs. ALPHA_SCREENGUARD_DURING_FACELOCK=false restores the old "wait for the lock".
+        if (yielding && _warmedUp && !_config.ScreenGuardDuringFaceLock)
         {
             _liveStatus = "SCREENGUARD: loaded — waiting for the face lock to finish";
             return 2000;
