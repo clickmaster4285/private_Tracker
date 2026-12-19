@@ -1,0 +1,30 @@
+// Plain-language labels for GET /user-logs event types (User Logs + PC Journey).
+
+/** Plain words for the event types the PCs send. Anything not listed is shown title-cased. */
+export const TYPE_LABELS: Record<string, string> = {
+  power_on: 'PC switched on',
+  power_off: 'PC switched off',
+  resume: 'PC woke from sleep',
+  os_login: 'Signed in to Windows',
+  os_logout: 'Signed out of Windows',
+  screen_lock: 'Screen locked',
+  screen_unlock: 'Screen unlocked',
+  tracker_login: 'Tracker signed in',
+  login: 'Tracker signed in',
+  ui_hidden: 'Tracker window hidden',
+  idle_start: 'Went idle (no keyboard or mouse)',
+  idle_end: 'Back from idle',
+  old_data_dropped: 'Old events dropped on the PC',
+  app_opened: 'Opened a program',
+  web_page: 'Opened a web page',
+  download: 'Downloaded a file',
+  folder: 'Opened a folder',
+  file: 'Opened a file',
+  file_manager_tab: 'Opened a folder',
+  face_verified: 'Face check passed',
+  face_failed: 'Face check failed',
+  guard_lock_capture: 'PC locked: phone / screen capture seen',
+  guard_lock_camera_blocked: 'PC locked: camera blocked',
+  guard_lock_unknown_person: 'PC locked: unknown person',
+  guard_lock_multiple_faces: 'PC locked: more than one face',
+};

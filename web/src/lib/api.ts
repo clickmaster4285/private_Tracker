@@ -399,6 +399,45 @@ export const twoFactorApi = {
     request<{ recoveryCodes: string[] }>('/auth/2fa/recovery-codes', { method: 'POST', body: { password, code } }),
 };
 
+/** Reports -> Audit Log: admin actions + sign-ins (server migration 132). */
+export interface AuditRow {
+  source: 'action' | 'login';
+  id: number;
+  createdAt: string;
+  userId: string;
+  actorName: string;
+  email: string;
+  ipAddress: string;
+  userAgent: string;
+  category: string;
+  action: string;
+  method: string;
+  route: string;
+  path: string;
+  target: string;
+  status: number;
+  result: 'success' | 'failure' | string;
+  detail: string;
+}
+
+export interface AuditLogParams {
+  page?: number;
+  perPage?: number;
+  from?: string;
+  to?: string;
+  category?: string;
+  action?: string;
+  result?: string;
+  search?: string;
+}
+
+export const auditLogApi = {
+  list: (params: AuditLogParams) =>
+    request<LoginSecurityPage<AuditRow> & { categories: string[] }>('/audit-log', { params: params as Record<string, string | number | undefined> }),
+  exportCsv: (params: AuditLogParams) =>
+    request<Response>('/audit-log/export', { params: params as Record<string, string | number | undefined>, raw: true }),
+};
+
 /** Settings -> Login Security. */
 export const loginSecurityApi = {
   get: () => request<LoginSecurityResponse>('/auth/security'),
@@ -794,10 +833,8 @@ export const machinesApi = {
     request<BulkAssignResult>('/machines/bulk-assign', { method: 'POST', body: { pairs } }),
   remove: (machineId: string) =>
     request<void>('/machines/' + machineId, { method: 'DELETE' }),
-  /** Silence the tamper siren on ONE PC (reaches it only while it can talk to the server). */
   stopSiren: (machineId: string) =>
     request<{ status: string }>('/machines/' + machineId + '/stop-siren', { method: 'POST' }),
-  /** Silence the tamper siren on every reachable PC at once. */
   stopSirenAll: () =>
     request<{ status: string; count: number }>('/machines/stop-siren-all', { method: 'POST' }),
   eventsTicket: () => request<{ ticket: string }>('/machines/events-ticket'),
@@ -862,7 +899,7 @@ export const machinesApi = {
 };
 
 /** What a User Logs row is about. */
-export type UserLogKind = 'session' | 'app' | 'web' | 'file' | 'alert' | 'face';
+export type UserLogKind = 'session' | 'app' | 'web' | 'file' | 'alert' | 'face' | 'lock';
 
 /** One event of one employee (GET /user-logs). */
 export interface UserLogEntry {
@@ -879,12 +916,26 @@ export interface UserLogEntry {
   /** Alerts only: critical | high | medium | low. */
   severity: string;
   machineId: string;
+  /** Employee code the event was recorded for (e.g. CIIS-0017). */
+  employeeId: string;
+}
+
+/** One PC of the PC Journey picker; all ids the PC is known under (console + tracker). */
+export interface UserLogPC {
+  hostname: string;
+  machineIds: string[];
+  ip: string;
+  room: string;
+  seat: string;
+  lastSeenAt: string | null;
 }
 
 export const userLogsApi = {
   /** Everything one employee did, newest first. Paged by cursor ('' = no more rows). */
-  list: (params: { employeeId: string; from?: string; to?: string; kinds?: string; q?: string; cursor?: string; limit?: number }) =>
+  list: (params: { employeeId?: string; machineIds?: string; from?: string; to?: string; kinds?: string; q?: string; cursor?: string; limit?: number }) =>
     request<{ data: UserLogEntry[]; nextCursor: string; kinds: UserLogKind[] }>('/user-logs', { params }),
+  /** PCs for the PC Journey picker. */
+  pcs: () => request<{ data: UserLogPC[] }>('/user-logs/pcs'),
 };
 
 /** Answer of machinesApi.issueGateOtp. */

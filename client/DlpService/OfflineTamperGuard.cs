@@ -47,10 +47,7 @@ public sealed class OfflineTamperGuard : BackgroundService
     /// <summary>True while an admin "Stop siren" command is still holding the siren quiet.</summary>
     internal static bool SirenSnoozed => DateTimeOffset.UtcNow < _snoozeUntil;
 
-    /// <summary>
-    /// Admin "Stop siren" (web): stop any siren sounding now and keep it quiet for a short window so
-    /// it cannot immediately re-sound from the same condition.
-    /// </summary>
+    /// <summary>Admin "Stop siren" (web): stop any siren now and keep it quiet briefly.</summary>
     internal static void StopAndSnooze(int minutes = 10)
     {
         _snoozeUntil = DateTimeOffset.UtcNow.AddMinutes(Math.Clamp(minutes, 1, 240));

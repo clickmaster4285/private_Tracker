@@ -40,50 +40,51 @@ const (
 )
 
 // userLogKinds: the order is the order the web shows the filter chips in.
-var userLogKinds = []string{"session", "app", "web", "file", "alert", "face"}
+var userLogKinds = []string{"session", "app", "web", "file", "alert", "face", "lock"}
 
 // userLogBranchSQL: one SELECT per kind, same 9 columns. Placeholders:
 //
 //	$1 employee id   $2 from (inclusive, NULL = no limit)   $3 to (exclusive, NULL = no limit)
 //	$4 cursor time (NULL = first page)   $5 cursor kind   $6 cursor id
 //	$7 search pattern for ILIKE (NULL = no search)   $8 rows per branch
+//	$9 machine ids (NULL = any PC); $1 may be NULL when $9 is set
 //
 // %[1]s = time column. The cursor test and the LIMIT sit inside the branch so its index is used.
 var userLogBranchSQL = map[string]string{
 	"session": `SELECT 'session'::text AS kind, s.id::text AS id, s.event_at AS at, NULL::timestamptz AS ended_at,
-			s.event_type AS type, ''::text AS title, s.os_username AS detail, ''::text AS severity, s.machine_id AS machine_id
+			s.event_type AS type, ''::text AS title, s.os_username AS detail, ''::text AS severity, s.machine_id AS machine_id, s.employee_id::text AS employee_id
 		FROM session_events s
-		WHERE s.employee_id = $1 AND s.deleted_at IS NULL
+		WHERE ($1::text IS NULL OR s.employee_id = $1) AND ($9::text[] IS NULL OR s.machine_id::text = ANY($9::text[])) AND s.deleted_at IS NULL
 		  AND ($7::text IS NULL OR s.event_type ILIKE $7 OR s.os_username ILIKE $7)` + userLogWindowSQL("s.event_at", "session", "s.id::text"),
 
 	"app": `SELECT 'app'::text AS kind, a.id::text AS id, a.started_at AS at, a.ended_at AS ended_at,
 			'app_opened'::text AS type, COALESCE(NULLIF(a.app_display_name, ''), a.process_name) AS title,
-			COALESCE(a.context_label, '') AS detail, ''::text AS severity, a.machine_id AS machine_id
+			COALESCE(a.context_label, '') AS detail, ''::text AS severity, a.machine_id AS machine_id, a.employee_id::text AS employee_id
 		FROM app_sessions a
-		WHERE a.employee_id = $1 AND a.deleted_at IS NULL
+		WHERE ($1::text IS NULL OR a.employee_id = $1) AND ($9::text[] IS NULL OR a.machine_id::text = ANY($9::text[])) AND a.deleted_at IS NULL
 		  AND ($7::text IS NULL OR a.app_display_name ILIKE $7 OR a.process_name ILIKE $7 OR COALESCE(a.context_label, '') ILIKE $7)` +
 		userLogWindowSQL("a.started_at", "app", "a.id::text"),
 
 	"web": `SELECT 'web'::text AS kind, i.id::text AS id, i.opened_at AS at, i.closed_at AS ended_at,
 			CASE WHEN i.item_type = 'browser_download' THEN 'download' ELSE 'web_page' END AS type,
-			i.title AS title, COALESCE(NULLIF(i.url, ''), i.domain) AS detail, ''::text AS severity, i.machine_id AS machine_id
+			i.title AS title, COALESCE(NULLIF(i.url, ''), i.domain) AS detail, ''::text AS severity, i.machine_id AS machine_id, i.employee_id::text AS employee_id
 		FROM app_items i
-		WHERE i.employee_id = $1 AND i.deleted_at IS NULL AND i.item_type IN ('browser_tab', 'browser_download')
+		WHERE ($1::text IS NULL OR i.employee_id = $1) AND ($9::text[] IS NULL OR i.machine_id::text = ANY($9::text[])) AND i.deleted_at IS NULL AND i.item_type IN ('browser_tab', 'browser_download')
 		  AND ($7::text IS NULL OR i.title ILIKE $7 OR i.url ILIKE $7 OR i.domain ILIKE $7)` +
 		userLogWindowSQL("i.opened_at", "web", "i.id::text"),
 
 	"file": `SELECT 'file'::text AS kind, i.id::text AS id, i.opened_at AS at, i.closed_at AS ended_at,
 			CASE WHEN i.action <> '' THEN i.item_type || '_' || i.action ELSE i.item_type END AS type,
-			i.title AS title, COALESCE(NULLIF(i.current_path, ''), i.identifier) AS detail, ''::text AS severity, i.machine_id AS machine_id
+			i.title AS title, COALESCE(NULLIF(i.current_path, ''), i.identifier) AS detail, ''::text AS severity, i.machine_id AS machine_id, i.employee_id::text AS employee_id
 		FROM app_items i
-		WHERE i.employee_id = $1 AND i.deleted_at IS NULL AND i.item_type IN ('folder', 'file', 'file_manager_tab')
+		WHERE ($1::text IS NULL OR i.employee_id = $1) AND ($9::text[] IS NULL OR i.machine_id::text = ANY($9::text[])) AND i.deleted_at IS NULL AND i.item_type IN ('folder', 'file', 'file_manager_tab')
 		  AND ($7::text IS NULL OR i.title ILIKE $7 OR i.current_path ILIKE $7 OR i.identifier ILIKE $7)` +
 		userLogWindowSQL("i.opened_at", "file", "i.id::text"),
 
 	"alert": `SELECT 'alert'::text AS kind, d.id::text AS id, d.occurred_at AS at, NULL::timestamptz AS ended_at,
-			d.type AS type, ''::text AS title, d.notes AS detail, d.severity AS severity, d.machine_id AS machine_id
+			d.type AS type, ''::text AS title, d.notes AS detail, d.severity AS severity, d.machine_id AS machine_id, d.employee_id::text AS employee_id
 		FROM dlp_alerts d
-		WHERE d.employee_id = $1
+		WHERE ($1::text IS NULL OR d.employee_id = $1) AND ($9::text[] IS NULL OR d.machine_id::text = ANY($9::text[]))
 		  AND ($7::text IS NULL OR d.type ILIKE $7 OR d.notes ILIKE $7)` +
 		userLogWindowSQL("d.occurred_at", "alert", "d.id::text"),
 
@@ -91,11 +92,20 @@ var userLogBranchSQL = map[string]string{
 			'face_' || f.result AS type, ''::text AS title,
 			concat_ws(' · ', NULLIF(f.trigger, ''), NULLIF(f.detail, ''),
 				CASE WHEN f.score IS NOT NULL THEN 'score ' || to_char(f.score::numeric, 'FM0.00') END) AS detail,
-			''::text AS severity, f.machine_id AS machine_id
+			''::text AS severity, f.machine_id AS machine_id, f.employee_id::text AS employee_id
 		FROM face_verify_events f
-		WHERE f.employee_id = $1
+		WHERE ($1::text IS NULL OR f.employee_id = $1) AND ($9::text[] IS NULL OR f.machine_id::text = ANY($9::text[]))
 		  AND ($7::text IS NULL OR f.result ILIKE $7 OR f.trigger ILIKE $7 OR f.detail ILIKE $7)` +
 		userLogWindowSQL("f.client_created_at", "face", "f.id::text"),
+	"lock": `SELECT 'lock'::text AS kind, l.id::text AS id, l.locked_at AS at, l.unlocked_at AS ended_at,
+			'guard_lock_' || COALESCE(NULLIF(l.reason, ''), 'capture') AS type, ''::text AS title,
+			concat_ws(' · ', CASE WHEN l.unlocked_at IS NOT NULL THEN 'unlocked' || COALESCE(' by ' || NULLIF(l.unlocked_by, ''), '') END,
+				NULLIF(l.unlock_note, '')) AS detail,
+			''::text AS severity, l.machine_id AS machine_id, l.employee_id::text AS employee_id
+		FROM screen_guard_locks l
+		WHERE ($1::text IS NULL OR l.employee_id = $1) AND ($9::text[] IS NULL OR l.machine_id::text = ANY($9::text[]))
+		  AND ($7::text IS NULL OR l.reason ILIKE $7 OR COALESCE(l.unlock_note, '') ILIKE $7)` +
+		userLogWindowSQL("l.locked_at", "lock", "l.id::text"),
 }
 
 // userLogWindowSQL: date range + "older than the cursor" + newest first + per-branch limit.
@@ -116,7 +126,7 @@ func buildUserLogSQL(kinds []string) string {
 	for _, k := range kinds {
 		parts = append(parts, "("+userLogBranchSQL[k]+")")
 	}
-	return "SELECT kind, id, at, ended_at, type, title, detail, severity, machine_id FROM (\n" +
+	return "SELECT kind, id, at, ended_at, type, title, detail, severity, machine_id, employee_id FROM (\n" +
 		strings.Join(parts, "\nUNION ALL\n") +
 		"\n) u ORDER BY at DESC, kind DESC, id DESC LIMIT $8"
 }
@@ -216,15 +226,16 @@ func userLogSearchPattern(q string) *string {
 }
 
 type userLogEntry struct {
-	Kind      string     `json:"kind"`
-	ID        string     `json:"id"`
-	At        time.Time  `json:"at"`
-	EndedAt   *time.Time `json:"endedAt"`
-	Type      string     `json:"type"`
-	Title     string     `json:"title"`
-	Detail    string     `json:"detail"`
-	Severity  string     `json:"severity"`
-	MachineID string     `json:"machineId"`
+	Kind       string     `json:"kind"`
+	ID         string     `json:"id"`
+	At         time.Time  `json:"at"`
+	EndedAt    *time.Time `json:"endedAt"`
+	Type       string     `json:"type"`
+	Title      string     `json:"title"`
+	Detail     string     `json:"detail"`
+	Severity   string     `json:"severity"`
+	MachineID  string     `json:"machineId"`
+	EmployeeID string     `json:"employeeId"`
 }
 
 // UserLogHandler serves GET /user-logs.
@@ -253,8 +264,19 @@ func (h *UserLogHandler) List(c echo.Context) error {
 	}
 
 	emp := strings.TrimSpace(c.QueryParam("employeeId"))
-	if emp == "" || len(emp) > 50 {
-		return apiErr(c, http.StatusBadRequest, "employeeId is required")
+	if len(emp) > 50 {
+		return apiErr(c, http.StatusBadRequest, "employeeId is too long")
+	}
+	machines, err := parseUserLogMachines(c.QueryParam("machineIds"))
+	if err != nil {
+		return apiErr(c, http.StatusBadRequest, err.Error())
+	}
+	if emp == "" && machines == nil {
+		return apiErr(c, http.StatusBadRequest, "employeeId or machineIds is required")
+	}
+	var empArg *string
+	if emp != "" {
+		empArg = &emp
 	}
 	kinds, err := parseUserLogKinds(c.QueryParam("kinds"))
 	if err != nil {
@@ -282,7 +304,7 @@ func (h *UserLogHandler) List(c echo.Context) error {
 	}
 
 	var (
-		curAt         *time.Time
+		curAt          *time.Time
 		curKind, curID string
 	)
 	if cur != nil {
@@ -290,7 +312,7 @@ func (h *UserLogHandler) List(c echo.Context) error {
 	}
 	// One row more than the page: its presence means there is a next page.
 	rows, err := h.pool.Query(ctx, buildUserLogSQL(kinds),
-		emp, from, to, curAt, curKind, curID, userLogSearchPattern(c.QueryParam("q")), limit+1)
+		empArg, from, to, curAt, curKind, curID, userLogSearchPattern(c.QueryParam("q")), limit+1, machines)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to load the logs")
 	}
@@ -298,7 +320,7 @@ func (h *UserLogHandler) List(c echo.Context) error {
 	list := make([]userLogEntry, 0, limit+1)
 	for rows.Next() {
 		var e userLogEntry
-		if err := rows.Scan(&e.Kind, &e.ID, &e.At, &e.EndedAt, &e.Type, &e.Title, &e.Detail, &e.Severity, &e.MachineID); err != nil {
+		if err := rows.Scan(&e.Kind, &e.ID, &e.At, &e.EndedAt, &e.Type, &e.Title, &e.Detail, &e.Severity, &e.MachineID, &e.EmployeeID); err != nil {
 			return apiErr(c, http.StatusInternalServerError, "Failed to load the logs")
 		}
 		list = append(list, e)
@@ -314,4 +336,100 @@ func (h *UserLogHandler) List(c echo.Context) error {
 		next = encodeUserLogCursor(userLogCursor{At: last.At, Kind: last.Kind, ID: last.ID})
 	}
 	return c.JSON(http.StatusOK, map[string]any{"data": list, "nextCursor": next, "kinds": userLogKinds})
+}
+
+// parseUserLogMachines: "id1,id2" → the ids (max 20); empty → nil (any PC).
+func parseUserLogMachines(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	out := []string{}
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if len(p) > 80 {
+			return nil, fmt.Errorf("machine id too long")
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if len(out) > 20 {
+		return nil, fmt.Errorf("at most 20 machine ids")
+	}
+	return out, nil
+}
+
+// userLogPC is one PC of the PC Journey picker. A PC can appear under two ids: the
+// console's machines row ("win-…", used by alerts) and the tracker's hardware id (used by
+// sessions, apps, web, files, face checks, locks). They are joined by hostname.
+type userLogPC struct {
+	Hostname   string     `json:"hostname"`
+	MachineIDs []string   `json:"machineIds"`
+	IP         string     `json:"ip"`
+	Room       string     `json:"room"`
+	Seat       string     `json:"seat"`
+	LastSeenAt *time.Time `json:"lastSeenAt"`
+}
+
+// PCs handles GET /api/v1/user-logs/pcs — every PC that has a console record or has
+// sent tracker data, with all its ids.
+func (h *UserLogHandler) PCs(c echo.Context) error {
+	ctx := c.Request().Context()
+	userID, _ := c.Get("user_id").(string)
+	if userID == "" {
+		return apiErr(c, http.StatusUnauthorized, "Authentication required")
+	}
+	_, _, ok, err := h.access.Check(ctx, userID, UserLogsPermission)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Access check failed")
+	}
+	if !ok {
+		return apiErr(c, http.StatusForbidden, "You do not have access to Logs")
+	}
+
+	rows, err := h.pool.Query(ctx, `
+		WITH hw AS (
+			SELECT DISTINCT ON (machine_id) machine_id, hostname
+			FROM device_hardware_info
+			WHERE deleted_at IS NULL AND machine_id <> '' AND hostname <> ''
+			ORDER BY machine_id, collected_at DESC NULLS LAST
+		), names AS (
+			SELECT LOWER(hostname) AS k FROM machines WHERE hostname <> ''
+			UNION SELECT LOWER(hostname) FROM hw
+		)
+		SELECT
+			COALESCE((SELECT m.hostname FROM machines m WHERE LOWER(m.hostname) = n.k ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1),
+			         (SELECT hw.hostname FROM hw WHERE LOWER(hw.hostname) = n.k LIMIT 1)) AS hostname,
+			ARRAY(SELECT m.machine_id FROM machines m WHERE LOWER(m.hostname) = n.k
+			      UNION SELECT hw.machine_id FROM hw WHERE LOWER(hw.hostname) = n.k) AS ids,
+			COALESCE((SELECT m.ip_addresses FROM machines m WHERE LOWER(m.hostname) = n.k ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1), '') AS ip,
+			COALESCE((SELECT m.room FROM machines m WHERE LOWER(m.hostname) = n.k ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1), '') AS room,
+			COALESCE((SELECT m.seat FROM machines m WHERE LOWER(m.hostname) = n.k ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1), '') AS seat,
+			(SELECT MAX(m.last_seen_at) FROM machines m WHERE LOWER(m.hostname) = n.k) AS last_seen_at
+		FROM names n
+		ORDER BY 1`)
+	if err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
+	}
+	defer rows.Close()
+	out := []userLogPC{}
+	for rows.Next() {
+		var p userLogPC
+		if err := rows.Scan(&p.Hostname, &p.MachineIDs, &p.IP, &p.Room, &p.Seat, &p.LastSeenAt); err != nil {
+			return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
+		}
+		if len(p.MachineIDs) > 20 {
+			p.MachineIDs = p.MachineIDs[:20]
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return apiErr(c, http.StatusInternalServerError, "Failed to load PCs")
+	}
+	return c.JSON(http.StatusOK, map[string]any{"data": out})
 }

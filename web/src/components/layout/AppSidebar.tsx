@@ -343,6 +343,11 @@ const navSections: NavSection[] = [
             path: "/logs/comprehensive",
             module: "logs",
           },
+          {
+            label: "PC Journey",
+            path: "/logs/pc",
+            module: "logs",
+          },
         ],
       },
 

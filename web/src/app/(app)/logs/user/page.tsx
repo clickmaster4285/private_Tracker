@@ -18,6 +18,7 @@ import {
   ScrollText,
   Search,
   ShieldAlert,
+  Lock,
 } from 'lucide-react';
 import { userLogsApi, type UserLogEntry, type UserLogKind } from '@/lib/api';
 import { useUrlQueryState } from '@/hooks/use-url-query-state';
@@ -25,6 +26,8 @@ import { ALERT_TYPE_LABELS, titleize } from '@/lib/dlp-labels';
 import { formatDateTimeSeconds, formatDuration } from '@/lib/format';
 import EmployeeSelector from '@/components/EmployeeSelector';
 import { Input } from '@/components/ui/input';
+import { useLiveRefresh, LiveRefreshBar } from '@/components/logs/LiveRefresh';
+import { TYPE_LABELS } from '@/lib/user-log-labels';
 
 const PAGE_SIZE = 50;
 
@@ -35,33 +38,10 @@ const KINDS: { key: UserLogKind; label: string; icon: LucideIcon; tone: string }
   { key: 'file', label: 'Files & folders', icon: FolderOpen, tone: 'bg-amber-500/15 text-amber-700 dark:text-amber-300' },
   { key: 'alert', label: 'Alerts', icon: ShieldAlert, tone: 'bg-red-500/15 text-red-700 dark:text-red-300' },
   { key: 'face', label: 'Face checks', icon: ScanFace, tone: 'bg-slate-500/15 text-slate-700 dark:text-slate-300' },
+  { key: 'lock', label: 'Screen locks', icon: Lock, tone: 'bg-rose-500/15 text-rose-700 dark:text-rose-300' },
 ];
 const KIND_BY_KEY = Object.fromEntries(KINDS.map((k) => [k.key, k])) as Record<UserLogKind, (typeof KINDS)[number]>;
 
-/** Plain words for the event types the PCs send. Anything not listed is shown title-cased. */
-const TYPE_LABELS: Record<string, string> = {
-  power_on: 'PC switched on',
-  power_off: 'PC switched off',
-  resume: 'PC woke from sleep',
-  os_login: 'Signed in to Windows',
-  os_logout: 'Signed out of Windows',
-  screen_lock: 'Screen locked',
-  screen_unlock: 'Screen unlocked',
-  tracker_login: 'Tracker signed in',
-  login: 'Tracker signed in',
-  ui_hidden: 'Tracker window hidden',
-  idle_start: 'Went idle (no keyboard or mouse)',
-  idle_end: 'Back from idle',
-  old_data_dropped: 'Old events dropped on the PC',
-  app_opened: 'Opened a program',
-  web_page: 'Opened a web page',
-  download: 'Downloaded a file',
-  folder: 'Opened a folder',
-  file: 'Opened a file',
-  file_manager_tab: 'Opened a folder',
-  face_verified: 'Face check passed',
-  face_failed: 'Face check failed',
-};
 
 const SEVERITY_STYLE: Record<string, string> = {
   critical: 'bg-red-600 text-white',
@@ -122,6 +102,7 @@ function UserLogsInner() {
   }
 
   const range = useMemo(() => presetRange(filters.preset), [filters.preset]);
+  const { live, setLive, refetchInterval } = useLiveRefresh();
   const query = useInfiniteQuery({
     queryKey: ['user-logs', filters.employee, filters.kinds, filters.preset, filters.q],
     enabled: !!filters.employee,
@@ -136,6 +117,7 @@ function UserLogsInner() {
         limit: PAGE_SIZE,
       }),
     getNextPageParam: (last) => last.nextCursor || undefined,
+    refetchInterval,
   });
   const rows = useMemo(() => query.data?.pages.flatMap((p) => p.data ?? []) ?? [], [query.data]);
 
@@ -167,6 +149,7 @@ function UserLogsInner() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        <LiveRefreshBar live={live} setLive={setLive} updatedAt={query.dataUpdatedAt} fetching={query.isFetching && !query.isFetchingNextPage} onRefresh={() => query.refetch()} />
         <EmployeeSelector
           value={filters.employee}
           className="max-w-none sm:w-64"

@@ -40,6 +40,7 @@ import {
   type LogGraphicalResponse,
 } from '@/lib/api';
 import { formatSeconds } from '@/lib/format';
+import { useLiveRefresh, LiveRefreshBar } from '@/components/logs/LiveRefresh';
 
 type GraphicalExtra = {
   departmentId: string;
@@ -77,6 +78,7 @@ function GraphicalInner() {
     };
   }, [filter.preset, filter.dateFrom, filter.dateTo]);
 
+  const { live, setLive, refetchInterval } = useLiveRefresh();
   const chartQuery = useQuery({
     queryKey: ['logs-graphical', range.from, range.to, departmentId ?? null, employeeId ?? null],
     queryFn: () =>
@@ -88,7 +90,8 @@ function GraphicalInner() {
         topN: 8,
       }),
     placeholderData: keepPreviousData,
-    staleTime: 45_000,
+    staleTime: 10_000,
+    refetchInterval,
   });
 
   const departmentsQuery = useQuery({
@@ -154,6 +157,7 @@ function GraphicalInner() {
               onChange={(emp) => setExtra({ employeeId: emp?.employeeId ?? '' })}
             />
           </div>
+          <LiveRefreshBar live={live} setLive={setLive} updatedAt={chartQuery.dataUpdatedAt} fetching={chartQuery.isFetching} onRefresh={() => chartQuery.refetch()} />
           <ActivityFilters
             value={filter}
             onChange={setFilter}

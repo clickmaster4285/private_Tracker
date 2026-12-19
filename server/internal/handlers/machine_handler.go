@@ -701,8 +701,7 @@ func (h *MachineHandler) Uninstall(c echo.Context) error {
 
 // StopSiren handles POST /api/v1/machines/:id/stop-siren (company admin): queue a stop_siren
 // command for ONE PC and wake it. The PC's DLP service stops the local tamper siren and snoozes
-// it briefly. Reaches only a PC that can still talk to the server; a genuinely offline PC silences
-// its own siren the moment it reconnects.
+// it briefly. Reaches only a PC that can still talk to the server.
 func (h *MachineHandler) StopSiren(c echo.Context) error {
 	ctx := c.Request().Context()
 	userID, _ := c.Get("user_id").(string)

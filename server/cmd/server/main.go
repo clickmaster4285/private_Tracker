@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alpha-ai-tracker/server/internal/clientip"
 	"github.com/alpha-ai-tracker/server/internal/cache"
 	"github.com/alpha-ai-tracker/server/internal/cctvstream"
 	"github.com/alpha-ai-tracker/server/internal/config"
@@ -482,6 +483,15 @@ func main() {
 	e.HideBanner = true
 	e.HidePort = true
 
+	// Admin audit trail (migration 132): every console change / export lands in audit_log.
+	auditRepo := repository.NewAuditRepo(pool)
+	auditIPs, err := clientip.New(cfg.LoginSecurity.TrustedProxies)
+	if err != nil {
+		log.Printf("[audit] TRUSTED_PROXIES: %v (using direct peer addresses only)", err)
+		auditIPs, _ = clientip.New("")
+	}
+	e.Use(appMiddleware.AuditTrail(auditRepo, auditIPs))
+
 	router.Setup(e, cfg, authService, deviceRepo, userRepo, authHandler, userHandler, employeeHandler, departmentHandler, newSchemaHandler, monitoringHandler, rbacHandler, shiftHandler, timeAttendanceHandler, geofenceHandler, streamHandler, wsHandler, dashboardHandler, logInsightsHandler, logGraphicalHandler, dlpHandler, portHandler, releaseHandler, screenshotHandler, faceHandler, antivirusHandler, screenGuardHandler, cctvHandler, controlRoomHandler, cameraAttendanceHandler, runtimeSettingsHandler, webSessionHandler, loginSecurityHandler)
 	// CIIS sync status for the web Employees page (signed-in web users only).
 	e.GET("/api/v1/integration/ciis/status", jobs.StatusHandler(pool, ciisSync != nil), appMiddleware.JWTAuth(authService))
@@ -537,12 +547,19 @@ func main() {
 	// User Logs: everything one employee did (sign-ins, apps, web pages, files, alerts, face
 	// checks) merged into one newest-first list (RBAC "logs").
 	userLogHandler := handlers.NewUserLogHandler(pool, accessChecker)
-	e.Group("/api/v1/user-logs", appMiddleware.JWTAuth(authService)).GET("", userLogHandler.List)
+	userLogs := e.Group("/api/v1/user-logs", appMiddleware.JWTAuth(authService))
+	userLogs.GET("", userLogHandler.List)
+	userLogs.GET("/pcs", userLogHandler.PCs) // PC Journey picker
+	// Audit Log page: admin actions + sign-ins (RBAC "audit-log").
+	auditHandler := handlers.NewAuditHandler(auditRepo, accessChecker)
+	auditAdmin := e.Group("/api/v1/audit-log", appMiddleware.JWTAuth(authService))
+	auditAdmin.GET("", auditHandler.List)
+	auditAdmin.GET("/export", auditHandler.Export)
 	machinesAdmin := e.Group("/api/v1/machines", appMiddleware.JWTAuth(authService))
 	machinesAdmin.GET("", machineHandler.List)
 	machinesAdmin.DELETE("/:id", machineHandler.Delete)
-	machinesAdmin.POST("/bulk-assign", machineHandler.BulkAssign)   // many PC↔employee pairs at once (test setup)
-	machinesAdmin.POST("/stop-siren-all", machineHandler.StopSirenAll) // silence the tamper siren on every reachable PC
+	machinesAdmin.POST("/bulk-assign", machineHandler.BulkAssign)
+	machinesAdmin.POST("/stop-siren-all", machineHandler.StopSirenAll) // many PC↔employee pairs at once (test setup)
 	machinesAdmin.POST("/:id/assignments", machineHandler.Assign)
 	machinesAdmin.DELETE("/:id/assignments/:employeeId", machineHandler.Unassign)
 	machinesAdmin.GET("/events-ticket", machineHandler.EventsTicket)
@@ -553,8 +570,8 @@ func main() {
 	machinesAdmin.PUT("/:id/settings", machineHandler.SetSettings)
 	machinesAdmin.POST("/:id/admin-password", machineHandler.SetPassword)
 	machineHandler.SetAccessChecker(accessChecker)
-	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall)   // "Remove tracker" (company admin)
-	machinesAdmin.POST("/:id/stop-siren", machineHandler.StopSiren) // silence the tamper siren on one PC
+	machinesAdmin.POST("/:id/uninstall", machineHandler.Uninstall)
+	machinesAdmin.POST("/:id/stop-siren", machineHandler.StopSiren) // "Remove tracker" (company admin)
 	// "Remove / Re-add restrictions" for one employee on one PC (company admin; migration 103).
 	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
 	// One-time sign-in password for one employee on one PC (company admin; migration 122).

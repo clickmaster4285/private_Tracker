@@ -37,6 +37,7 @@ import {
 } from '@/lib/api';
 import { formatSeconds } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { useLiveRefresh, LiveRefreshBar } from '@/components/logs/LiveRefresh';
 
 type InsightsExtra = {
   departmentId: string;
@@ -74,6 +75,7 @@ function InsightsInner() {
     };
   }, [filter.preset, filter.dateFrom, filter.dateTo]);
 
+  const { live, setLive, refetchInterval } = useLiveRefresh();
   const insightsQuery = useQuery({
     queryKey: ['logs-insights', range.from, range.to, departmentId ?? null, employeeId ?? null],
     queryFn: () =>
@@ -85,7 +87,8 @@ function InsightsInner() {
         topN: 8,
       }),
     placeholderData: keepPreviousData,
-    staleTime: 45_000,
+    staleTime: 10_000,
+    refetchInterval,
   });
 
   const departmentsQuery = useQuery({
@@ -163,6 +166,7 @@ function InsightsInner() {
               onChange={(emp) => setExtra({ employeeId: emp?.employeeId ?? '' })}
             />
           </div>
+          <LiveRefreshBar live={live} setLive={setLive} updatedAt={insightsQuery.dataUpdatedAt} fetching={insightsQuery.isFetching} onRefresh={() => insightsQuery.refetch()} />
           <ActivityFilters
             value={filter}
             onChange={setFilter}

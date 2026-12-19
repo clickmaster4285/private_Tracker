@@ -22,6 +22,7 @@ const pageTitles: Record<string, string> = {
   "/logs/graphical": "Graphical Logs",
   "/logs/comprehensive": "Comprehensive Logs",
   "/logs/user": "User Logs",
+  "/logs/pc": "PC Journey",
   "/charts/productivity": "Productivity Chart",
   "/charts/activity": "Activity Chart",
   "/departments": "Departments",

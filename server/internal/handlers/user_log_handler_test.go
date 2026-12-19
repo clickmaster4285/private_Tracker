@@ -9,7 +9,7 @@ import (
 
 func TestParseUserLogKinds(t *testing.T) {
 	t.Parallel()
-	all := []string{"session", "app", "web", "file", "alert", "face"}
+	all := []string{"session", "app", "web", "file", "alert", "face", "lock"}
 	cases := []struct {
 		in      string
 		want    []string
@@ -49,6 +49,9 @@ func TestBuildUserLogSQL(t *testing.T) {
 	// Every branch pages by itself (its own cursor test + limit) and reads one employee only.
 	if n := strings.Count(all, "LIMIT $8"); n != len(userLogKinds)+1 {
 		t.Errorf("LIMIT $8 appears %d times, want %d (one per kind + the merge)", n, len(userLogKinds)+1)
+	}
+	if n := strings.Count(all, "= ANY($9::text[])"); n != len(userLogKinds) {
+		t.Errorf("PC filter appears %d times, want %d", n, len(userLogKinds))
 	}
 	if n := strings.Count(all, "employee_id = $1"); n != len(userLogKinds) {
 		t.Errorf("employee filter appears %d times, want %d", n, len(userLogKinds))
@@ -117,5 +120,17 @@ func TestUserLogSearchPattern(t *testing.T) {
 	}
 	if got := *userLogSearchPattern(strings.Repeat("x", 500)); len(got) != 102 {
 		t.Errorf("long search is cut to 100 characters, pattern length %d", len(got))
+	}
+}
+
+func TestParseUserLogMachines(t *testing.T) {
+	if ids, err := parseUserLogMachines(""); err != nil || ids != nil {
+		t.Errorf("empty: %v %v", ids, err)
+	}
+	if ids, err := parseUserLogMachines(" a , b ,,"); err != nil || len(ids) != 2 || ids[1] != "b" {
+		t.Errorf("list: %v %v", ids, err)
+	}
+	if _, err := parseUserLogMachines(strings.Repeat("x,", 21)); err == nil {
+		t.Error("more than 20 ids must fail")
 	}
 }

@@ -26,7 +26,6 @@ import { LiveBadge, OnlineBadge, errMsg } from '@/components/pcs/PcParts';
 import { RestrictionsChip } from '@/components/pcs/Restrictions';
 import { BulkAssignDialog } from '@/components/pcs/BulkAssignDialog';
 
-/** Header button: silence the offline tamper siren on every reachable PC at once. */
 function SilenceAllButton() {
   const m = useMutation({
     mutationFn: () => machinesApi.stopSirenAll(),
@@ -47,7 +46,6 @@ function SilenceAllButton() {
   );
 }
 
-/** Per-PC button: silence the tamper siren on one PC (reaches it only while it can talk to the server). */
 function StopSirenButton({ machineId }: { machineId: string }) {
   const mut = useMutation({
     mutationFn: () => machinesApi.stopSiren(machineId),
