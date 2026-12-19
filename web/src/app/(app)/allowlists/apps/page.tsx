@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { AppWindow, Check, Loader2, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { AlertTriangle, AppWindow, Check, Loader2, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -338,6 +338,20 @@ function AppAllowListInner() {
           <Plus className="w-4 h-4 mr-1" /> Allow app
         </Button>
       </div>
+
+      {settings.data?.lockdown && total === 0 && !listQuery.isLoading && (
+        <div className="bg-destructive/10 border border-destructive/30 rounded-xl p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+          <div className="text-sm">
+            <p className="font-semibold text-foreground">Lockdown is on with no allowed apps.</p>
+            <p className="text-muted-foreground mt-0.5">
+              Employee PCs can only run this product and the desktop shell — every other application is
+              blocked. Allow the apps your officers need (customs software, Office, browsers), or turn
+              Default-deny off under Web Allow Lists, before this reaches more PCs.
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center bg-card border border-border rounded-lg px-3 py-2 gap-2 min-w-[14rem] flex-1 max-w-sm">

@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Globe2, Loader2, Lock, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { AlertTriangle, Globe2, Loader2, Lock, Pencil, Plus, Search, Trash2 } from 'lucide-react';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -263,6 +263,20 @@ function WebAllowListsInner() {
           </span>
         </label>
       </div>
+
+      {settings.data?.lockdown && total === 0 && !listQuery.isLoading && (
+        <div className="bg-destructive/10 border border-destructive/30 rounded-xl p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+          <div className="text-sm">
+            <p className="font-semibold text-foreground">Default-deny is on with no allowed hosts.</p>
+            <p className="text-muted-foreground mt-0.5">
+              Every website is blocked on employee PCs and nothing is allowed through. Add the hosts your
+              officers need (the platform hosts above are allowed automatically), or turn Default-deny off, so
+              legitimate customs software keeps working.
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <div className="flex items-center bg-card border border-border rounded-lg px-3 py-2 gap-2 min-w-[14rem] flex-1 max-w-sm">

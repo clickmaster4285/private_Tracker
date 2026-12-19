@@ -11,7 +11,7 @@ import {
   Clock, Settings, ChevronLeft, ChevronDown, ChevronRight,
   ClipboardList, UserCheck, MapPin, /* Trophy (Productivity, hidden), */ FileBarChart, AlertTriangle,
   Eye, CalendarDays, Navigation, Route,
-  Monitor, ListChecks, Globe2, Cctv,
+  Monitor, ListChecks, Globe2, Cctv, Server,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { usePermissions } from "@/lib/permissions";
@@ -232,6 +232,19 @@ const navSections: NavSection[] = [
             path: "/device-specs/ports",
             module: "device-specs",
           },
+          // {
+          //   label: "Permissions",
+          //   path: "/device-specs/permissions",
+          //   module: "device-specs",
+          // },
+        ],
+      },
+
+      // IT operations / deployment tools — lifted out of Device Specs so they are not buried.
+      {
+        label: "Deployment",
+        icon: Server,
+        children: [
           {
             label: "OS Deployment",
             path: "/os-deployment",
@@ -247,11 +260,6 @@ const navSections: NavSection[] = [
             path: "/net-deploy",
             module: "os-deployment",
           },
-          // {
-          //   label: "Permissions",
-          //   path: "/device-specs/permissions",
-          //   module: "device-specs",
-          // },
         ],
       },
 
@@ -329,7 +337,7 @@ const navSections: NavSection[] = [
             module: "logs",
           },
           {
-            label: "User Insights",
+            label: "Log Insights",
             path: "/logs/insights",
             module: "logs",
           },
@@ -351,32 +359,26 @@ const navSections: NavSection[] = [
         ],
       },
 
-      {
-        label: "Charts",
-        icon: BarChart3,
-        children: [
-          {
-            label: "Productivity",
-            path: "/charts/productivity",
-            module: "charts",
-          },
-          {
-            label: "Activity",
-            path: "/charts/activity",
-            module: "charts",
-          },
-        ],
-      },
+      // Charts hidden: placeholder/mock charts with no live-data backend yet.
+      // {
+      //   label: "Charts",
+      //   icon: BarChart3,
+      //   children: [
+      //     { label: "Productivity", path: "/charts/productivity", module: "charts" },
+      //     { label: "Activity", path: "/charts/activity", module: "charts" },
+      //   ],
+      // },
 
       {
         label: "Reports & Analytics",
         icon: FileBarChart,
         children: [
-          {
-            label: "Reports",
-            path: "/reports",
-            module: "reports",
-          },
+          // Reports hidden: placeholder/mock report builder with no backend yet.
+          // {
+          //   label: "Reports",
+          //   path: "/reports",
+          //   module: "reports",
+          // },
           {
             label: "Audit Log",
             path: "/audit-log",

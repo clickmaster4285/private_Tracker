@@ -213,8 +213,12 @@ export default function RuleSetsPage() {
           <div>
             <h1 className="text-2xl font-semibold">Rule Sets</h1>
             <p className="text-sm text-muted-foreground">
-              Nothing is blocked by default. Build rule sets and attach them to employees or PCs. On a PC the
-              signed-in employee&apos;s set wins; if they have none, the PC&apos;s set applies.
+              Fleet-wide switches (Block USB, Block downloads, etc.) live under <b>Settings → Runtime
+              Policies</b> and apply to everyone. <b>Rule sets</b> are <i>additional</i>, targeted blocks on
+              top of those: build a set and attach it to specific employees or PCs. On a PC the signed-in
+              employee&apos;s set wins; if they have none, the PC&apos;s set applies. &quot;No rule sets&quot;
+              does not mean nothing is blocked — it means no <i>extra</i> per-employee/PC rules beyond Runtime
+              Policies.
             </p>
           </div>
         </div>
@@ -333,8 +337,8 @@ export default function RuleSetsPage() {
         ) : sets.length === 0 ? (
           <Card>
             <CardContent className="py-12 text-center text-sm text-muted-foreground">
-              No rule sets yet — every employee and PC runs with nothing blocked. Click <b>New rule set</b> to
-              create one.
+              No rule sets yet — employees and PCs still follow the fleet-wide Runtime Policies; they just have
+              no <i>extra</i> targeted rules. Click <b>New rule set</b> to add some.
             </CardContent>
           </Card>
         ) : (

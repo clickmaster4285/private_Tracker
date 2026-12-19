@@ -270,7 +270,7 @@ function FlashOverlay({ alert, onDismiss }: { alert: FeedAlert; onDismiss: () =>
   return (
     <>
       <div className="pointer-events-none fixed inset-0 z-[90] animate-alert-flash border-[6px] border-red-600" />
-      <div className="fixed left-1/2 top-3 z-[95] w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 rounded-xl bg-red-600 text-white shadow-2xl ring-4 ring-red-600/30 animate-alert-flash-banner">
+      <div className="fixed left-1/2 top-20 z-[95] w-[min(640px,calc(100vw-2rem))] -translate-x-1/2 rounded-xl bg-red-600 text-white shadow-2xl ring-4 ring-red-600/30 animate-alert-flash-banner">
         <div className="flex items-start gap-3 p-4">
           <AlertTriangle className="mt-0.5 h-6 w-6 shrink-0" />
           <div className="min-w-0 flex-1">
