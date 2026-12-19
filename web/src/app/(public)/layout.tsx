@@ -2,8 +2,9 @@ import Link from 'next/link';
 import { APP_SHORT_NAME } from '@/config';
 
 /**
- * Public route shell — no ProtectedRoute / RouteGuard.
- * Used for /releases so visitors can browse and download without login.
+ * Shared shell for the standalone (non-dashboard) pages.
+ * /releases is gated behind admin login via its own layout's ProtectedRoute;
+ * the fleet auto-updater does NOT use this page — it hits the public API directly.
  */
 export default function PublicLayout({ children }: { children: React.ReactNode }) {
   return (
