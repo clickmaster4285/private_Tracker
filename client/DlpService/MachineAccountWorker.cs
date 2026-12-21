@@ -727,6 +727,15 @@ public sealed class MachineAccountWorker : BackgroundService
     private long _lastPolicyVersion;
     private string _gateEmployeesKey = "";
     private Task? _gateModelsTask;
+    // Face-gate models confirmed against the server hash in this run: file → (size, write time).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long, DateTime)> _gateModelChecked =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static string Sha256OfFile(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs)).ToLowerInvariant();
+    }
 
     /// <summary>
     /// Face Gate data: faces of this PC's employees (every 2 min) and the face models
@@ -771,13 +780,42 @@ public sealed class MachineAccountWorker : BackgroundService
             foreach (var (pkg, file) in new[] { ("det_10g", "det_10g.onnx"), ("w600k_r50", "w600k_r50.onnx") })
             {
                 var path = Path.Combine(FaceGate.ModelsDir, file);
-                if (File.Exists(path) && new FileInfo(path).Length > 100_000) continue;
+                var url = $"{auth.ServerUrl}/api/v1/machines/self/face-models/packages/{pkg}";
                 try
                 {
-                    Directory.CreateDirectory(FaceGate.ModelsDir);
                     var client = _httpFactory.CreateClient("update-download");
-                    using var req = new HttpRequestMessage(HttpMethod.Get,
-                        $"{auth.ServerUrl}/api/v1/machines/self/face-models/packages/{pkg}");
+                    // A copy that is present is checked once per service run (and again whenever the
+                    // file changes) against the server's SHA-256. Before, any file over 100 KB was
+                    // trusted for good, so a broken download ("Protobuf parsing failed") stayed broken
+                    // and the gate showed "The camera stopped" for ever on that PC.
+                    if (File.Exists(path))
+                    {
+                        var fi = new FileInfo(path);
+                        var stamp = (fi.Length, fi.LastWriteTimeUtc);
+                        if (_gateModelChecked.TryGetValue(file, out var seen) && seen == stamp) continue;
+                        string? want = null;
+                        using (var head = new HttpRequestMessage(HttpMethod.Head, url))
+                        {
+                            head.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+                            using var hr = await client.SendAsync(head, HttpCompletionOption.ResponseHeadersRead, ct);
+                            if (hr.IsSuccessStatusCode && hr.Headers.TryGetValues("X-Content-SHA256", out var hv))
+                                want = hv.FirstOrDefault()?.Trim().ToLowerInvariant();
+                        }
+                        if (string.IsNullOrEmpty(want))
+                        {
+                            // Older API (no HEAD / no hash): keep the old size rule.
+                            if (fi.Length > 100_000) { _gateModelChecked[file] = stamp; continue; }
+                        }
+                        else
+                        {
+                            var have = await Task.Run(() => Sha256OfFile(path), ct);
+                            if (have == want) { _gateModelChecked[file] = stamp; continue; }
+                            _logger.LogWarning("Face Gate: face model {File} is damaged (hash mismatch) — downloading it again", file);
+                        }
+                    }
+
+                    Directory.CreateDirectory(FaceGate.ModelsDir);
+                    using var req = new HttpRequestMessage(HttpMethod.Get, url);
                     req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
                     using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
                     if (!resp.IsSuccessStatusCode)
@@ -785,11 +823,34 @@ public sealed class MachineAccountWorker : BackgroundService
                         _logger.LogWarning("Face Gate: model {Pkg} download failed ({Code})", pkg, (int)resp.StatusCode);
                         continue;
                     }
+                    var expected = resp.Headers.TryGetValues("X-Content-SHA256", out var ev)
+                        ? ev.FirstOrDefault()?.Trim().ToLowerInvariant() : null;
+                    var expectedLen = resp.Content.Headers.ContentLength;
                     var tmp = path + ".part";
                     await using (var fs = File.Create(tmp))
                         await resp.Content.CopyToAsync(fs, ct);
+                    // Never install a short or corrupted download: it would break the gate.
+                    var got = new FileInfo(tmp).Length;
+                    if (expectedLen is long len && got != len)
+                    {
+                        File.Delete(tmp);
+                        _logger.LogWarning("Face Gate: model {File} download incomplete ({Got}/{Len} bytes) — will retry", file, got, len);
+                        continue;
+                    }
+                    if (!string.IsNullOrEmpty(expected))
+                    {
+                        var have = await Task.Run(() => Sha256OfFile(tmp), ct);
+                        if (have != expected)
+                        {
+                            File.Delete(tmp);
+                            _logger.LogWarning("Face Gate: model {File} download damaged (hash mismatch) — will retry", file);
+                            continue;
+                        }
+                    }
                     File.Move(tmp, path, overwrite: true);
-                    _logger.LogInformation("Face Gate: downloaded face model {File}", file);
+                    var nfi = new FileInfo(path);
+                    _gateModelChecked[file] = (nfi.Length, nfi.LastWriteTimeUtc);
+                    _logger.LogInformation("Face Gate: downloaded face model {File} (verified)", file);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

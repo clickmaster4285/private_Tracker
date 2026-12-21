@@ -536,6 +536,9 @@ func main() {
 	machineSelf.POST("/diagnostics", machineHandler.UploadDiagnostics) // migration 122: collect_diagnostics report
 	machineSelf.POST("/alerts", machineHandler.SecurityAlert)          // camera off, phone at the screen, …
 	machineSelf.GET("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
+	// HEAD = same headers (X-Content-SHA256, size) without the body: the PC checks its cached
+	// face-gate model against the server's hash and re-downloads only a broken copy.
+	machineSelf.HEAD("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
 	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).
 	alertFeed := handlers.NewAlertFeedHandler(pool, accessChecker)
 	alertFeed.Start(sweepCtx)

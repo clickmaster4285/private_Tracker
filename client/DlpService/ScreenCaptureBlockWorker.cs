@@ -55,6 +55,8 @@ internal sealed class ScreenCaptureBlockWorker : BackgroundService
     private readonly PolicyStore _store;
     private readonly ILogger<ScreenCaptureBlockWorker> _logger;
     private ManagementEventWatcher? _watcher;
+    private DateTime _watcherRetryAt = DateTime.MinValue;
+    private bool _watcherFailLogged;
     private volatile bool _armed;
     private bool? _lastWant;
     private DateTime _nextPackageCheck = DateTime.MinValue;
@@ -79,6 +81,17 @@ internal sealed class ScreenCaptureBlockWorker : BackgroundService
         if (!OperatingSystem.IsWindows())
             return;
         _logger.LogInformation("ScreenCaptureBlockWorker running");
+        // Like every other DLP worker: the store must be open before the first audit write
+        // ("PolicyStore not initialized" right after a service start / update otherwise).
+        while (!ct.IsCancellationRequested)
+        {
+            try { await _store.InitializeAsync(ct); break; }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Screen capture block: waiting for the policy store");
+                try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { return; }
+            }
+        }
         var lastSweep = DateTime.MinValue;
         while (!ct.IsCancellationRequested)
         {
@@ -216,30 +229,71 @@ internal sealed class ScreenCaptureBlockWorker : BackgroundService
     private void StartWatcher()
     {
         if (_watcher != null) return;
-        try
+        // The loop runs every 500 ms. Before, a failing watch was retried — and logged as a
+        // warning — on every pass (~1,900 Application-log warnings per PC every 2 h). Now a
+        // failure is retried every 10 min and logged once; the 2 s sweep keeps blocking meanwhile.
+        if (DateTime.UtcNow < _watcherRetryAt) return;
+        // Win32_ProcessStartTrace (kernel trace) fails with "Invalid parameter" on many of these
+        // PCs; the WMI instance-creation event works everywhere (1 s polling inside WMI).
+        (string Query, bool Trace)[] queries =
+        [
+            ("SELECT * FROM Win32_ProcessStartTrace", true),
+            ("SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance ISA 'Win32_Process'", false),
+        ];
+        Exception? last = null;
+        foreach (var (query, trace) in queries)
         {
-            var w = new ManagementEventWatcher(new WqlEventQuery("SELECT ProcessID, ProcessName FROM Win32_ProcessStartTrace"));
-            w.EventArrived += (_, e) =>
+            ManagementEventWatcher? w = null;
+            try
             {
-                try
+                w = new ManagementEventWatcher(new WqlEventQuery(query));
+                w.EventArrived += (_, e) =>
                 {
-                    if (!_armed) return;
-                    var name = Path.GetFileNameWithoutExtension(e.NewEvent["ProcessName"]?.ToString() ?? "");
-                    if (!CaptureProcesses.Contains(name)) return;
-                    var pid = Convert.ToInt32(e.NewEvent["ProcessID"]);
-                    using var p = Process.GetProcessById(pid);
-                    Close(p);
-                }
-                catch { /* already gone */ }
-            };
-            w.Start();
-            _watcher = w;
-            _logger.LogInformation("Screen capture block: process-start watch on");
+                    try
+                    {
+                        if (!_armed) return;
+                        string rawName; int pid;
+                        if (trace)
+                        {
+                            rawName = e.NewEvent["ProcessName"]?.ToString() ?? "";
+                            pid = Convert.ToInt32(e.NewEvent["ProcessID"]);
+                        }
+                        else
+                        {
+                            if (e.NewEvent["TargetInstance"] is not ManagementBaseObject ti) return;
+                            rawName = ti["Name"]?.ToString() ?? "";
+                            pid = Convert.ToInt32(ti["ProcessId"]);
+                        }
+                        var name = Path.GetFileNameWithoutExtension(rawName);
+                        if (!CaptureProcesses.Contains(name)) return;
+                        using var p = Process.GetProcessById(pid);
+                        Close(p);
+                    }
+                    catch { /* already gone */ }
+                };
+                w.Start();
+                _watcher = w;
+                _watcherFailLogged = false;
+                _logger.LogInformation("Screen capture block: process-start watch on ({Kind})",
+                    trace ? "process trace" : "WMI instance events");
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                try { w?.Dispose(); } catch { /* ignore */ }
+            }
         }
-        catch (Exception ex)
+        _watcher = null;
+        _watcherRetryAt = DateTime.UtcNow + TimeSpan.FromMinutes(10);
+        if (!_watcherFailLogged)
         {
-            _logger.LogWarning(ex, "Screen capture block: process-start watch unavailable — 2 s sweep only");
-            _watcher = null;
+            _watcherFailLogged = true;
+            _logger.LogWarning(last, "Screen capture block: process-start watch unavailable — 2 s sweep only (retry every 10 min)");
+        }
+        else
+        {
+            _logger.LogDebug(last, "Screen capture block: process-start watch still unavailable");
         }
     }
 
