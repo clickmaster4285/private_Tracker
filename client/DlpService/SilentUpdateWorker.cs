@@ -612,7 +612,7 @@ public sealed class SilentUpdateWorker : BackgroundService
         sb.AppendLine("      & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 2>$null | Out-Null");
         sb.AppendLine("    }");
         sb.AppendLine("    & sc.exe start $serviceName 2>$null | Out-Null");
-        sb.AppendLine("    for ($i = 0; $i -lt 30; $i++) {");
+        sb.AppendLine("    for ($i = 0; $i -lt 90; $i++) {");
         sb.AppendLine("      $q = & sc.exe query $serviceName 2>$null | Out-String");
         sb.AppendLine("      if ($q -match 'RUNNING') { Write-UpdateLog 'Existing service RUNNING again after failed apply'; return }");
         sb.AppendLine("      Start-Sleep -Seconds 1");
@@ -661,14 +661,17 @@ public sealed class SilentUpdateWorker : BackgroundService
         sb.AppendLine("Write-UpdateLog 'Launching silent Inno (SYSTEM — no RunAs)'");
         sb.AppendLine("$exitCode = 1");
         sb.AppendLine("try {");
+        // Inno's own step log goes next to update.log (collect_diagnostics picks it up), so a
+        // slow or stuck install shows exactly which step it was on.
+        sb.AppendLine("  $innoLog = Join-Path $updatesDir 'inno-setup.log'");
         sb.AppendLine("  $setup = Start-Process -FilePath $installer `");
-        sb.AppendLine("    -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' `");
+        sb.AppendLine("    -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG=\"' + $innoLog + '\"') `");
         sb.AppendLine("    -PassThru");
-        // 15 min is far above a normal install (~1–3 min). A hung setup is ended and treated as
-        // failed, so the service is restored instead of the PC waiting forever.
+        // 8 min is far above a normal install (~2–4 min). A hung setup is ended and treated as
+        // failed, so the service is restored instead of the PC staying offline.
         sb.AppendLine("  if ($null -ne $setup) {");
-        sb.AppendLine("    if (-not $setup.WaitForExit(900000)) {");
-        sb.AppendLine("      Write-UpdateLog 'Installer still running after 15 min — ending it'");
+        sb.AppendLine("    if (-not $setup.WaitForExit(480000)) {");
+        sb.AppendLine("      Write-UpdateLog 'Installer still running after 8 min — ending it'");
         sb.AppendLine("      try { $setup.Kill() } catch {}");
         sb.AppendLine("      Get-Process | Where-Object { $_.Path -match '\\\\is-[0-9A-Za-z]+[.]tmp\\\\' } | Stop-Process -Force -ErrorAction SilentlyContinue");
         sb.AppendLine("      $exitCode = 124");

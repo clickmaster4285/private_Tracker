@@ -395,8 +395,13 @@ var
 begin
   Result := False;
   StateFile := ExpandConstant('{tmp}\alpha-dlp-svc-state.txt');
-  for Attempt := 1 to 15 do
+  // ~90 s: the first start after an upgrade is slow (new binaries scanned by Defender,
+  // .NET first-run, models loading). 15 s was too short and left silent updates waiting.
+  // Re-issue "sc start" every ~20 s in case the first start attempt was lost.
+  for Attempt := 1 to 60 do
   begin
+    if (Attempt mod 15) = 0 then
+      Exec('sc.exe', 'start {#WINDOWS_SERVICE_NAME}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     DeleteFile(StateFile);
     Exec('cmd.exe',
       '/C sc.exe query {#WINDOWS_SERVICE_NAME} | findstr /I "RUNNING" > "' + StateFile + '"',
@@ -437,11 +442,11 @@ begin
   ExePath := ExpandConstant('{app}\Service\{#WINDOWS_SERVICE_EXE_NAME}');
   if not FileExists(ExePath) then
   begin
-    MsgBox(
+    SuppressibleMsgBox(
       '{#MyAppName} setup cannot continue: the LocalSystem DLP service binary is missing.'#13#10#13#10 +
       'Expected:'#13#10 + ExePath + #13#10#13#10 +
       'Rebuild the Windows installer with the Service payload present.',
-      mbError, MB_OK);
+      mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -457,11 +462,11 @@ begin
     'create {#WINDOWS_SERVICE_NAME} binPath= "' + ExePath + '" start= auto DisplayName= "{#WINDOWS_SERVICE_DISPLAY_NAME}" obj= LocalSystem',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
   begin
-    MsgBox(
+    SuppressibleMsgBox(
       'Failed to register {#WINDOWS_SERVICE_NAME} as LocalSystem (sc create exit ' +
       IntToStr(ResultCode) + ').'#13#10 +
       'Setup will abort so this PC is not left without verified DLP.',
-      mbError, MB_OK);
+      mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -482,12 +487,12 @@ begin
      (not VerifyDlpServiceLocalSystem) or
      (not WaitForDlpServiceRunning) then
   begin
-    MsgBox(
+    SuppressibleMsgBox(
       '{#MyAppName} DLP service failed verified startup.'#13#10#13#10 +
       'ImagePath: ' + ImagePath + #13#10 +
       'Expected LocalSystem + RUNNING under {app}\Service.'#13#10#13#10 +
       'Reboot and re-run setup. Firewall/hosts deny artifacts were left in place.',
-      mbError, MB_OK);
+      mbError, MB_OK, IDOK);
     Exit;
   end;
 
@@ -588,12 +593,12 @@ begin
     ResultCode := -1;
   if ResultCode <> 0 then
   begin
-    MsgBox(
+    SuppressibleMsgBox(
       '{#MyAppName} can only be uninstalled by a Windows administrator.'#13#10#13#10 +
       'Sign in with an administrator account and uninstall again, or ask your administrator '#13#10 +
       'to remove it from the web: Device Specs → PCs → Remove tracker.'#13#10#13#10 +
       'This restriction applies only to {#MyAppName}.',
-      mbError, MB_OK);
+      mbError, MB_OK, IDOK);
     Result := False;
     Exit;
   end;
@@ -655,7 +660,75 @@ end;
 // Quiet-install Microsoft Visual C++ 2015-2022 (x64 + x86) from {app}\redist.
 // Exit 0 = ok, 1638 = newer/same already installed, 3010 = ok + reboot needed.
 // Writes {app}\redist\vc_redist_install.log so lab PCs can prove what ran.
-procedure InstallOneVcRedist(const ExeName: string; var LogText: string);
+function PsQuote(const S: string): string;
+var
+  T: string;
+begin
+  T := S;
+  StringChangeEx(T, '''', '''''', True);
+  Result := '''' + T + '''';
+end;
+
+// Run a program and wait at most TimeoutSec. A child that never returns (e.g. vc_redist
+// waiting on a busy Windows Installer, certutil stuck) is killed with exit 1460
+// (ERROR_TIMEOUT) instead of holding a silent auto-update open until the updater's
+// safety timer ends the whole setup. Optional OutFile receives stdout+stderr.
+function ExecWithTimeout(const Exe, Params, WorkDir: string; TimeoutSec: Integer;
+  const OutFile: string; var ResultCode: Integer): Boolean;
+var
+  Script: string;
+begin
+  Script := ExpandConstant('{tmp}\aat-exec-timeout.ps1');
+  SaveStringToFile(Script,
+    '$psi = New-Object System.Diagnostics.ProcessStartInfo' + #13#10 +
+    '$psi.FileName = ' + PsQuote(Exe) + #13#10 +
+    '$psi.Arguments = ' + PsQuote(Params) + #13#10 +
+    '$psi.WorkingDirectory = ' + PsQuote(WorkDir) + #13#10 +
+    '$psi.UseShellExecute = $false' + #13#10 +
+    '$psi.CreateNoWindow = $true' + #13#10 +
+    '$out = ' + PsQuote(OutFile) + #13#10 +
+    'if ($out) { $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true }' + #13#10 +
+    'try { $p = [System.Diagnostics.Process]::Start($psi) } catch { if ($out) { Set-Content -LiteralPath $out -Value $_.Exception.Message }; exit 2 }' + #13#10 +
+    'if ($out) { $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync() }' + #13#10 +
+    'if (-not $p.WaitForExit(' + IntToStr(TimeoutSec * 1000) + ')) {' + #13#10 +
+    '  try { $p.Kill() } catch {}' + #13#10 +
+    '  if ($out) { Set-Content -LiteralPath $out -Value ''TIMEOUT after ' + IntToStr(TimeoutSec) + ' s'' }' + #13#10 +
+    '  exit 1460' + #13#10 +
+    '}' + #13#10 +
+    'if ($out) { Set-Content -LiteralPath $out -Value ($o.Result + $e.Result) }' + #13#10 +
+    'exit $p.ExitCode' + #13#10,
+    False);
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DeleteFile(Script);
+end;
+
+// True when the VC++ 2015-2022 runtime for Arch ('x64'/'x86') is already installed at the
+// same or a newer build than the bundled redistributable — then the (slow, Windows
+// Installer-bound) redist run is skipped. Every upgrade of an existing tracker hits this.
+function VcRuntimeUpToDate(const Arch, ExePath: string): Boolean;
+var
+  Key: string;
+  Installed, Major, Bld: Cardinal;
+  MS, LS: Cardinal;
+  RootKey: Integer;
+begin
+  Result := False;
+  Key := 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\' + Arch;
+  if Arch = 'x64' then RootKey := HKLM64 else RootKey := HKLM32;
+  if not RegQueryDWordValue(RootKey, Key, 'Installed', Installed) or (Installed <> 1) then Exit;
+  if not RegQueryDWordValue(RootKey, Key, 'Major', Major) then Exit;
+  if not RegQueryDWordValue(RootKey, Key, 'Bld', Bld) then Exit;
+  if not GetVersionNumbers(ExePath, MS, LS) then
+  begin
+    Result := True; // runtime present, bundled version unreadable: do not reinstall
+    Exit;
+  end;
+  Result := (Major > (MS shr 16)) or ((Major = (MS shr 16)) and (Bld >= (LS shr 16)));
+end;
+
+procedure InstallOneVcRedist(const ExeName, Arch: string; var LogText: string);
 var
   ExePath: string;
   ResultCode: Integer;
@@ -667,11 +740,19 @@ begin
     LogText := LogText + ExeName + ': MISSING' + #13#10;
     Exit;
   end;
+  if VcRuntimeUpToDate(Arch, ExePath) then
+  begin
+    LogText := LogText + ExeName + ': already installed — skipped' + #13#10;
+    Exit;
+  end;
   // /install /quiet /norestart — official VS 2015-2022 redistributable switches.
-  Ok := Exec(ExePath, '/install /quiet /norestart', ExpandConstant('{app}\redist'),
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // At most 3 min: it can otherwise wait forever on a busy Windows Installer.
+  Ok := ExecWithTimeout(ExePath, '/install /quiet /norestart', ExpandConstant('{app}\redist'),
+    180, '', ResultCode);
   if not Ok then
     LogText := LogText + ExeName + ': Exec failed (GetLastError path)' + #13#10
+  else if ResultCode = 1460 then
+    LogText := LogText + ExeName + ': TIMEOUT after 180 s — skipped' + #13#10
   else if (ResultCode = 0) or (ResultCode = 1638) or (ResultCode = 3010) then
     LogText := LogText + ExeName + ': OK exit=' + IntToStr(ResultCode) + #13#10
   else
@@ -687,9 +768,9 @@ begin
   ForceDirectories(ExpandConstant('{app}\redist'));
   LogText := 'VC++ redistributable install ' + GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10;
   WizardForm.StatusLabel.Caption := 'Installing Visual C++ runtime (x64)…';
-  InstallOneVcRedist('vc_redist.x64.exe', LogText);
+  InstallOneVcRedist('vc_redist.x64.exe', 'x64', LogText);
   WizardForm.StatusLabel.Caption := 'Installing Visual C++ runtime (x86)…';
-  InstallOneVcRedist('vc_redist.x86.exe', LogText);
+  InstallOneVcRedist('vc_redist.x86.exe', 'x86', LogText);
   LogPath := ExpandConstant('{app}\redist\vc_redist_install.log');
   SaveStringToFile(LogPath, LogText, False);
 end;
@@ -722,10 +803,9 @@ begin
   CertUtil := ExpandConstant('{sys}\certutil.exe');
   DeleteFile(LogPath);
 
-  // cmd /S /C "<whole line>" — /S strips only the outer quotes; output goes to the log.
-  Ok := Exec(ExpandConstant('{cmd}'),
-    '/S /C ""' + CertUtil + '" -f -addstore Root "' + CaPath + '" > "' + LogPath + '" 2>&1"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Output goes to the log; at most 60 s so a stuck certutil cannot hold a silent update.
+  Ok := ExecWithTimeout(CertUtil, '-f -addstore Root "' + CaPath + '"', ExpandConstant('{sys}'),
+    60, LogPath, ResultCode);
 
   Output := '';
   if LoadStringFromFile(LogPath, Raw) then
@@ -747,7 +827,7 @@ begin
   if CompareText(GetUserNameString, 'SYSTEM') = 0 then
     Exit;
 
-  MsgBox(
+  SuppressibleMsgBox(
     '{#MyAppName} could not install the organisation security certificate.'#13#10#13#10 +
     Msg + #13#10 + Output + #13#10#13#10 +
     'Without it this PC cannot connect to the server over HTTPS ' +
@@ -755,7 +835,7 @@ begin
     'Fix: run as Administrator:'#13#10 +
     '  certutil -addstore -f Root "' + CaPath + '"'#13#10#13#10 +
     'Log: ' + LogPath,
-    mbError, MB_OK);
+    mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
