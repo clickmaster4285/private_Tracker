@@ -207,6 +207,64 @@ internal static class UserSessionProcessLauncher
         finally { CloseHandle(own); }
     }
 
+    /// <summary>
+    /// Run <paramref name="exePath"/> as LocalSystem inside session <paramref name="sessionId"/>
+    /// (no window), wait up to <paramref name="timeoutMs"/> and return its exit code, or null when
+    /// it could not start / did not finish. Used by the idle probe: GetLastInputInfo only sees the
+    /// keyboard / mouse of the session it runs in, so it must run there, not in Session 0.
+    /// </summary>
+    public static int? RunAsSystemInSessionAndWait(string exePath, string arguments, int sessionId, int timeoutMs, ILogger? log = null)
+    {
+        if (!OperatingSystem.IsWindows() || !File.Exists(exePath) || sessionId <= 0) return null;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, out var own)) return null;
+        try
+        {
+            if (!DuplicateTokenEx(own, TOKEN_ALL_ACCESS, IntPtr.Zero,
+                    SECURITY_IMPERSONATION_LEVEL.SecurityImpersonation, TOKEN_TYPE.TokenPrimary, out var tok))
+                return null;
+            try
+            {
+                var sid = sessionId;
+                if (!SetTokenInformation(tok, TokenSessionId, ref sid, sizeof(int))) return null;
+                var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>(), lpDesktop = @"winsta0\default" };
+                var cmd = new StringBuilder();
+                cmd.Append('"').Append(exePath).Append('"');
+                if (!string.IsNullOrWhiteSpace(arguments)) cmd.Append(' ').Append(arguments);
+                if (!CreateProcessAsUser(tok, null, cmd, IntPtr.Zero, IntPtr.Zero, false,
+                        CREATE_NO_WINDOW, IntPtr.Zero, Path.GetDirectoryName(exePath), ref si, out var pi))
+                {
+                    log?.LogDebug("Session probe: CreateProcessAsUser failed (err={Err})", Marshal.GetLastWin32Error());
+                    return null;
+                }
+                try
+                {
+                    if (WaitForSingleObject(pi.hProcess, (uint)timeoutMs) != 0)
+                    {
+                        TerminateProcess(pi.hProcess, 1);
+                        return null;
+                    }
+                    return GetExitCodeProcess(pi.hProcess, out var code) ? (int)code : null;
+                }
+                finally
+                {
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+            }
+            finally { CloseHandle(tok); }
+        }
+        finally { CloseHandle(own); }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+
     private const int TokenSessionId = 12;
 
     [DllImport("advapi32.dll", SetLastError = true)]

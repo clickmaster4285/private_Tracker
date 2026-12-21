@@ -46,6 +46,10 @@ foreach ($u in Get-ChildItem HKU:\ | Where-Object { $_.PSChildName -match '^S-1-
     "   $($_.PSChildName -replace '#','\')   start $start   stop $stop"
   }
 }
+S 'Local accounts (name, enabled, administrator)'
+$admSid = 'S-1-5-32-544'
+$adm = @(Get-CimInstance Win32_Group -Filter "LocalAccount=True AND SID='$admSid'" | ForEach-Object { Get-CimAssociatedInstance -InputObject $_ -ResultClassName Win32_UserAccount } | ForEach-Object { $_.Name })
+Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | ForEach-Object { "{0,-22} enabled={1,-5} admin={2}" -f $_.Name, (-not $_.Disabled), ($adm -contains $_.Name) }
 S 'Signed-in sessions'
 (query user 2>&1 | Out-String).Trim()
 S 'Tracker / gate processes'

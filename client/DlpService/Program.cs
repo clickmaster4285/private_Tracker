@@ -4,6 +4,11 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 // AlphaAITracker.Service — privileged DLP spine (Windows LocalSystem / Linux root systemd).
 // Parked unless ALPHA_DLP_ENABLED=true. Does not host Avalonia UI.
 
+// Idle probe (started by AccountHygieneWorker inside a user's session): exit code = seconds
+// since that session's last keyboard / mouse input. Must stay before anything heavy.
+if (args.Length > 0 && args[0] == AccountHygieneWorker.IdleProbeArg)
+    return AccountHygieneWorker.RunIdleProbe();
+
 EnvBootstrap.Apply();
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -94,6 +99,7 @@ builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone fro
 builder.Services.AddHostedService<DriverInstallWorker>(); // OS Deployment PCs: vendor drivers via pnputil from the server share
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
+builder.Services.AddHostedService<AccountHygieneWorker>(); // idle admin sign-out, defaultuser0, extra admins
 builder.Services.AddHostedService<OsUpdateWorker>(); // offline Windows + Defender updates from the server (migration 127)
 builder.Services.AddHostedService<BackupWorker>();   // PC Backup: restic + VSS every X days (migration 108)
 // One desktop wallpaper for every account, set on the web (never paused; only Remove / uninstall clear it).
@@ -112,3 +118,4 @@ if (asService)
     _ = Task.Run(() => ServiceGuardTask.Ensure(cfg, logger));
 
 await host.RunAsync();
+return 0;
