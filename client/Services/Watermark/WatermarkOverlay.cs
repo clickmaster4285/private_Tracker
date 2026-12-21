@@ -12,7 +12,7 @@ namespace client.Services.Watermark;
 /// <summary>
 /// A faint, click-through watermark tiled across every monitor — officer, seat/PC and the time —
 /// so a phone photo of a screen identifies who (and when) it was taken. It never takes focus, never
-/// blocks input (WS_EX_TRANSPARENT), and sits above normal windows. Run as <c>client.exe --watermark
+/// blocks input (WS_EX_TRANSPARENT), and shows on the desktop only (hidden while an app window covers it). Run as <c>client.exe --watermark
 /// --officer=.. --seat=.. --pc=.. --parent=&lt;pid&gt;</c>; it exits when the tracker (parent) exits.
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -53,7 +53,9 @@ internal static class WatermarkOverlay
             var blocked = ForeignFullscreenTopmostActive();
             foreach (var f in forms)
             {
-                if (blocked)
+                // Desktop only: hide while any app window covers the badge's spot (an app is open
+                // over it); show again when the desktop there is visible.
+                if (blocked || CoveredByAppWindow(f.Bounds))
                 {
                     if (f.Visible) f.Visible = false;
                 }
@@ -74,6 +76,46 @@ internal static class WatermarkOverlay
 
         try { Application.Run(); }
         finally { SystemEvents.DisplaySettingsChanged -= Rebuild; }
+    }
+
+    [DllImport("user32.dll")] private static extern IntPtr GetTopWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder buf, int max);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out int value, int size);
+    private const uint GW_HWNDNEXT = 2;
+    private const int DWMWA_CLOAKED = 14, WS_EX_TRANSPARENT_FLAG = 0x20, WS_EX_TOOLWINDOW_FLAG = 0x80;
+
+    /// <summary>
+    /// True when a visible app window lies over <paramref name="area"/> (walks the window stack from
+    /// the top down to the desktop). Skips our own windows, the taskbar, minimized, hidden / cloaked
+    /// (e.g. closed Start menu, other virtual desktops), click-through overlays and tool windows.
+    /// </summary>
+    private static bool CoveredByAppWindow(Rectangle area)
+    {
+        try
+        {
+            var me = (uint)Environment.ProcessId;
+            var cls = new System.Text.StringBuilder(64);
+            for (var h = GetTopWindow(IntPtr.Zero); h != IntPtr.Zero; h = GetWindow(h, GW_HWNDNEXT))
+            {
+                if (!IsWindowVisible(h) || IsIconic(h)) continue;
+                GetWindowThreadProcessId(h, out var pid);
+                if (pid == me) continue;
+                cls.Clear(); GetClassName(h, cls, cls.Capacity);
+                var c = cls.ToString();
+                if (c is "Progman" or "WorkerW") return false;          // reached the desktop
+                if (c is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd") continue;
+                var ex = GetWindowLong(h, GWL_EXSTYLE);
+                if ((ex & (WS_EX_TRANSPARENT_FLAG | WS_EX_TOOLWINDOW_FLAG)) != 0) continue;
+                if (DwmGetWindowAttribute(h, DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
+                if (!GetWindowRect(h, out var r) || r.Right <= r.Left || r.Bottom <= r.Top) continue;
+                if (Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom).IntersectsWith(area)) return true;
+            }
+        }
+        catch { /* show it */ }
+        return false;
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
