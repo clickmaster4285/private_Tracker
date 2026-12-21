@@ -55,11 +55,11 @@ internal sealed class FaceVerifyLockerForm : Form
         _surface.View.BannerTitle = "FACE CHECK REQUIRED";
         _surface.View.BannerDetail = "Look at the camera to confirm it is you.";
         _surface.View.BannerWarning = false;
-        _surface.View.CameraBadge = "Preparing…";
+        _surface.View.CameraBadge = "Preparing";
         _surface.View.CameraBadgeRed = false;
         // The face lock runs inside a signed-in Windows session: label the camera with that user.
         _surface.View.CameraLabel = "Camera: " + Environment.UserName;
-        _surface.View.CenterTitle = "Preparing…";
+        _surface.View.CenterTitle = "Preparing";
         _surface.View.CenterBody = "Starting the camera and face check.";
         Controls.Add(_surface);
 

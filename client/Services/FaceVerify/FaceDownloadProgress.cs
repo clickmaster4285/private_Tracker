@@ -97,7 +97,7 @@ public sealed class FaceDownloadEtaTracker
             }
             else if (read > 0)
             {
-                eta = "Estimating…";
+                eta = "estimating the time left";
             }
         }
 
@@ -112,8 +112,8 @@ public sealed class FaceDownloadEtaTracker
             ? $"{read / (1024.0 * 1024.0):0.0} / {total.Value / (1024.0 * 1024.0):0.0} MB"
             : (read > 0 ? $"{read / (1024.0 * 1024.0):0.0} MB" : "");
         var step = string.IsNullOrEmpty(mb)
-            ? $"Downloading {_label}…"
-            : $"Downloading {_label}… {mb}";
+            ? $"Downloading {_label}"
+            : $"Downloading {_label}: {mb}";
         if (!string.IsNullOrEmpty(eta))
             step = $"{step} · {eta}";
 
@@ -130,7 +130,7 @@ public sealed class FaceDownloadEtaTracker
     public static string FormatEta(double seconds)
     {
         if (seconds < 0 || double.IsNaN(seconds) || double.IsInfinity(seconds))
-            return "Estimating…";
+            return "estimating the time left";
         if (seconds < 1.5) return "~1s left";
         if (seconds < 60) return $"~{(int)Math.Ceiling(seconds)}s left";
         var m = (int)(seconds / 60);

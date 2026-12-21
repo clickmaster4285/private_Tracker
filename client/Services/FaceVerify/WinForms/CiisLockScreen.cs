@@ -469,8 +469,13 @@ internal sealed class CiisLockSurface : Control
         var cut = title.LastIndexOf(' ');
         var first = cut > 0 ? title[..(cut + 1)] : "";
         var last = cut > 0 ? title[(cut + 1)..] : title;
-        var area = RF(480, 146, 1150, 62);
-        var size = 46f;
+        // A long explanation gets two full lines (never cut): the title then sits a little higher.
+        var detail = (View.BannerDetail ?? "").Trim();
+        bool twoLines;
+        using (var probe = F(17, Ty.InterRegular))
+            twoLines = g.MeasureString(detail, probe, PointF.Empty, Typo).Width + 8 > RF(480, 204, 1150, 36).Width;
+        var area = twoLines ? RF(480, 138, 1150, 52) : RF(480, 146, 1150, 62);
+        var size = twoLines ? 40f : 46f;
         Font tf;
         while (true)
         {
@@ -488,13 +493,21 @@ internal sealed class CiisLockSurface : Control
             var x = ScreenCentredX(area, full);
             DrawRuns(g, tf, x, y, (first, Color.White), (last, accent));
         }
-        using (var df = F(17, Ty.InterRegular))
+        var detailColor = Color.FromArgb(245, 240, 240);
+        if (twoLines)
         {
-            var detail = View.BannerDetail ?? "";
+            var dArea = RF(480, 189, 1150, 52);
+            var df = FitWrapped(g, detail, 17, 11, Ty.InterRegular, dArea, out var dw);
+            using (df)
+                DrawCentered(g, detail, df, detailColor, new RectangleF(ScreenCentredX(dArea, dw), dArea.Top, dw, dArea.Height), wrap: true);
+        }
+        else
+        {
+            using var df = F(17, Ty.InterRegular);
             var dArea = RF(480, 204, 1150, 36);
-            var dw = Math.Min(dArea.Width, g.MeasureString(detail, df, PointF.Empty, Typo).Width + 4);
+            var dw = Math.Min(dArea.Width, g.MeasureString(detail, df, PointF.Empty, Typo).Width + 8);
             var dx = ScreenCentredX(dArea, dw);
-            DrawCentered(g, detail, df, Color.FromArgb(245, 240, 240), new RectangleF(dx, dArea.Top, dw, dArea.Height));
+            DrawCentered(g, detail, df, detailColor, new RectangleF(dx, dArea.Top, dw, dArea.Height));
         }
     }
 
@@ -541,23 +554,19 @@ internal sealed class CiisLockSurface : Control
             var y = 380f;
             if (!string.IsNullOrWhiteSpace(View.CenterTitle))
             {
-                using var f = F(34, Ty.InterSemiBold);
-                DrawCentered(g, View.CenterTitle, f, Color.White, RF(365, y - 60, 941, 60));
+                DrawFitted(g, View.CenterTitle, 34, 18, Ty.InterSemiBold, Color.White, RF(365, y - 60, 941, 60));
             }
             if (!string.IsNullOrWhiteSpace(View.CenterBody))
             {
-                using var f = F(20, Ty.InterRegular);
-                DrawCentered(g, View.CenterBody, f, Color.FromArgb(220, 228, 240), RF(385, y + 6, 901, 120), wrap: true);
+                DrawFitted(g, View.CenterBody, 20, 12, Ty.InterRegular, Color.FromArgb(220, 228, 240), RF(385, y + 6, 901, 120), wrap: true);
             }
             if (!string.IsNullOrWhiteSpace(View.CenterAccent))
             {
-                using var f = F(26, Ty.InterSemiBold);
-                DrawCentered(g, View.CenterAccent, f, Yellow, RF(365, y + 136, 941, 46));
+                DrawFitted(g, View.CenterAccent, 26, 14, Ty.InterSemiBold, Yellow, RF(365, y + 136, 941, 46));
             }
             if (!string.IsNullOrWhiteSpace(View.CenterFooter))
             {
-                using var f = F(20, Ty.InterBold);
-                DrawCentered(g, View.CenterFooter, f, Color.White, RF(365, y + 192, 941, 40));
+                DrawFitted(g, View.CenterFooter, 20, 12, Ty.InterBold, Color.White, RF(365, y + 192, 941, 40));
             }
         }
 
@@ -576,7 +585,15 @@ internal sealed class CiisLockSurface : Control
         }
         if (!string.IsNullOrWhiteSpace(View.CameraBadge))
         {
-            using var bf = F(16, Ty.InterMedium);
+            var bSize = 16f;
+            var bf = F(bSize, Ty.InterMedium);
+            while (bSize > 10 && g.MeasureString(View.CameraBadge, bf).Width / Sx + 54 > 560)
+            {
+                bf.Dispose();
+                bSize -= 1;
+                bf = F(bSize, Ty.InterMedium);
+            }
+            using var bfOwner = bf;
             var bw = Math.Min(560, g.MeasureString(View.CameraBadge, bf).Width / Sx + 54);
             var br = RF(1338 - bw, 277, bw, 40);
             using (var bp = Round(br, 6 * Sf))
@@ -592,30 +609,48 @@ internal sealed class CiisLockSurface : Control
     {
         var msg = (View.CameraMessage ?? "").Trim();
         if (msg.Length == 0) return;
+        var pad = 56 * Sf;
         var size = 21f;
         var f = F(size, Ty.InterSemiBold);
-        var maxW = 700 * Sx - 56 * Sf;
-        while (size > 13 && TextWidth(g, msg, f) > maxW)
+        var oneLineMax = 700 * Sx - pad;
+        while (size > 17 && TextWidth(g, msg, f) > oneLineMax)
         {
             f.Dispose();
             size -= 1;
             f = F(size, Ty.InterSemiBold);
         }
+        var wrap = TextWidth(g, msg, f) > oneLineMax;
+        var textW = wrap ? 900 * Sx - pad : Math.Min(oneLineMax, TextWidth(g, msg, f)) + 8 * Sf;
+        var textH = f.GetHeight(g);
+        if (wrap)
+        {
+            // Long message: full sentences on up to three lines, smaller only if it still does not fit.
+            using var sf = CenterFormat(true);
+            while (true)
+            {
+                textH = g.MeasureString(msg, f, new SizeF(textW, 10_000), sf).Height;
+                if (textH <= f.GetHeight(g) * 3.2f || size <= 11) break;
+                f.Dispose();
+                size -= 1;
+                f = F(size, Ty.InterSemiBold);
+            }
+            textW = BalancedWidth(g, msg, f, textW);
+            textH = g.MeasureString(msg, f, new SizeF(textW, 10_000), sf).Height;
+        }
         using (f)
         {
-            var tw = Math.Min(maxW, TextWidth(g, msg, f));
-            var pw = tw + 56 * Sf;
-            var ph = Math.Max(f.GetHeight(g) + 18 * Sf, 44 * Sy);
+            var pw = textW + pad;
+            var ph = Math.Max(textH + 18 * Sf, 44 * Sy);
             var cx = (325 + 1021 / 2f) * Sx;
             var pill = new RectangleF(cx - pw / 2, 760 * Sy - ph, pw, ph);
-            using (var path = Round(pill, ph / 2))
+            using (var path = Round(pill, Math.Min(ph / 2, 24 * Sf)))
             using (var fill = new SolidBrush(View.CameraMessageRed ? Color.FromArgb(215, 175, 16, 28) : Color.FromArgb(200, 6, 18, 40)))
-            using (var pen = new Pen(View.CameraMessageRed ?Color.FromArgb(255, 120, 60) : Color.FromArgb(120, 170, 230), Math.Max(1f, 1.5f * Sf)))
+            using (var pen = new Pen(View.CameraMessageRed ? Color.FromArgb(255, 120, 60) : Color.FromArgb(120, 170, 230), Math.Max(1f, 1.5f * Sf)))
             {
                 g.FillPath(fill, path);
                 g.DrawPath(pen, path);
             }
-            DrawCentered(g, msg, f, Color.White, pill);
+            DrawCentered(g, msg, f, Color.White, new RectangleF(pill.Left + pad / 2 - 4 * Sf, pill.Top, textW + 8 * Sf, ph), wrap);
         }
     }
 
@@ -791,17 +826,77 @@ internal sealed class CiisLockSurface : Control
         g.DrawString(text, f, b, x * Sx, y * Sy, StringFormat.GenericTypographic);
     }
 
+    /// <summary>Centred text format. Text is never cut with "…": callers size the text to its area.</summary>
+    private static StringFormat CenterFormat(bool wrap) => new()
+    {
+        Alignment = StringAlignment.Center,
+        LineAlignment = StringAlignment.Center,
+        Trimming = StringTrimming.None,
+        FormatFlags = (wrap ? 0 : StringFormatFlags.NoWrap) | StringFormatFlags.NoClip,
+    };
+
     private static void DrawCentered(Graphics g, string text, Font f, Color c, RectangleF r, bool wrap = false)
     {
         using var b = new SolidBrush(c);
-        using var sf = new StringFormat
-        {
-            Alignment = StringAlignment.Center,
-            LineAlignment = StringAlignment.Center,
-            Trimming = StringTrimming.EllipsisWord,
-            FormatFlags = wrap ? 0 : StringFormatFlags.NoWrap,
-        };
+        using var sf = CenterFormat(wrap);
         g.DrawString(text, f, b, r, sf);
+    }
+
+    /// <summary>
+    /// Narrowest width that keeps wrapped text on the same number of lines as <paramref name="maxWidth"/>,
+    /// so the lines come out about equally long (no single word left alone on the last line).
+    /// </summary>
+    private static float BalancedWidth(Graphics g, string text, Font f, float maxWidth)
+    {
+        using var sf = CenterFormat(true);
+        var h = g.MeasureString(text, f, new SizeF(maxWidth, 10_000), sf).Height;
+        var w = maxWidth;
+        for (var t = maxWidth * 0.96f; t > maxWidth * 0.4f; t -= maxWidth * 0.03f)
+        {
+            if (g.MeasureString(text, f, new SizeF(t, 10_000), sf).Height > h + 0.5f) break;
+            w = t;
+        }
+        return w;
+    }
+
+    /// <summary>Largest font (design px, from <paramref name="size"/> down) at which the wrapped text fits; also its balanced width.</summary>
+    private Font FitWrapped(Graphics g, string text, float size, float minSize, Ty face, RectangleF r, out float width)
+    {
+        using var sf = CenterFormat(true);
+        var f = F(size, face);
+        while (size > minSize && g.MeasureString(text, f, new SizeF(r.Width, 10_000), sf).Height > r.Height)
+        {
+            f.Dispose();
+            size -= 1;
+            f = F(size, face);
+        }
+        width = BalancedWidth(g, text, f, r.Width);
+        return f;
+    }
+
+    /// <summary>
+    /// Centred text that always shows in full: starts at <paramref name="size"/> (design px) and gets
+    /// smaller, down to <paramref name="minSize"/>, until the whole text fits the area.
+    /// </summary>
+    private void DrawFitted(Graphics g, string text, float size, float minSize, Ty face, Color c, RectangleF r, bool wrap = false)
+    {
+        text = (text ?? "").Trim();
+        if (text.Length == 0) return;
+        using var sf = CenterFormat(wrap);
+        var f = F(size, face);
+        while (size > minSize)
+        {
+            var m = wrap
+                ? g.MeasureString(text, f, new SizeF(r.Width, 10_000), sf)
+                : g.MeasureString(text, f, new SizeF(100_000, 10_000), sf);
+            if (wrap ? m.Height <= r.Height : m.Width <= r.Width) break;
+            f.Dispose();
+            size -= 1;
+            f = F(size, face);
+        }
+        using (f)
+        using (var b = new SolidBrush(c))
+            g.DrawString(text, f, b, r, sf);
     }
 
     /// <summary>Letter-spaced text; returns its right edge in design units.</summary>

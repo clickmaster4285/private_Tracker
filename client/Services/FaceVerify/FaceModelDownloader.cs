@@ -31,9 +31,9 @@ public sealed class FaceModelDownloader
 
         if (needDet)
         {
-            progress.Report(FaceDownloadProgress.Status("Downloading face detector (SCRFD det_10g) from API…", 0));
+            progress.Report(FaceDownloadProgress.Status("Downloading the face detection model from the server.", 0));
             await api.DownloadModelPackageAsync(
-                FaceApiClient.PackageBuffaloDet, FacePaths.DetPath, "SCRFD", progress, ct,
+                FaceApiClient.PackageBuffaloDet, FacePaths.DetPath, "the face detection model", progress, ct,
                 fileIndex: fileIndex, fileCount: fileCount);
             fileIndex++;
             progress.Report(FaceDownloadProgress.Status("Face detector ready",
@@ -46,12 +46,12 @@ public sealed class FaceModelDownloader
             return;
         }
 
-        progress.Report(FaceDownloadProgress.Status("Downloading recognition model (buffalo_l w600k_r50) from API…",
+        progress.Report(FaceDownloadProgress.Status("Downloading the face recognition model from the server.",
             fileCount > 0 ? (double)fileIndex / fileCount : 0));
         try
         {
             await api.DownloadModelPackageAsync(
-                FaceApiClient.PackageBuffaloRec, FacePaths.RecPath, "buffalo_l", progress, ct,
+                FaceApiClient.PackageBuffaloRec, FacePaths.RecPath, "the face recognition model", progress, ct,
                 fileIndex: fileIndex, fileCount: fileCount);
             progress.Report(FaceDownloadProgress.Complete());
             return;
@@ -59,9 +59,9 @@ public sealed class FaceModelDownloader
         catch (Exception ex) when (!string.IsNullOrWhiteSpace(session.RecModelUrl))
         {
             progress.Report(FaceDownloadProgress.Status(
-                $"API package failed ({ex.Message}); trying override URL…",
+                $"The server download failed ({ex.Message}). Trying the alternative address.",
                 fileCount > 0 ? (double)fileIndex / fileCount : 0));
-            await DownloadFileAsync(session.RecModelUrl!, FacePaths.RecPath, "buffalo_l", progress, ct,
+            await DownloadFileAsync(session.RecModelUrl!, FacePaths.RecPath, "the face recognition model", progress, ct,
                 fileIndex, fileCount);
             progress.Report(FaceDownloadProgress.Complete());
             return;

@@ -933,6 +933,11 @@ func (h *MachineHandler) List(c echo.Context) error {
 			var us machinePasswordStatus
 			if urows.Scan(&umid, &us.User, &us.Status, &us.Error, &us.UpdatedAt) == nil {
 				if m := byID[umid]; m != nil {
+					// Reinstalled: the PC checked in again well after a finished removal, so the
+					// tracker is back on it — do not keep showing "Tracker removed".
+					if us.Status == "applied" && m.LastSeenAt.After(us.UpdatedAt.Add(2*time.Minute)) {
+						continue
+					}
 					cp := us
 					m.LastUninstall = &cp
 				}

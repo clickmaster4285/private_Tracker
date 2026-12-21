@@ -42,7 +42,7 @@ internal sealed class FaceModelDownloadForm : Form
         };
         _status = new Label
         {
-            Text = "Preparing…",
+            Text = "Preparing the download.",
             ForeColor = Color.FromArgb(71, 85, 105),
             AutoSize = false,
             Location = new Point(20, 52),

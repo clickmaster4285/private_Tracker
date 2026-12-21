@@ -202,6 +202,23 @@ public static class ScreenGuardLockHost
         }
     }
 
+    /// <summary>Title, explanation and camera badge for each reason the ScreenGuard lock opens.</summary>
+    internal static (string Title, string Why, string Badge) DescribeReason(string? reason) => (reason ?? "capture") switch
+    {
+        "multiple_persons" => ("MORE THAN ONE PERSON DETECTED",
+        "This screen opened because more than one person was in front of the camera. "
+            + "Only you may sit at this PC.", "Multiple Persons"),
+        "camera_blocked" => ("YOUR CAMERA IS COVERED",
+        "The camera cannot see anything. It is covered by a hand, tape, paper, a sticker or the "
+            + "privacy shutter. Uncover the camera. It must see you at all times while you work.", "Camera Covered"),
+        "unknown_person" => ("UNAUTHORISED PERSON DETECTED",
+        "This screen opened because the person in front of the camera is not the employee "
+            + "signed in to this PC.", "Face Not Recognized"),
+        _ => ("SCREEN CAPTURE DETECTED",
+        "This screen opened because a phone was pointed at the screen to photograph or record it. "
+            + "This is not allowed.", "Phone Detected"),
+    };
+
     private sealed class LockForm : Form
     {
         private bool _allowClose;
@@ -222,21 +239,7 @@ public static class ScreenGuardLockHost
             // CIIS / Alpha Monitoring design on every monitor, edge to edge.
             var lockedAt = state?.LockedAt.ToLocalTime().DateTime ?? DateTime.Now;
             // Title = what happened; why = why this screen opened and what the employee must do.
-            var (title, why, badge) = (state?.Reason ?? "capture") switch
-            {
-                "multiple_persons" => ("MORE THAN ONE PERSON DETECTED",
-                    "This screen opened because more than one person was in front of the camera. "
-                    + "Only you may sit at this PC.", "Multiple Persons"),
-                "camera_blocked" => ("YOUR CAMERA IS COVERED",
-                    "The camera cannot see anything — it is covered by a hand, tape, paper, a sticker or the "
-                    + "privacy shutter. Uncover the camera: it must see you at all times while you work.", "Camera Covered"),
-                "unknown_person" => ("UNAUTHORISED PERSON DETECTED",
-                    "This screen opened because the person in front of the camera is not the employee "
-                    + "signed in to this PC.", "Face Not Recognized"),
-                _ => ("SCREEN CAPTURE DETECTED",
-                    "This screen opened because a phone was pointed at the screen to photograph or record it. "
-                    + "This is not allowed.", "Phone Detected"),
-            };
+            var (title, why, badge) = DescribeReason(state?.Reason);
             _surface = new CiisLockSurface();
             var v = _surface.View;
             v.BannerTitle = title;

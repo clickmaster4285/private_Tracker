@@ -14,7 +14,7 @@ namespace client.Core;
 public static class ShiftUnlockGate
 {
     /// <summary>Shown on the face lock and the policy screen when the employee has no shift.</summary>
-    public const string NoShiftTitle = "No shift assigned — PC locked";
+    public const string NoShiftTitle = "No shift assigned: PC locked";
     public const string NoShiftMessage = "No shift is assigned to you. Go to HR and update your shift.";
 
     /// <summary>True when the schedule has at least one working day (an empty pattern = no shift).</summary>

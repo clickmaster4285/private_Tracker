@@ -422,6 +422,24 @@ if (args.Contains("--watermark"))
     return;
 }
 
+// Review tool: paint every lock screen with its real texts into PNG files. Locks nothing.
+//   client.exe --lock-preview <folder> [width height]
+if (args.Contains("--lock-preview"))
+{
+#if FACE_WINFORMS_LOCKER
+    if (OperatingSystem.IsWindows())
+    {
+        var pi = Array.IndexOf(args, "--lock-preview");
+        var folder = pi + 1 < args.Length ? args[pi + 1] : "lock-preview";
+        var pw = pi + 3 < args.Length && int.TryParse(args[pi + 2], out var w0) ? w0 : 1672;
+        var ph = pi + 3 < args.Length && int.TryParse(args[pi + 3], out var h0) ? h0 : 941;
+        var count = client.Services.FaceVerify.WinForms.LockScreenPreview.Run(folder, pw, ph);
+        Console.WriteLine($"{count} lock screens written to {Path.GetFullPath(folder)}");
+    }
+#endif
+    return;
+}
+
 // Face Gate screen: the only program of the hidden AlphaGate account (its Windows shell).
 // Recognises the employee at the camera and asks the DLP service to open their profile.
 if (args.Contains("--face-gate"))

@@ -118,7 +118,7 @@ internal sealed class FaceGateForm : Form
         v.BannerWarning = false;
         v.CameraBadge = "Face sign-in";
         v.CameraBadgeRed = false;
-        v.CenterTitle = "Starting the camera…";
+        v.CenterTitle = "Starting the camera";
         v.CenterBody = "Face sign-in is getting ready.";
         v.Status = new[]
         {
@@ -131,7 +131,7 @@ internal sealed class FaceGateForm : Form
         v.InfoSuffix = " can sign in here.";
         // Nobody signed in yet: the camera label shows this PC's name.
         v.CameraLabel = "Camera: " + Environment.MachineName;
-        v.CameraMessage = "Starting the camera…";
+        v.CameraMessage = "The camera is starting.";
         v.Hint = "One-time password: F2     Administrator: Ctrl + Shift + F12";
         Controls.Add(_surface);
 
@@ -162,7 +162,7 @@ internal sealed class FaceGateForm : Form
         if (e.Control && e.Shift && e.KeyCode == Keys.F12)
         {
             e.Handled = true;
-            SetStatus("Opening the administrator sign-in…");
+            SetStatus("Opening the administrator sign-in.");
             _ = Task.Run(async () =>
             {
                 var r = await DlpPipeClient.SendDetailedAsync(new { op = "GateAdmin" },
@@ -175,13 +175,13 @@ internal sealed class FaceGateForm : Form
                     // Shift held Windows skips the automatic gate sign-in and shows the sign-in screen.
                     for (var i = 8; i > 0; i--)
                     {
-                        SetStatus($"The Alpha service is not running. Press and HOLD the Shift key now — signing out in {i} s. Keep holding Shift until the Windows sign-in appears.");
+                        SetStatus($"The Alpha service is not running. Press and HOLD the Shift key now. Signing out in {i} s. Keep holding Shift until the Windows sign-in appears.");
                         await Task.Delay(1000);
                     }
                     SignOutThisSession();
                     return;
                 }
-                SetStatus("Could not open the administrator sign-in — try again.");
+                SetStatus("The administrator sign-in could not be opened. Please try again.");
             });
         }
         else if (e.KeyCode == Keys.F2 && !e.Control && !e.Alt)
@@ -209,8 +209,8 @@ internal sealed class FaceGateForm : Form
             dlg.ShowDialog(this);
             if (!dlg.Accepted) return;
             _stop = true; // the service signs this gate session out in a moment
-            SetBanner("WELCOME", "Opening your profile…", warning: false);
-            SetStatus("Password accepted. Opening your profile…");
+            SetBanner("WELCOME", "Your profile is opening. Please wait.", warning: false);
+            SetStatus("Password accepted. Your profile is opening.");
         }
         finally
         {
@@ -322,7 +322,7 @@ internal sealed class FaceGateForm : Form
                 ShowProblem("Type your user name and the one-time password.");
                 return;
             }
-            SetBusy(true, "Checking…");
+            SetBusy(true, "Checking the password.");
             DlpPipeClient.PipeCallResult r;
             try
             {
@@ -424,7 +424,7 @@ internal sealed class FaceGateForm : Form
                 // New / removed employees or re-enrolled faces → restart with the new list.
                 if (File.Exists(_facesPath) && File.GetLastWriteTimeUtc(_facesPath) != _facesStamp)
                 {
-                    RestartSoon("Updating the list of employees…", 500);
+                    RestartSoon("Updating the list of employees.", 500);
                     return;
                 }
                 Thread.Sleep(30);
@@ -433,7 +433,7 @@ internal sealed class FaceGateForm : Form
         catch (Exception ex)
         {
             Console.Error.WriteLine("[gate] camera failure: " + ex);
-            RestartSoon("The camera stopped (" + ex.Message + (ex.InnerException is { } ie ? ": " + ie.Message : "") + ") — restarting…", 5000);
+            RestartSoon("The camera stopped (" + ex.Message + (ex.InnerException is { } ie ? ": " + ie.Message : "") + "). The camera is restarting.", 5000);
         }
     }
 
@@ -441,7 +441,7 @@ internal sealed class FaceGateForm : Form
     {
         if (!File.Exists(_facesPath) || !File.Exists(FacePaths.DetPath) || !File.Exists(FacePaths.RecPath))
         {
-            RestartSoon("Getting this PC ready (downloading face data)… please wait.", 15000);
+            RestartSoon("Getting this PC ready: face data is downloading. Please wait.", 15000);
             return false;
         }
 
@@ -473,14 +473,14 @@ internal sealed class FaceGateForm : Form
         // between the employees of THIS PC, needs a clear lead over the next one, several frames
         // in a row and head movement (anti-photo).
         _engine.Initialize(templates, GateThreshold, floor: GateThreshold, ownerMargin: GateMargin);
-        SetStatus($"Ready — {names.Count} employee(s) can sign in here.");
+        SetStatus($"Ready. {names.Count} employee(s) can sign in here.");
         return true;
     }
 
     private bool OpenProfile(string employeeId)
     {
         var name = _names.TryGetValue(employeeId, out var n) ? n : employeeId;
-        SetStatus($"Welcome, {name}! Opening your profile…");
+        SetStatus($"Welcome, {name}. Your profile is opening.");
         var (ok, body) = DlpPipeClient.SendAsync(new { op = "GateMatched", employeeId },
             connectTimeoutMs: 3_000, responseTimeoutMs: 10_000).GetAwaiter().GetResult();
         var (accepted, message) = ParseGateReply(ok ? body : "");
@@ -492,7 +492,7 @@ internal sealed class FaceGateForm : Form
                 _surface.View.CameraLabel = "Camera: " + name;
                 _surface.Invalidate();
             });
-            SetBanner($"WELCOME, {name.ToUpperInvariant()}", "Opening your profile…", warning: false);
+            SetBanner($"WELCOME, {name.ToUpperInvariant()}", "Your profile is opening. Please wait.", warning: false);
             _stop = true; // the service signs this gate session out in a moment
             return true;
         }
@@ -508,7 +508,7 @@ internal sealed class FaceGateForm : Form
             return false;
         }
         SetStatus(ok
-            ? $"Recognised {name}, but the profile could not be opened. Trying again…"
+            ? $"Recognised {name}, but the profile could not be opened. Trying again."
             : $"Recognised {name}, but the Alpha service is not running, so no profile can open. Administrator: Ctrl + Shift + F12.");
         Thread.Sleep(2000);
         return false;
@@ -542,12 +542,12 @@ internal sealed class FaceGateForm : Form
         "too_far" => "Come a little closer to the camera.",
         "too_close" => "Move a little further from the camera.",
         "low_quality" => "Face the camera directly, in good light.",
-        "failed" => r.Score > 0.3 ? "Almost — face the camera directly, in good light." : "Face not recognised.",
+        "failed" => r.Score > 0.3 ? "Almost. Face the camera directly, in good light." : "Face not recognised.",
         "pad_static" => "Please move your head slightly.",
         "turn_head" => "Slowly turn your head left, then right.",
-        "spacing" => "Hold still…",
-        "camera_frame_empty" => "Waiting for the camera…",
-        _ when r.Detail.StartsWith("streak_", StringComparison.Ordinal) => "Hold still… verifying.",
+        "spacing" => "Please hold still.",
+        "camera_frame_empty" => "Waiting for the camera.",
+        _ when r.Detail.StartsWith("streak_", StringComparison.Ordinal) => "Hold still while your face is verified.",
         _ => "Look at the camera.",
     };
 

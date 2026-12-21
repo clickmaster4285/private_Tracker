@@ -43,7 +43,7 @@ public sealed class FaceVerifyController : IDisposable
     private bool _running;
 
     public string StatusTitle { get; private set; } = "Face verification";
-    public string StatusDetail { get; private set; } = "Preparing…";
+    public string StatusDetail { get; private set; } = "Preparing the face check.";
     public string ReferenceImagePath { get; private set; } = "";
 
     /// <summary>Why this lock opened (banner at the top of the lock screen). Empty = no banner.</summary>
@@ -101,8 +101,8 @@ public sealed class FaceVerifyController : IDisposable
         _ = Task.Run(WatchTrackingStopAsync);
         try
         {
-            StatusTitle = "alpha-ai-tracker-face-verification";
-            StatusDetail = "Loading local face data…";
+            StatusTitle = "Face verification";
+            StatusDetail = "Loading your face data.";
             RaiseChanged();
 
             _session = FaceVerifySession.TryRead();
@@ -139,10 +139,10 @@ public sealed class FaceVerifyController : IDisposable
             if (templates.Count == 0 || modelStale)
             {
                 // Zero-network locker: ask tracker to re-fetch embeddings, then reload.
-                StatusTitle = "Syncing face data…";
+                StatusTitle = "Syncing face data";
                 StatusDetail = modelStale
-                    ? "Local templates are for an old model — waiting for buffalo_l sync."
-                    : "Requesting embeddings from the tracker…";
+                    ? "Your face data is being updated to the current version. Please wait."
+                    : "Your face data is being downloaded to this PC. Please wait.";
                 RaiseChanged();
                 FaceEmbeddingRequest.Write(_session.EmployeeId, reason: modelStale ? "stale_model" : "missing");
                 templates = await WaitForTemplatesAsync(_session.EmployeeId, _cts.Token);
@@ -172,7 +172,7 @@ public sealed class FaceVerifyController : IDisposable
                 _mode = "simple";
                 _poseQueue = Array.Empty<string>();
                 StatusTitle = "Look at the camera";
-                StatusDetail = "Sit 50–70 cm away — keep your face centered.";
+                StatusDetail = "Sit 50 to 70 cm away and keep your face centered.";
             }
 
             // Same floor for first-local and simple verify (no first-mode +0.05 bump).
@@ -192,7 +192,7 @@ public sealed class FaceVerifyController : IDisposable
             await WaitTrackerReadyAsync(_cts.Token);
 
             StatusTitle = _mode == "first" ? "First-time face check (local only)" : "Look at the camera";
-            StatusDetail = "Loading camera and recognition models…";
+            StatusDetail = "Loading the camera and the face recognition models.";
             RaiseChanged();
 
             await EnsureOrtLoadableAsync(_cts.Token);
@@ -265,7 +265,7 @@ public sealed class FaceVerifyController : IDisposable
         var source = await ShiftSource.LoadAsync(employeeId, config, ct);
         for (var i = 0; source.Schedule == null && !source.NoShift && i < 12 && !ct.IsCancellationRequested; i++)
         {
-            StatusTitle = "Checking your shift…";
+            StatusTitle = "Checking your shift";
             StatusDetail = "Loading your shift schedule.";
             RaiseChanged();
             await Task.Delay(TimeSpan.FromSeconds(5), ct);
@@ -291,7 +291,7 @@ public sealed class FaceVerifyController : IDisposable
                 var decision = ShiftUnlockGate.Evaluate(now, schedule, config.FaceShiftEarlyMinutes);
                 if (decision.Allowed) return;
 
-                StatusTitle = "Outside your shift — PC locked";
+                StatusTitle = "Outside your shift: PC locked";
                 StatusDetail = ShiftUnlockGate.Describe(decision, now);
                 RaiseChanged();
                 // Right after sign-in the tracker is downloading the latest shift (the admin may
@@ -385,8 +385,8 @@ public sealed class FaceVerifyController : IDisposable
 
         var title = StatusTitle;
         var detail = StatusDetail;
-        StatusTitle = "Repairing antivirus access…";
-        StatusDetail = "Antivirus blocked the face engine. Restoring the tracker's own files…";
+        StatusTitle = "Repairing antivirus access";
+        StatusDetail = "Antivirus blocked the face engine. The tracker's own files are being restored.";
         RaiseChanged();
 
         for (var attempt = 0; attempt < 2 && probe is not null; attempt++)
@@ -458,8 +458,8 @@ public sealed class FaceVerifyController : IDisposable
                 var waited = DateTime.UtcNow - _noPictureSince.Value;
                 StatusIsProblem = waited >= TimeSpan.FromSeconds(15);
                 StatusDetail = waited < TimeSpan.FromSeconds(15)
-                    ? "Starting the camera… the screen stays locked until your face is checked."
-                    : "Camera not available — check that it is connected and switched on. The screen stays locked.";
+                    ? "The camera is starting. The screen stays locked until your face is checked."
+                    : "The camera is not available. Check that it is connected and switched on. The screen stays locked.";
                 RaiseChanged();
                 await Task.Delay(ResolveLoopDelayMs(), ct);
                 continue;
@@ -513,7 +513,7 @@ public sealed class FaceVerifyController : IDisposable
                     || result.Detail == "spacing")
                 {
                     StatusIsProblem = false;
-                    StatusDetail = $"Confirming… {result.MatchStreak}/3  score {result.Score:0.000}";
+                    StatusDetail = $"Confirming your face: check {result.MatchStreak} of 3 (score {result.Score:0.000}).";
                 }
                 else
                 {
@@ -560,7 +560,7 @@ public sealed class FaceVerifyController : IDisposable
                      || result.Detail == "spacing")
             {
                 StatusIsProblem = false;
-                StatusDetail = $"Confirming… {result.MatchStreak}/3  score {result.Score:0.000}";
+                StatusDetail = $"Confirming your face: check {result.MatchStreak} of 3 (score {result.Score:0.000}).";
                 RaiseChanged();
             }
 
@@ -580,7 +580,7 @@ public sealed class FaceVerifyController : IDisposable
         {
             var (ready, waiting) = TrackerReadySignal.Read();
             if (ready) return;
-            StatusTitle = "PC locked — starting protection";
+            StatusTitle = "PC locked: starting protection";
             StatusDetail = $"Please wait: waiting for {waiting}. The face check starts as soon as everything runs.";
             RaiseChanged();
             await Task.Delay(500, ct);
@@ -744,7 +744,7 @@ public sealed class FaceVerifyController : IDisposable
     private async Task<bool> EnsureModelsDownloadedAsync(FaceVerifySession session, CancellationToken ct)
     {
         StatusTitle = "Downloading face models";
-        StatusDetail = "Preparing download…";
+        StatusDetail = "Preparing the download.";
         ShowDownloadProgress = true;
         DownloadIndeterminate = true;
         DownloadFraction = 0;
@@ -890,7 +890,7 @@ public sealed class FaceVerifyController : IDisposable
             // Keep request file alive so tracker can pick it up after late login.
             if (!FaceEmbeddingRequest.IsPending())
                 FaceEmbeddingRequest.Write(employeeId, reason: "missing_retry");
-            StatusDetail = $"Waiting for face sync… ({i + 1}s)";
+            StatusDetail = $"Waiting for your face data to sync ({i + 1} s).";
             RaiseChanged();
         }
         return (await _store.GetTemplatesAsync(employeeId, ct)).ToList();

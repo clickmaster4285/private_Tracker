@@ -91,7 +91,7 @@ public static class OrtNativeBootstrap
         {
             avSuspected = true;
             return $"onnxruntime.dll missing next to client ({baseDir}). " +
-                   "It was either quarantined by antivirus or not installed — reinstall the Windows package.";
+                   "It was either quarantined by antivirus or not installed. Reinstall the Windows package.";
         }
 
         // The DirectML ORT build (current) does not ship or need onnxruntime_providers_shared.dll —
@@ -101,13 +101,13 @@ public static class OrtNativeBootstrap
         {
             avSuspected = true;
             return $"DirectML.dll missing next to client ({baseDir}). " +
-                   "It was either quarantined by antivirus or not installed — reinstall the Windows Setup.";
+                   "It was either quarantined by antivirus or not installed. Reinstall the Windows Setup.";
         }
         if (!isDirectMlBuild && !File.Exists(sharedPath))
         {
             avSuspected = true;
             return $"onnxruntime_providers_shared.dll missing next to client ({baseDir}). " +
-                   "It was either quarantined by antivirus or not installed — reinstall the Windows Setup.";
+                   "It was either quarantined by antivirus or not installed. Reinstall the Windows Setup.";
         }
 
         var hasVcruntime = File.Exists(Path.Combine(baseDir, "vcruntime140.dll"))
@@ -127,7 +127,7 @@ public static class OrtNativeBootstrap
                 var missing = !hasVcruntime && !hasMsvcp
                     ? "VCRUNTIME140.dll and MSVCP140.dll"
                     : !hasVcruntime ? "VCRUNTIME140.dll" : "MSVCP140.dll";
-                return $"Failed to load onnxruntime.dll — {missing} missing next to client. " +
+                return $"Failed to load onnxruntime.dll: {missing} missing next to client. " +
                        "Install/reinstall 2.4.5+ Windows Setup (ships VC++ CRT + quiet redistributable), " +
                        "or install Microsoft Visual C++ 2015-2022 x64 redistributable.";
             }
@@ -138,19 +138,19 @@ public static class OrtNativeBootstrap
             var hint = win32 switch
             {
                 ErrorVirusInfected or ErrorVirusDeleted =>
-                    " Microsoft Defender flagged the file — the tracker service restores and excludes it automatically.",
+                    " Microsoft Defender flagged the file. The tracker service restores and excludes it automatically.",
                 ErrorAccessDenied =>
-                    " Access denied — antivirus / Controlled Folder Access blocked the read.",
+                    " Access denied: antivirus / Controlled Folder Access blocked the read.",
                 ErrorAccessDisabledByPolicy =>
                     " Blocked by software-restriction / AppLocker policy.",
                 ErrorSystemIntegrityPolicy =>
                     " Blocked by Smart App Control / WDAC code-integrity policy.",
                 ErrorBadExeFormat =>
-                    " Wrong bitness or corrupt file — reinstall the x64 Windows Setup.",
+                    " Wrong bitness or corrupt file. Reinstall the x64 Windows Setup.",
                 ErrorModNotFound when !File.Exists(Path.Combine(baseDir, "DirectML.dll")) =>
-                    " DirectML.dll is missing beside onnxruntime.dll — reinstall the Windows Setup.",
+                    " DirectML.dll is missing beside onnxruntime.dll. Reinstall the Windows Setup.",
                 ErrorModNotFound =>
-                    " A dependency DLL is missing — reinstall the Windows Setup.",
+                    " A dependency DLL is missing. Reinstall the Windows Setup.",
                 _ =>
                     " Check Defender quarantine / Controlled Folder Access, or bitness mismatch.",
             };

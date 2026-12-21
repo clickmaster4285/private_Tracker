@@ -3,6 +3,17 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-21: **Lock screens never cut a sentence with "…" (client).** The banner's second line was one
+>   fixed-height line with `StringTrimming.EllipsisWord`, so long explanations ended in "…". `CiisLockSurface`
+>   now shows every text in full: a long banner explanation gets two balanced lines (title slightly smaller),
+>   the camera message wraps to up to three lines, centre texts and the camera badge shrink to fit; trimming is
+>   off everywhere. Status sentences that ended in "…" on the face lock, Face Gate and model download are now
+>   complete sentences, and technical names (buffalo_l, SCRFD, embeddings) are gone from them. New review tool
+>   `client.exe --lock-preview <folder> [width height]` paints all 37 lock screens with their real texts to
+>   PNG (locks nothing, no camera). Verified: build 0 errors (both targets), 193 face / lock / ScreenGuard
+>   tests pass, all 37 screens rendered and checked. Not covered: the green "PC has been unlocked" message
+>   screen (ordinary wrapped labels) and the F2 password dialog. Rebuild Windows Setup.
+>
 > - 2026-12-15: **Stronger console sign-in: second factor, console-only, automatic sign-out (server + web).**
 >   Migration **129**: `auth_security_settings` (one row), `auth_allowed_networks`, `user_two_factor`
 >   (secret sealed AES-GCM with `LOGIN_2FA_KEY`, else JWT_SECRET), `user_recovery_codes` (SHA-256),
