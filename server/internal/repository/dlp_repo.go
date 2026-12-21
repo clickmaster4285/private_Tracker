@@ -1846,6 +1846,9 @@ type DlpAlertListFilter struct {
 	DateTo     time.Time
 	Page       int
 	PerPage    int
+	// Grouped collapses identical alerts (same PC, type, severity, employee) into one row
+	// carrying an occurrence count + last-seen time — the dedup view for the alert storm.
+	Grouped bool
 }
 
 // alertPcNameSQL resolves the PC name of dlp_alerts row "a": the registered PC first, then the
@@ -1951,6 +1954,10 @@ func (r *DlpRepo) ListAlerts(ctx context.Context, f DlpAlertListFilter) ([]model
 	}
 	wsql, args := buildAlertWhere(f, alertWhereOpts{})
 
+	if f.Grouped {
+		return r.listAlertsGrouped(ctx, f, wsql, args)
+	}
+
 	var total int
 	countSQL := `SELECT COUNT(*) FROM dlp_alerts a LEFT JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL WHERE ` + wsql
 	if err := r.db().QueryRow(ctx, countSQL, args...).Scan(&total); err != nil {
@@ -1998,6 +2005,79 @@ func (r *DlpRepo) ListAlerts(ctx context.Context, f DlpAlertListFilter) ([]model
 			return nil, 0, err
 		}
 		a.RuleID = ruleID
+		a.Evidence, err = loadAlertEvidence(ctx, r.pool, a.ID)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, a)
+	}
+	return out, total, rows.Err()
+}
+
+// listAlertsGrouped collapses identical alerts (same PC, type, severity, employee) within the
+// current filter into one representative row (the most recent instance, with its evidence),
+// carrying OccurrenceCount and LastOccurredAt. This is the dedup view for the alert storm —
+// read-only, it changes nothing about how alerts are stored.
+func (r *DlpRepo) listAlertsGrouped(ctx context.Context, f DlpAlertListFilter, wsql string, args []interface{}) ([]models.DlpAlert, int, error) {
+	groupSQL := `
+		SELECT COUNT(*) AS occ, MAX(a.occurred_at) AS last_at,
+		       (array_agg(a.id ORDER BY a.occurred_at DESC))[1]::text AS rep_id
+		FROM dlp_alerts a
+		LEFT JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL
+		WHERE ` + wsql + `
+		GROUP BY a.machine_id, a.type, a.severity, a.employee_id`
+
+	var total int
+	if err := r.db().QueryRow(ctx, `SELECT COUNT(*) FROM (`+groupSQL+`) g`, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := (f.Page - 1) * f.PerPage
+	limitArg := len(args) + 1
+	offsetArg := len(args) + 2
+	args = append(args, f.PerPage, offset)
+	listSQL := fmt.Sprintf(`
+		WITH g AS (%s)
+		SELECT a.id::text, a.rule_id::text, a.policy_version, a.employee_id, a.machine_id,
+		       a.type, a.severity, a.action_taken, a.occurred_at,
+		       a.status, a.assigned_to, a.notes, a.synced_at, a.created_at, a.updated_at,
+		       COALESCE(e.name, ''),
+		       COALESCE(
+		         NULLIF((SELECT m.hostname FROM machines m WHERE m.machine_id = a.machine_id LIMIT 1), ''),
+		         (SELECT d.device_name FROM employee_devices d WHERE d.machine_id = a.machine_id
+		            ORDER BY d.last_seen_at DESC NULLS LAST LIMIT 1),
+		         ''),
+		       EXISTS (SELECT 1 FROM screen_guard_events sg WHERE sg.id = a.id AND sg.snapshot_rel_path <> ''),
+		       EXISTS (SELECT 1 FROM screen_guard_events sg WHERE sg.id = a.id AND sg.screen_rel_path <> ''),
+		       g.occ, g.last_at
+		FROM g
+		JOIN dlp_alerts a ON a.id = g.rep_id
+		LEFT JOIN employees e ON e.employee_id = a.employee_id AND e.deleted_at IS NULL
+		ORDER BY g.last_at DESC
+		LIMIT $%d OFFSET $%d`, groupSQL, limitArg, offsetArg)
+
+	rows, err := r.db().Query(ctx, listSQL, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	out := make([]models.DlpAlert, 0)
+	for rows.Next() {
+		var a models.DlpAlert
+		var ruleID *string
+		var lastAt time.Time
+		if err := rows.Scan(
+			&a.ID, &ruleID, &a.PolicyVersion, &a.EmployeeID, &a.MachineID,
+			&a.Type, &a.Severity, &a.ActionTaken, &a.OccurredAt,
+			&a.Status, &a.AssignedTo, &a.Notes, &a.SyncedAt, &a.CreatedAt, &a.UpdatedAt,
+			&a.EmployeeName, &a.PcName, &a.HasSnapshot, &a.HasScreen,
+			&a.OccurrenceCount, &lastAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		a.RuleID = ruleID
+		a.LastOccurredAt = &lastAt
 		a.Evidence, err = loadAlertEvidence(ctx, r.pool, a.ID)
 		if err != nil {
 			return nil, 0, err

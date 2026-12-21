@@ -200,6 +200,58 @@ func (r *WebSessionRepo) RevokeAllForUser(ctx context.Context, userID, exceptID,
 	return ids, nil
 }
 
+// PruneToCap keeps only the newest keepLatest live sessions of a user and revokes the rest
+// (and their refresh tokens), returning the revoked ids. Called right after a login so one
+// account can never pile up unbounded sessions (e.g. a script that logs in and never logs out).
+func (r *WebSessionRepo) PruneToCap(ctx context.Context, userID string, keepLatest int, revokedBy, reason string) ([]string, error) {
+	if keepLatest < 1 {
+		keepLatest = 1
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx,
+		`UPDATE web_sessions
+		    SET revoked_at = NOW(), revoked_by = NULLIF($3, '')::uuid, revoke_reason = $4
+		  WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		    AND id NOT IN (
+		        SELECT id FROM web_sessions
+		         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		         ORDER BY created_at DESC
+		         LIMIT $2)
+		  RETURNING id`, userID, keepLatest, revokedBy, reason)
+	if err != nil {
+		return nil, fmt.Errorf("prune user sessions: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE refresh_tokens SET revoked_at = NOW()
+			  WHERE session_id = ANY($1::uuid[]) AND revoked_at IS NULL`, ids); err != nil {
+			return nil, fmt.Errorf("revoke pruned refresh tokens: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit: %w", err)
+	}
+	return ids, nil
+}
+
 // Get returns one live session row (for permission checks before revoking).
 func (r *WebSessionRepo) Get(ctx context.Context, sessionID string) (*WebSessionRow, error) {
 	rows, _, err := r.list(ctx, `s.id = $1`, []interface{}{sessionID}, 1, 0)

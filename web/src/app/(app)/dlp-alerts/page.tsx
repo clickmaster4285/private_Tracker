@@ -82,10 +82,11 @@ function DLPAlertsInner() {
   // Default preset is "all" — DLP incidents are rare and historical, so
   // defaulting to "today" would show an empty list on first paint.
   const { filter, setFilter, extra, setExtra } = useUrlActivityFilter(
-    { status: {}, severity: {}, type: {}, employeeId: {} },
-    { status: '', severity: '', type: '', employeeId: '' },
+    { status: {}, severity: {}, type: {}, employeeId: {}, grouped: {} },
+    { status: '', severity: '', type: '', employeeId: '', grouped: '' },
     'all',
   );
+  const grouped = extra.grouped === '1';
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
@@ -105,6 +106,7 @@ function DLPAlertsInner() {
         severity: extra.severity,
         type: extra.type,
         employeeId: extra.employeeId,
+        grouped: extra.grouped,
         dateFrom: filter.dateFrom,
         dateTo: filter.dateTo,
       },
@@ -116,6 +118,7 @@ function DLPAlertsInner() {
         severity: extra.severity || undefined,
         type: extra.type || undefined,
         employeeId: extra.employeeId || undefined,
+        grouped: extra.grouped === '1' ? '1' : undefined,
         dateFrom: filter.preset === 'all' ? undefined : filter.dateFrom,
         dateTo: filter.preset === 'all' ? undefined : filter.dateTo,
         page: pageParam,
@@ -236,6 +239,19 @@ function DLPAlertsInner() {
             allLabel="Any status"
             options={statusCounts.map((s) => ({ value: s.key, label: s.label }))}
           />
+          <button
+            type="button"
+            onClick={() => setExtra({ grouped: grouped ? '' : '1' })}
+            aria-pressed={grouped}
+            title="Collapse identical repeats (same PC, type, severity, employee) into one row"
+            className={`text-xs font-medium rounded-lg px-3 py-2 border transition-colors ${
+              grouped
+                ? 'bg-primary text-primary-foreground border-primary'
+                : 'bg-card text-muted-foreground border-border hover:text-foreground'
+            }`}
+          >
+            Group repeats
+          </button>
           {hasFilters && (
             <span className="text-xs text-muted-foreground ml-auto">
               {totalFiltered} alert{totalFiltered === 1 ? '' : 's'} match
@@ -297,6 +313,14 @@ function DLPAlertsInner() {
                     <span className="text-sm font-medium text-foreground">
                       {alertTypeLabel(a.type)}
                     </span>
+                    {grouped && (a.occurrenceCount ?? 0) > 1 && (
+                      <span
+                        className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-semibold text-destructive"
+                        title={`${a.occurrenceCount} identical alerts collapsed`}
+                      >
+                        ×{a.occurrenceCount}
+                      </span>
+                    )}
                     {blockedDomain && (
                       <code className="px-1.5 py-0.5 rounded bg-muted text-[11px] font-mono text-foreground max-w-[14rem] truncate">
                         {blockedDomain}

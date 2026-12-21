@@ -542,6 +542,7 @@ func (h *DlpHandler) ListAlerts(c echo.Context) error {
 		DateTo:     parseTimeParam(c.QueryParam("dateTo")),
 		Page:       page,
 		PerPage:    perPage,
+		Grouped:    c.QueryParam("grouped") == "1",
 	}
 	resp, err := h.svc.ListAlerts(c.Request().Context(), f)
 	if err != nil {

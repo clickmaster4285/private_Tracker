@@ -49,6 +49,7 @@ internal static class EnvBootstrap
         ("ALPHA_AV_GUARD_SEC", "30"),
         ("ALPHA_AV_STATUS_SEC", "300"),
         ("ALPHA_AV_QUICK_SCAN_HOURS", "24"),
+        ("ALPHA_AV_SMARTSCREEN", "true"),
         ("ALPHA_UPDATE_ENABLED", "true"),
         ("ALPHA_OS_UPDATES", "true"),
         ("ALPHA_UPDATE_AUTO_INSTALL", "true"),

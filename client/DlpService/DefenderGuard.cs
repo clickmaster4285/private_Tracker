@@ -336,6 +336,11 @@ oot\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct"))
                 (op.Hardening ? hardened : changed).Add(op.Name);
         }
 
+        // SmartScreen (app/file + Edge) at the non-blocking "Warn" level. Safe, no reboot,
+        // no brick risk, so it is ensured on every PC independently of the risky hardening
+        // (HVCI / CFA). Toggle off with ALPHA_AV_SMARTSCREEN=false.
+        EnsureSmartScreen(changed, errors);
+
         var drift = new List<string>();
         if (changed.Count > 0)
         {
@@ -365,6 +370,7 @@ oot\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct"))
         var errors = new List<string>();
         foreach (var op in ops)
             if (Apply(op, errors)) done.Add(op.Name);
+        RemoveSmartScreen(done, errors); // undo the SmartScreen policy the guard set
         try { File.Delete(DefenderBaseline.FilePath); } catch { /* ignore */ }
         var src = b.Assumed ? "windows defaults" : "saved baseline " + b.CapturedAt.ToString("u");
         return $"from {src}: restored [{string.Join(", ", done)}]" +
@@ -403,6 +409,82 @@ oot\SecurityCenter2", "SELECT displayName FROM AntiVirusProduct"))
         }
         catch (InvalidOperationException) { /* not installed / protected — Windows owns it */ }
         catch (Exception ex) { errors.Add("service_start: " + ex.GetType().Name); }
+    }
+
+    /// <summary>
+    /// Turn Microsoft Defender SmartScreen on (app/file via Explorer + GPO, plus Edge) at the
+    /// non-blocking <c>Warn</c> level, so a user can still proceed past a prompt. Safe: no reboot,
+    /// no driver dependency, no brick risk — so it is applied on every PC regardless of the risky
+    /// hardening (HVCI / Controlled Folder Access). Only drifted values are written. Set
+    /// <c>ALPHA_AV_SMARTSCREEN=false</c> to turn it off (the policy values are then removed).
+    /// </summary>
+    private static void EnsureSmartScreen(List<string> changed, List<string> errors)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var v = Environment.GetEnvironmentVariable("ALPHA_AV_SMARTSCREEN");
+        var enabled = string.IsNullOrEmpty(v) ||
+                      !(v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0" ||
+                        v.Equals("off", StringComparison.OrdinalIgnoreCase));
+        if (!enabled) { RemoveSmartScreen(changed, errors); return; }
+
+        SetRegValue(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer", "SmartScreenEnabled",
+            RegistryValueKind.String, "Warn", "smartscreen:explorer", changed, errors);
+        SetRegValue(@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen",
+            RegistryValueKind.DWord, 1, "smartscreen:policy_enable", changed, errors);
+        SetRegValue(@"SOFTWARE\Policies\Microsoft\Windows\System", "ShellSmartScreenLevel",
+            RegistryValueKind.String, "Warn", "smartscreen:policy_level", changed, errors);
+        SetRegValue(@"SOFTWARE\Policies\Microsoft\Edge", "SmartScreenEnabled",
+            RegistryValueKind.DWord, 1, "smartscreen:edge", changed, errors);
+        SetRegValue(@"SOFTWARE\Policies\Microsoft\Edge", "SmartScreenPuaEnabled",
+            RegistryValueKind.DWord, 1, "smartscreen:edge_pua", changed, errors);
+    }
+
+    /// <summary>Undo <see cref="EnsureSmartScreen"/>: drop the SmartScreen policy values the guard
+    /// set (tracker removal / switch off). The Explorer app/file value is left alone — Windows
+    /// defaults it to Warn and it is the ordinary user-facing setting.</summary>
+    private static void RemoveSmartScreen(List<string> changed, List<string> errors)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        (string Path, string Name)[] vals =
+        [
+            (@"SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen"),
+            (@"SOFTWARE\Policies\Microsoft\Windows\System", "ShellSmartScreenLevel"),
+            (@"SOFTWARE\Policies\Microsoft\Edge", "SmartScreenEnabled"),
+            (@"SOFTWARE\Policies\Microsoft\Edge", "SmartScreenPuaEnabled"),
+        ];
+        foreach (var (path, name) in vals)
+        {
+            try
+            {
+                using var k = Registry.LocalMachine.OpenSubKey(path, writable: true);
+                if (k?.GetValue(name) is not null)
+                {
+                    k.DeleteValue(name, throwOnMissingValue: false);
+                    changed.Add("smartscreen_remove:" + name);
+                }
+            }
+            catch (Exception ex) { errors.Add("smartscreen_remove:" + name + ": " + ex.GetType().Name); }
+        }
+    }
+
+    /// <summary>Write one HKLM value only when missing or different; creates the subkey if needed.</summary>
+    private static void SetRegValue(string path, string name, RegistryValueKind kind, object value,
+        string label, List<string> changed, List<string> errors)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            using var k = Registry.LocalMachine.CreateSubKey(path, writable: true);
+            if (k is null) { errors.Add(label + ": open failed"); return; }
+            var cur = k.GetValue(name);
+            var same = kind == RegistryValueKind.DWord
+                ? cur is int ci && ci == (int)value
+                : cur is string cs && string.Equals(cs, (string)value, StringComparison.OrdinalIgnoreCase);
+            if (same) return;
+            k.SetValue(name, value, kind);
+            changed.Add(label);
+        }
+        catch (Exception ex) { errors.Add(label + ": " + ex.GetType().Name); }
     }
 
     private static void RemovePolicyOverrides(List<string> changed, List<string> errors)

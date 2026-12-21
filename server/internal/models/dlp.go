@@ -111,6 +111,10 @@ type DlpAlert struct {
 	// ScreenGuard alerts (same id as screen_guard_events): camera photo / desktop screenshot.
 	HasSnapshot bool `json:"hasSnapshot"`
 	HasScreen   bool `json:"hasScreen"`
+	// Grouped view (dedup of repeats): how many identical alerts this row stands for, and
+	// the most recent one's time. OccurrenceCount is 0/omitted in the normal flat list.
+	OccurrenceCount int        `json:"occurrenceCount,omitempty"`
+	LastOccurredAt  *time.Time `json:"lastOccurredAt,omitempty"`
 }
 
 // DlpAlertEvent is one field change in the triage audit trail.

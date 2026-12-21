@@ -83,12 +83,30 @@ func NewWebSessionService(repo *repository.WebSessionRepo, rdb *goredis.Client) 
 // SetLimits wires the automatic sign-out rules.
 func (s *WebSessionService) SetLimits(fn func(ctx context.Context) (idle, max time.Duration)) { s.limits = fn }
 
+// MaxLiveSessionsPerUser caps how many concurrent live sessions one account may hold. A
+// login beyond the cap auto-revokes that account's oldest sessions, so a shared or scripted
+// login can never pile up an unbounded backlog (the live DB once held 43 for one account).
+const MaxLiveSessionsPerUser = 10
+
 // Create starts a session at login. twoFactor = a code was checked for this sign-in.
 func (s *WebSessionService) Create(ctx context.Context, userID, ip, userAgent string, expiresAt time.Time, twoFactor bool) (string, error) {
 	if len(userAgent) > 400 {
 		userAgent = userAgent[:400]
 	}
-	return s.repo.Create(ctx, userID, ip, userAgent, expiresAt, twoFactor)
+	id, err := s.repo.Create(ctx, userID, ip, userAgent, expiresAt, twoFactor)
+	if err != nil {
+		return "", err
+	}
+	// Keep only the newest MaxLiveSessionsPerUser sessions for this account (the one just
+	// created is the newest, so it always survives). Best-effort: a prune failure must not
+	// fail the login.
+	if pruned, perr := s.repo.PruneToCap(ctx, userID, MaxLiveSessionsPerUser, "", SessionReasonExpired); perr != nil {
+		log.Printf("[sessions] prune-to-cap for user %s: %v", userID, perr)
+	} else if len(pruned) > 0 {
+		log.Printf("[sessions] user %s exceeded %d sessions; auto-revoked %d oldest", userID, MaxLiveSessionsPerUser, len(pruned))
+		s.afterRevoke(ctx, pruned, SessionReasonExpired)
+	}
+	return id, nil
 }
 
 // overLimit returns the sign-out reason when a session passed an automatic limit ("" = fine).

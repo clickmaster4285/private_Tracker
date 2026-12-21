@@ -2765,6 +2765,9 @@ export interface DlpAlert {
   /** ScreenGuard alerts: camera photo / desktop screenshot (same id as the ScreenGuard event). */
   hasSnapshot?: boolean;
   hasScreen?: boolean;
+  /** Grouped (dedup) view: how many identical alerts this row stands for, and the most recent one's time. */
+  occurrenceCount?: number;
+  lastOccurredAt?: string;
 }
 
 /** Alert counts of one employee on one system, or of a whole system. */
@@ -3102,6 +3105,8 @@ export const dlpApi = {
       noPc?: string;
       /** '1' = only alerts raised while nobody was signed in. */
       noEmployee?: string;
+      /** '1' = collapse identical repeats (same PC, type, severity, employee) into one row with a count. */
+      grouped?: string;
       dateFrom?: string; dateTo?: string;
       page?: number; perPage?: number;
     }) =>
