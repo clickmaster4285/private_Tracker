@@ -52,6 +52,8 @@ $vh = Join-Path $env:ProgramData 'AlphaAITracker'
 Get-Content (Join-Path $vh 'vision-host.log') -Tail 25
 S 'Face Gate screen log (last 40 lines)'
 Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\gate.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 }
+S 'Face lock steps per employee (last 30 lines each)'
+Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\face-lock.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 30 }
 S 'Tracker start-up per employee (ready / ScreenGuard lines, last 15 each)'
 Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\dotnetrunlog.txt' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Select-String -Path $_.FullName -Pattern 'Tracker ready|ScreenGuard' | Select-Object -Last 15 | ForEach-Object { $_.Line } }
 S 'Lock screen shell settings (saved earlier values, per account SID)'

@@ -105,8 +105,11 @@ public sealed class FaceVerifyController : IDisposable
             StatusDetail = "Loading your face data.";
             RaiseChanged();
 
+            FaceLockLog.Write("lock opened");
+
             _session = FaceVerifySession.TryRead();
             (ReasonTitle, ReasonDetail, ReasonIsWarning) = DescribeTrigger(_session?.Trigger);
+            FaceLockLog.Write($"session employee={_session?.EmployeeId} trigger={_session?.Trigger}");
             if (_session == null || string.IsNullOrWhiteSpace(_session.EmployeeId))
             {
                 StatusTitle = "Cannot verify";
@@ -118,6 +121,10 @@ public sealed class FaceVerifyController : IDisposable
             // Shift gate: outside the employee's shift the camera never starts and the PC
             // stays locked until the shift opens (re-checked every 30 s).
             await WaitForShiftWindowAsync(_session.EmployeeId, _cts.Token);
+            FaceLockLog.Write("shift ok");
+            // Live camera picture at once (vision host / tracker frames — no model is needed to show
+            // it). Everything below loads behind the picture; the face check starts when ready.
+            StartEarlyPreview();
 
             _store = new FaceBiometricStore();
             await _store.InitializeAsync(_cts.Token);
@@ -188,14 +195,10 @@ public sealed class FaceVerifyController : IDisposable
 
             // Order at sign-in / tracker restart: 1) this lock is up, 2) everything loads (camera,
             // phone + person detection), 3) only then the face check — so the PC never opens with
-            // protection still starting.
-            await WaitTrackerReadyAsync(_cts.Token);
-
-            StatusTitle = _mode == "first" ? "First-time face check (local only)" : "Look at the camera";
-            StatusDetail = "Loading the camera and the face recognition models.";
-            RaiseChanged();
-
+            // protection still starting. The face models load AT THE SAME TIME as step 2 (they used
+            // to wait for it), so the face check can start the moment the tracker is ready.
             await EnsureOrtLoadableAsync(_cts.Token);
+            FaceLockLog.Write("onnx ok");
 
             // Webcam monitoring on: the tracker owns the camera and shares its picture. Never take
             // the camera from it (that switched the camera off and on right after sign-in) — wait
@@ -220,8 +223,25 @@ public sealed class FaceVerifyController : IDisposable
                 RequireHeadTurn = _requireHeadTurn,
                 RequiredGesture = _challengeGesture,
             };
-            await Task.Run(() => _engine.Initialize(templates, _effectiveThreshold,
-                floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0), _cts.Token);
+            var engine = _engine;
+            var initTask = Task.Run(() =>
+            {
+                engine.Initialize(templates, _effectiveThreshold,
+                    floor: Math.Min(0.8, _effectiveThreshold), ownerMargin: 0);
+                FaceLockLog.Write("face models loaded");
+            }, _cts.Token);
+
+            await WaitTrackerReadyAsync(_cts.Token);
+            FaceLockLog.Write("tracker ready");
+
+            StatusTitle = _mode == "first" ? "First-time face check (local only)" : "Look at the camera";
+            StatusDetail = "Getting the face check ready.";
+            RaiseChanged();
+            await initTask;
+
+            // The engine's own preview takes over from the early picture (same frames, no gap).
+            await StopEarlyPreviewAsync();
+            FaceLockLog.Write("face check started");
 
             StatusDetail = _mode == "first"
                 ? $"Step {_poseIndex + 1} of {_poseQueue.Count}: {FacePoseCatalog.Label(CurrentPoseId() ?? "front")}"
@@ -355,6 +375,69 @@ public sealed class FaceVerifyController : IDisposable
             try { await Task.Delay(delayMs, ct); }
             catch (OperationCanceledException) { return; }
         }
+    }
+
+    private CancellationTokenSource? _earlyPreviewCts;
+    private Task? _earlyPreview;
+    private bool _earlyFirstFrameLogged;
+
+    /// <summary>
+    /// Live camera picture from the moment the lock opens: reads the frames the vision host (or the
+    /// tracker) already publishes — no camera open, no model. Stopped when the face check's own
+    /// preview takes over. Waits quietly while no frames are published yet.
+    /// </summary>
+    private void StartEarlyPreview()
+    {
+        if (_earlyPreview != null || !OperatingSystem.IsWindows()) return;
+        _earlyPreviewCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        var ct = _earlyPreviewCts.Token;
+        _earlyPreview = Task.Run(async () =>
+        {
+            WebcamSharedMemoryReader? reader = null;
+            var delayMs = ResolvePreviewDelayMs();
+            try
+            {
+                while (!ct.IsCancellationRequested && !_allowClose)
+                {
+                    try
+                    {
+                        if (reader == null && (WebcamSharedMemoryReader.IsVisionHostActive()
+                                               || WebcamSharedMemoryReader.IsProducerActive()))
+                            reader = new WebcamSharedMemoryReader();
+                        if (reader != null && reader.TryReadLatest(out var frame) && frame != null)
+                        {
+                            if (!_earlyFirstFrameLogged)
+                            {
+                                _earlyFirstFrameLogged = true;
+                                FaceLockLog.Write("camera picture shown");
+                            }
+                            var handlers = PreviewFrame;
+                            if (handlers == null) frame.Dispose();
+                            else
+                            {
+                                try { handlers.Invoke(frame); }
+                                catch { frame.Dispose(); }
+                            }
+                        }
+                    }
+                    catch { /* next frame */ }
+                    await Task.Delay(delayMs, ct);
+                }
+            }
+            catch (OperationCanceledException) { /* handed over */ }
+            finally { reader?.Dispose(); }
+        });
+    }
+
+    private async Task StopEarlyPreviewAsync()
+    {
+        var task = _earlyPreview;
+        if (task == null) return;
+        try { _earlyPreviewCts?.Cancel(); } catch { /* disposed */ }
+        try { await task; } catch { /* ignore */ }
+        _earlyPreview = null;
+        _earlyPreviewCts?.Dispose();
+        _earlyPreviewCts = null;
     }
 
     /// <summary>Default 15 fps preview. <c>ALPHA_FACE_PREVIEW_FPS</c> (5–30).</summary>

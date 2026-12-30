@@ -89,7 +89,10 @@ public sealed class TrackerReadySignal : BackgroundService
         {
             var emp = await _store.GetEmployeeInfoAsync(ct);
             if (emp is null || string.IsNullOrWhiteSpace(emp.EmployeeId)) return "the tracker sign-in";
-            if (RuntimeFeatureFlags.Webcam(_config) && !_webcam.IsActive) return "the camera";
+            // The vision host (service) has the camera running from boot: the camera is there even
+            // while this tracker's reader is still starting.
+            if (RuntimeFeatureFlags.Webcam(_config) && !_webcam.IsActive
+                && !client.Core.WebcamSharedMemoryReader.IsVisionHostActive()) return "the camera";
             if (RuntimeFeatureFlags.ScreenGuard(_config) && RuntimeFeatureFlags.Webcam(_config)
                 // The vision host (service, models loaded since boot) already runs phone / person
                 // detection for this employee: the tracker loads no model of its own then, so its
