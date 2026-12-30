@@ -440,6 +440,19 @@ if (args.Contains("--lock-preview"))
     return;
 }
 
+// Vision host (LocalSystem, Session 0, started by the DLP service): owns the webcam from boot and
+// shares its picture machine-wide (stage A of the 0-second sign-in redesign; pilot only).
+if (args.Contains("--vision-host"))
+{
+    if (!OperatingSystem.IsWindows())
+        return;
+    EnvLoader.Load();
+    var parentArg = args.FirstOrDefault(a => a.StartsWith("--parent=", StringComparison.Ordinal));
+    var parentPid = int.TryParse(parentArg?["--parent=".Length..], out var pp) ? pp : 0;
+    Environment.ExitCode = client.Services.VisionHost.VisionHostRunner.Run(parentPid);
+    return;
+}
+
 // Face Gate screen: the only program of the hidden AlphaGate account (its Windows shell).
 // Recognises the employee at the camera and asks the DLP service to open their profile.
 if (args.Contains("--face-gate"))

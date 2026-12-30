@@ -46,6 +46,23 @@ foreach ($u in Get-ChildItem HKU:\ | Where-Object { $_.PSChildName -match '^S-1-
     "   $($_.PSChildName -replace '#','\')   start $start   stop $stop"
   }
 }
+S 'Vision host (camera owned by the service from boot; pilot)'
+$vh = Join-Path $env:ProgramData 'AlphaAITracker'
+"status: " + (Get-Content (Join-Path $vh 'dlp\vision_host.json') -Raw)
+Get-Content (Join-Path $vh 'vision-host.log') -Tail 25
+S 'Face Gate screen log (last 40 lines)'
+Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\gate.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 40 }
+S 'Tracker start-up per employee (ready / ScreenGuard lines, last 15 each)'
+Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\dotnetrunlog.txt' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Select-String -Path $_.FullName -Pattern 'Tracker ready|ScreenGuard' | Select-Object -Last 15 | ForEach-Object { $_.Line } }
+S 'Lock screen shell settings (saved earlier values, per account SID)'
+$ls = Join-Path $vh 'dlp\lock_shell.json'; if (Test-Path $ls) { Get-Content $ls -Raw } else { 'none written yet' }
+Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {
+  $h = $_.PSChildName
+  $w = (Get-ItemProperty "Registry::HKEY_USERS\$h\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ErrorAction SilentlyContinue).NoWinKeys
+  $t = (Get-ItemProperty "Registry::HKEY_USERS\$h\Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad" -ErrorAction SilentlyContinue).ThreeFingerTapEnabled
+  $n = (Get-ItemProperty "Registry::HKEY_USERS\$h\Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" -ErrorAction SilentlyContinue).NoToastApplicationNotification
+  "  $h  NoWinKeys=$w  ThreeFingerTap=$t  NoToasts=$n"
+}
 S 'Local accounts (name, enabled, administrator)'
 $admSid = 'S-1-5-32-544'
 $adm = @(Get-CimInstance Win32_Group -Filter "LocalAccount=True AND SID='$admSid'" | ForEach-Object { Get-CimAssociatedInstance -InputObject $_ -ResultClassName Win32_UserAccount } | ForEach-Object { $_.Name })

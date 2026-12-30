@@ -528,6 +528,10 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	// Face Gate one-time password (F2 on the gate screen): checked here, works once (migration 122).
 	machineSelf.POST("/gate-otp/verify", machineHandler.VerifyGateOtp)
+	// Face Gate shift check: shifts of every employee assigned to this PC, same answer as
+	// /schedules/me, so the gate knows the shift of someone who never signed in here before.
+	machineHandler.SetShiftService(timeAttendanceService)
+	machineSelf.GET("/shifts", machineHandler.MachineShifts)
 	machineSelf.POST("/heartbeat", machineHandler.Heartbeat) // every 15 s: "this PC is alive"
 	machineSelf.POST("/goodbye", machineHandler.Goodbye)     // last message before a clean stop
 	machineSelf.GET("/dlp/policy", machineHandler.DlpPolicy)
@@ -539,6 +543,11 @@ func main() {
 	// HEAD = same headers (X-Content-SHA256, size) without the body: the PC checks its cached
 	// face-gate model against the server's hash and re-downloads only a broken copy.
 	machineSelf.HEAD("/face-models/packages/:packageId", faceHandler.DownloadModelPackage)
+	// Vision host (tracker service, no employee signed in yet): the ScreenGuard models with the PC's
+	// own token, so phone / person detection is loaded at boot (same files as the device route).
+	machineSelf.GET("/screen-guard/models", screenGuardHandler.ListModels)
+	machineSelf.GET("/screen-guard/models/:name", screenGuardHandler.DownloadModel)
+	machineSelf.HEAD("/screen-guard/models/:name", screenGuardHandler.DownloadModel)
 	// Live alert feed: every new alert → web pop-up, bell, flashing page (migration 100 trigger).
 	alertFeed := handlers.NewAlertFeedHandler(pool, accessChecker)
 	alertFeed.Start(sweepCtx)

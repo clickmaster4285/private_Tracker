@@ -196,7 +196,14 @@ public sealed class FaceRecognitionEngine : IDisposable
         // Preferred: read the tracker's frames from shared memory (camera already running, no
         // second open). The tracker may still be starting / reopening the camera right after
         // sign-in, so give it a few seconds before falling back.
-        if (DirectCameraOnly)
+        if (WebcamSharedMemoryReader.IsVisionHostActive()
+            || (VisionHostStatus.Starting() && VisionHostStatus.WaitForPicture(8000)))
+        {
+            // Vision host (LocalSystem) owns the camera from boot: everyone reads its picture,
+            // the Face Gate included — the camera is never closed and re-opened at sign-in.
+            UseVisionHostFrames();
+        }
+        else if (DirectCameraOnly)
         {
             OpenCameraDirect();
         }
@@ -227,12 +234,30 @@ public sealed class FaceRecognitionEngine : IDisposable
     private const int SharedFrameStaleMs = 1500;
     private long _lastSharedFrameAt;
     private long _handoffRefreshedAt;
+    private long _hostCheckedAt;
 
     /// <summary>
     /// Fallback: ask the tracker to release the camera (it closes it within ~1 s), then open it here.
     /// </summary>
+    private void UseVisionHostFrames()
+    {
+        _cam?.Dispose();
+        _cam = null;
+        _shmReader?.Dispose();
+        _shmReader = new WebcamSharedMemoryReader();
+        _useSharedMemory = true;
+        _lastSharedFrameAt = Environment.TickCount64;
+        Console.Error.WriteLine("[face] Using the vision host's webcam picture (camera owned by the service)");
+    }
+
     private void OpenCameraDirect()
     {
+        // The vision host has the camera: opening it here would fail (and fight it) — read its picture.
+        if (WebcamSharedMemoryReader.IsVisionHostActive())
+        {
+            UseVisionHostFrames();
+            return;
+        }
         _shmReader?.Dispose();
         _shmReader = null;
         _useSharedMemory = false;
@@ -476,6 +501,19 @@ public sealed class FaceRecognitionEngine : IDisposable
                 catch (Exception ex) { Console.Error.WriteLine($"[face] Direct camera failed: {ex.Message}"); }
             }
             return false;
+        }
+
+        // Direct mode, but the vision host now sends its picture (it started after us — update /
+        // restart race): two camera owners give a black picture, so switch to the host's frames.
+        if (Environment.TickCount64 - _hostCheckedAt > 2000)
+        {
+            _hostCheckedAt = Environment.TickCount64;
+            if (WebcamSharedMemoryReader.IsVisionHostActive())
+            {
+                Console.Error.WriteLine("[face] The vision host is sending its picture — releasing our own camera and using it");
+                UseVisionHostFrames();
+                return false;
+            }
         }
 
         // Direct mode: keep the hand-off request fresh so the tracker does not reopen the camera.

@@ -56,6 +56,17 @@ public static class FaceVerifyLauncher
         if (FaceVerifySession.IsVerifyProcessRunning()) return;
         if (string.IsNullOrWhiteSpace(info.EmployeeId)) return;
 
+        // Vision host PCs: the gate just recognised this employee by face and the same camera kept
+        // running (phone / person detection already live) → no second face check, desktop at once.
+        if (RuntimeFeatureFlags.FaceGateOn && trigger is ("login" or "boot")
+            && GateHandoff.TryConsume(info.EmployeeId, Environment.UserName,
+                client.Core.WebcamSharedMemoryReader.IsVisionHostActive(), DateTime.UtcNow))
+        {
+            FaceVerifySuccessGate.MarkSuccess(info.EmployeeId);
+            Console.Error.WriteLine($"[face] Sign-in by the Face Gate ({info.EmployeeId}) with the vision host live — no second face check");
+            return;
+        }
+
         // Supervisor owns spawn + crash relaunch (fail-closed).
         GetSupervisor(config).RequestLaunch(info, trigger);
     }

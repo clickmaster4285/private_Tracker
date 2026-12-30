@@ -71,6 +71,9 @@ type MachineHandler struct {
 
 	// Org desktop wallpaper: "wallpaper" object in the sync answer (wallpaper_handler.go).
 	wallpaper *services.WallpaperService
+
+	// Shifts of every employee assigned to the PC, same code as /schedules/me (machine_shifts.go).
+	shifts *services.TimeAttendanceService
 }
 
 // NewMachineHandler creates the handler. installKey empty = PC registration is turned off.

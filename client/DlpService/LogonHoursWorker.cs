@@ -55,6 +55,15 @@ internal sealed class LogonHoursWorker : BackgroundService
             var forceRefresh = false;
             try
             {
+                await RefreshAssignedShiftsAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception ex)
+            {
+                _log.LogDebug(ex, "Assigned-employee shift download failed");
+            }
+            try
+            {
                 await RunOnceAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
@@ -132,6 +141,85 @@ internal sealed class LogonHoursWorker : BackgroundService
         _cfg.SingleSessionExemptUsers.Any(u =>
             u.Equals(user, StringComparison.OrdinalIgnoreCase) ||
             u.EndsWith("\\" + user, StringComparison.OrdinalIgnoreCase));
+
+    // ── shifts of every employee assigned to this PC (machine token) ─────────
+
+    private DateTimeOffset _assignedShiftsNextTry = DateTimeOffset.MinValue;
+    private string _assignedShiftsLast = "";
+
+    /// <summary>
+    /// Fills the shift store for EVERY employee assigned to this PC, including those who never
+    /// signed in here (no profile token yet), from <c>GET /machines/self/shifts</c>. The server
+    /// answers it with the same code as <c>/schedules/me</c>. The Face Gate then knows the shift
+    /// of whoever looks at the camera and refuses "no shift" / "outside shift" at the gate,
+    /// instead of opening the profile and leaving the tracker to sign them out 60 s later.
+    /// The gate's rules are unchanged; only the data it reads is now always there.
+    /// Server without the route (404): tried again after 30 min. Offline: the store keeps what it has.
+    /// </summary>
+    private async Task RefreshAssignedShiftsAsync(CancellationToken ct)
+    {
+        if (DateTimeOffset.UtcNow < _assignedShiftsNextTry) return;
+        if (MachineAccountWorker.CurrentMachineAuth(_cfg) is not { } auth) return;
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{auth.ServerUrl}/api/v1/machines/self/shifts");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        using var resp = await _http.CreateClient("dlp").SendAsync(req, timeout.Token);
+        if (resp.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            _assignedShiftsNextTry = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(30); // older server
+            return;
+        }
+        if (!resp.IsSuccessStatusCode) return;
+
+        var entries = ParseAssignedShifts(await resp.Content.ReadAsStringAsync(timeout.Token));
+        foreach (var e in entries)
+            ShiftStore.Save(e.EmployeeId, e.NoShift ? null : e.ScheduleJson);
+
+        var summary = string.Join(" ", entries.Select(e => e.EmployeeId + (e.NoShift ? ":no_shift" : ":shift")));
+        if (summary != _assignedShiftsLast)
+        {
+            _log.LogInformation("Shifts of this PC's employees stored: {Summary}", summary.Length > 0 ? summary : "(none assigned)");
+            _assignedShiftsLast = summary;
+        }
+    }
+
+    internal readonly record struct AssignedShift(string EmployeeId, bool NoShift, string? ScheduleJson);
+
+    /// <summary>
+    /// Reads the <c>/machines/self/shifts</c> answer. A schedule is kept only when it parses as a
+    /// shift (same rule as the per-profile download); anything unreadable is skipped, so the store
+    /// keeps its earlier copy for that employee.
+    /// </summary>
+    internal static List<AssignedShift> ParseAssignedShifts(string json)
+    {
+        var list = new List<AssignedShift>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("shifts", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return list;
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                var id = item.TryGetProperty("employeeId", out var i) && i.ValueKind == JsonValueKind.String ? i.GetString() ?? "" : "";
+                if (id.Length == 0) continue;
+                var noShift = item.TryGetProperty("noShift", out var n) && n.ValueKind == JsonValueKind.True;
+                if (noShift)
+                {
+                    list.Add(new AssignedShift(id, true, null));
+                    continue;
+                }
+                if (!item.TryGetProperty("schedule", out var s) || s.ValueKind != JsonValueKind.Object) continue;
+                var raw = s.GetRawText();
+                if (ParseShift(raw) == null) continue;
+                list.Add(new AssignedShift(id, false, raw));
+            }
+        }
+        catch (JsonException) { /* unreadable answer: keep what the store has */ }
+        return list;
+    }
 
     // ── shift source ────────────────────────────────────────────────────────
 

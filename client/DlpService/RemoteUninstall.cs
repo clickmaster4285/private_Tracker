@@ -146,6 +146,7 @@ internal static class RemoteUninstall
         Step("delete_block", () => { var r = DeleteBlockAclEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("file_transfer", () => { var r = FileTransferEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
         Step("startup_apps", () => { var r = StartupAppEnforcer.Clear(); return $"changed={r.Changed} {r.Detail}"; });
+        Step("lock_shell", () => LockShellHardening.ClearAll(log));
         if (includeWallpaper)
             Step("wallpaper", () =>
             {

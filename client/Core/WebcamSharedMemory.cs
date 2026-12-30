@@ -17,6 +17,14 @@ public static class WebcamSharedMemory
 {
     // v2: per-slot metadata + seqlock (v1 shared one size field for both slots).
     public const string MapName = "Local\\AlphaAI_Webcam_Frame_v2";
+    /// <summary>
+    /// Machine-wide channel of the vision host (<c>client.exe --vision-host</c>, LocalSystem, Session 0):
+    /// it owns the camera from boot and every session (Face Gate, the employee's tracker, the face
+    /// lock) reads this picture. Readers prefer it over the per-session <see cref="MapName"/>.
+    /// Only SYSTEM / Administrators can write it; signed-in users can only read.
+    /// </summary>
+    public const string GlobalMapName = "Global\\AlphaAI_Webcam_Frame_v2";
+    internal const string GlobalSddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
     public const int Magic = 0x4D414357; // "WCAM"
     public const int Version = 2;
     public const int MaxSlotBytes = 1920 * 1080 * 4; // ~8.3 MB per slot
@@ -67,11 +75,24 @@ public unsafe sealed class WebcamSharedMemoryWriter : IDisposable
     private long _frameNumber;
     private bool _disposed;
 
-    public WebcamSharedMemoryWriter()
+    private IntPtr _globalSection; // native section handle that carries the Global\ ACL
+
+    public WebcamSharedMemoryWriter() : this(global: false) { }
+
+    /// <param name="global">true = the machine-wide vision-host channel (needs LocalSystem /
+    /// SeCreateGlobalPrivilege); false = this sign-in only (the tracker).</param>
+    public WebcamSharedMemoryWriter(bool global)
     {
         if (!OperatingSystem.IsWindows()) return;
         try
         {
+            if (global)
+            {
+                _globalSection = GlobalSection.Create(WebcamSharedMemory.GlobalMapName,
+                    WebcamSharedMemory.TotalMappedSize, WebcamSharedMemory.GlobalSddl);
+                _mmf = MemoryMappedFile.OpenExisting(WebcamSharedMemory.GlobalMapName, MemoryMappedFileRights.ReadWrite);
+            }
+            else
             _mmf = MemoryMappedFile.CreateOrOpen(
                 WebcamSharedMemory.MapName,
                 WebcamSharedMemory.TotalMappedSize,
@@ -159,84 +180,73 @@ public unsafe sealed class WebcamSharedMemoryWriter : IDisposable
         _mmf?.Dispose();
         _accessor = null;
         _mmf = null;
+        if (_globalSection != IntPtr.Zero) { GlobalSection.Close(_globalSection); _globalSection = IntPtr.Zero; }
     }
 }
 
-/// <summary>Consumer: copies the newest complete frame into an OpenCV BGR <c>Mat</c>.</summary>
+/// <summary>Creates a named pagefile-backed section with an explicit security descriptor
+/// (.NET's MemoryMappedFile has no ACL overload any more).</summary>
+internal static class GlobalSection
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES { public int nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileMappingW(IntPtr hFile, ref SECURITY_ATTRIBUTES sa, uint protect,
+        uint maxHigh, uint maxLow, string name);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision,
+        out IntPtr sd, IntPtr sdSize);
+
+    [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr mem);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr h);
+
+    private const uint PAGE_READWRITE = 0x04;
+    private static readonly IntPtr InvalidHandle = new(-1);
+
+    public static IntPtr Create(string name, long size, string sddl)
+    {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out var sd, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "security descriptor");
+        try
+        {
+            var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(), lpSecurityDescriptor = sd };
+            var h = CreateFileMappingW(InvalidHandle, ref sa, PAGE_READWRITE, (uint)(size >> 32), (uint)(size & 0xFFFFFFFF), name);
+            if (h == IntPtr.Zero)
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "CreateFileMapping " + name);
+            return h;
+        }
+        finally { LocalFree(sd); }
+    }
+
+    public static void Close(IntPtr h) { try { CloseHandle(h); } catch { /* ignore */ } }
+}
+
+/// <summary>Consumer: copies the newest complete frame into an OpenCV BGR <c>Mat</c>.
+/// Reads the vision host's machine-wide picture when it is live, else this sign-in's tracker.</summary>
 public unsafe sealed class WebcamSharedMemoryReader : IDisposable
 {
-    private MemoryMappedFile? _mmf;
-    private MemoryMappedViewAccessor? _accessor;
-    private byte* _ptr;
+    private readonly MapView _global = new(WebcamSharedMemory.GlobalMapName);
+    private readonly MapView _local = new(WebcamSharedMemory.MapName);
     private bool _disposed;
 
     /// <summary>Frame number of the last frame returned (to tell new frames from repeats).</summary>
     public long LastFrameNumber { get; private set; } = -1;
 
-    public WebcamSharedMemoryReader()
-    {
-        if (OperatingSystem.IsWindows()) TryOpen();
-    }
+    /// <summary>True when the last frame came from the vision host (machine-wide channel).</summary>
+    public bool LastFromVisionHost { get; private set; }
 
-    /// <summary>Opens the mapping if the producer has created it. Safe to call repeatedly.</summary>
-    private bool TryOpen()
-    {
-        if (_ptr != null) return true;
-        if (_disposed || !OperatingSystem.IsWindows()) return false;
-        try
-        {
-            _mmf = MemoryMappedFile.OpenExisting(WebcamSharedMemory.MapName, MemoryMappedFileRights.Read);
-            _accessor = _mmf.CreateViewAccessor(0, WebcamSharedMemory.TotalMappedSize, MemoryMappedFileAccess.Read);
-            byte* ptr = null;
-            _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
-            _ptr = ptr;
-            return true;
-        }
-        catch
-        {
-            CloseMapping(); // not there yet — try again on the next read (never permanently dead)
-            return false;
-        }
-    }
+    public WebcamSharedMemoryReader() { }
 
-    private void CloseMapping()
-    {
-        if (_ptr != null && _accessor != null)
-        {
-            try { _accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { /* ignore */ }
-        }
-        _ptr = null;
-        _accessor?.Dispose();
-        _mmf?.Dispose();
-        _accessor = null;
-        _mmf = null;
-    }
+    /// <summary>True when a producer (vision host or this sign-in's tracker) wrote a frame within
+    /// <paramref name="maxAgeMs"/>.</summary>
+    public static bool IsProducerActive(int maxAgeMs = 2000) =>
+        MapView.IsFresh(WebcamSharedMemory.GlobalMapName, maxAgeMs) || MapView.IsFresh(WebcamSharedMemory.MapName, maxAgeMs);
 
-    /// <summary>True when a producer wrote a frame within <paramref name="maxAgeMs"/>.</summary>
-    public static bool IsProducerActive(int maxAgeMs = 2000)
-    {
-        if (!OperatingSystem.IsWindows()) return false;
-        try
-        {
-            using var mmf = MemoryMappedFile.OpenExisting(WebcamSharedMemory.MapName, MemoryMappedFileRights.Read);
-            using var acc = mmf.CreateViewAccessor(0, WebcamSharedMemory.HeaderSize, MemoryMappedFileAccess.Read);
-            byte* ptr = null;
-            acc.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
-            try
-            {
-                var header = (WebcamSharedMemory.SharedHeader*)ptr;
-                return IsFresh(header, maxAgeMs);
-            }
-            finally
-            {
-                acc.SafeMemoryMappedViewHandle.ReleasePointer();
-            }
-        }
-        catch
-        {
-            return false;
-        }
-    }
+    /// <summary>True when the vision host (LocalSystem, owns the camera from boot) is publishing.</summary>
+    public static bool IsVisionHostActive(int maxAgeMs = 2000) =>
+        MapView.IsFresh(WebcamSharedMemory.GlobalMapName, maxAgeMs);
 
     /// <summary>Wait up to <paramref name="timeoutMs"/> for a producer (e.g. the tracker reopening the camera).</summary>
     public static bool WaitForProducer(int timeoutMs, int maxAgeMs = 2000)
@@ -250,95 +260,182 @@ public unsafe sealed class WebcamSharedMemoryReader : IDisposable
         }
     }
 
-    private static bool IsFresh(WebcamSharedMemory.SharedHeader* header, int maxAgeMs)
-    {
-        if (Volatile.Read(ref header->Magic) != WebcamSharedMemory.Magic) return false;
-        if (header->Version != WebcamSharedMemory.Version) return false;
-        var age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Volatile.Read(ref header->HeartbeatUnixMs);
-        return age >= 0 && age <= maxAgeMs;
-    }
-
     /// <summary>
-    /// Copies the newest complete frame into a new BGR <c>Mat</c> (caller disposes).
-    /// False when there is no fresh frame or the producer kept overwriting it (retry later).
+    /// Copies the newest complete frame into a new BGR <c>Mat</c> (caller disposes). The vision
+    /// host's picture wins when it is live. False when there is no fresh frame (retry later).
     /// </summary>
     public bool TryReadLatest(out OpenCvSharp.Mat? frameBgr, int maxAgeMs = 2000)
     {
         frameBgr = null;
         if (_disposed || !OperatingSystem.IsWindows()) return false;
-        if (_ptr == null && !TryOpen()) return false;
-
-        var header = (WebcamSharedMemory.SharedHeader*)_ptr;
-        try
+        if (_global.TryRead(out frameBgr, out var no, maxAgeMs))
         {
-            if (!IsFresh(header, maxAgeMs))
-            {
-                // Producer gone (tracker restarted / camera closed): drop the mapping so the next
-                // call opens the new one a restarted producer creates.
-                if (Volatile.Read(ref header->Magic) != WebcamSharedMemory.Magic)
-                    CloseMapping();
-                return false;
-            }
-
-            for (var attempt = 0; attempt < 4; attempt++)
-            {
-                var index = Volatile.Read(ref header->ActiveSlot) == 1 ? 1 : 0;
-                var slot = WebcamSharedMemory.Slot(header, index);
-
-                var seq1 = Volatile.Read(ref slot->Seq);
-                if ((seq1 & 1) != 0) continue; // being written — take the other / retry
-                Interlocked.MemoryBarrier();
-
-                var w = slot->Width;
-                var h = slot->Height;
-                var stride = slot->Stride;
-                var format = slot->Format;
-                var frameNo = slot->FrameNumber;
-                var bpp = format == WebcamSharedMemory.FormatBgra32 ? 4 : 3;
-                if (w <= 0 || h <= 0 || stride < w * bpp || (long)stride * h > WebcamSharedMemory.MaxSlotBytes)
-                    return false;
-
-                var mat = new OpenCvSharp.Mat(h, w, bpp == 4 ? OpenCvSharp.MatType.CV_8UC4 : OpenCvSharp.MatType.CV_8UC3);
-                var src = _ptr + WebcamSharedMemory.SlotOffset(index);
-                var rowBytes = w * bpp;
-                var dstStride = (long)mat.Step();
-                var dst = (byte*)mat.Data;
-                for (var y = 0; y < h; y++)
-                    Buffer.MemoryCopy(src + (long)y * stride, dst + y * dstStride, rowBytes, rowBytes);
-
-                Interlocked.MemoryBarrier();
-                if (Volatile.Read(ref slot->Seq) != seq1)
-                {
-                    mat.Dispose(); // producer lapped us mid-copy: torn — retry
-                    continue;
-                }
-
-                if (bpp == 4)
-                {
-                    var bgr = new OpenCvSharp.Mat();
-                    OpenCvSharp.Cv2.CvtColor(mat, bgr, OpenCvSharp.ColorConversionCodes.BGRA2BGR);
-                    mat.Dispose();
-                    mat = bgr;
-                }
-                frameBgr = mat;
-                LastFrameNumber = frameNo;
-                return true;
-            }
-            return false;
+            LastFrameNumber = no; LastFromVisionHost = true; return true;
         }
-        catch
+        if (_local.TryRead(out frameBgr, out no, maxAgeMs))
         {
-            frameBgr?.Dispose();
-            frameBgr = null;
-            return false;
+            LastFrameNumber = no; LastFromVisionHost = false; return true;
         }
+        return false;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        CloseMapping();
+        _global.Dispose();
+        _local.Dispose();
+    }
+
+    /// <summary>One named mapping, opened read-only on demand and re-opened after the producer restarts.</summary>
+    private sealed class MapView : IDisposable
+    {
+        private readonly string _name;
+        private MemoryMappedFile? _mmf;
+        private MemoryMappedViewAccessor? _accessor;
+        private byte* _ptr;
+        private long _nextOpenAt;
+
+        private readonly bool _throttle;
+
+        public MapView(string name)
+        {
+            _name = name;
+            _throttle = name == WebcamSharedMemory.GlobalMapName;
+        }
+
+        private bool TryOpen()
+        {
+            if (_ptr != null) return true;
+            if (!OperatingSystem.IsWindows()) return false;
+            // The machine-wide channel is absent on most PCs: do not hammer OpenExisting on every
+            // frame (2 tries/s at most). The per-session one is retried at once (face lock start-up).
+            if (_throttle && Environment.TickCount64 < _nextOpenAt) return false;
+            try
+            {
+                _mmf = MemoryMappedFile.OpenExisting(_name, MemoryMappedFileRights.Read);
+                _accessor = _mmf.CreateViewAccessor(0, WebcamSharedMemory.TotalMappedSize, MemoryMappedFileAccess.Read);
+                byte* ptr = null;
+                _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+                _ptr = ptr;
+                return true;
+            }
+            catch
+            {
+                Close();
+                _nextOpenAt = Environment.TickCount64 + 500;
+                return false;
+            }
+        }
+
+        private void Close()
+        {
+            if (_ptr != null && _accessor != null)
+            {
+                try { _accessor.SafeMemoryMappedViewHandle.ReleasePointer(); } catch { /* ignore */ }
+            }
+            _ptr = null;
+            _accessor?.Dispose();
+            _mmf?.Dispose();
+            _accessor = null;
+            _mmf = null;
+        }
+
+        public static bool IsFresh(string name, int maxAgeMs)
+        {
+            if (!OperatingSystem.IsWindows()) return false;
+            try
+            {
+                using var mmf = MemoryMappedFile.OpenExisting(name, MemoryMappedFileRights.Read);
+                using var acc = mmf.CreateViewAccessor(0, WebcamSharedMemory.HeaderSize, MemoryMappedFileAccess.Read);
+                byte* ptr = null;
+                acc.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+                try { return HeaderFresh((WebcamSharedMemory.SharedHeader*)ptr, maxAgeMs); }
+                finally { acc.SafeMemoryMappedViewHandle.ReleasePointer(); }
+            }
+            catch { return false; }
+        }
+
+        private static bool HeaderFresh(WebcamSharedMemory.SharedHeader* header, int maxAgeMs)
+        {
+            if (Volatile.Read(ref header->Magic) != WebcamSharedMemory.Magic) return false;
+            if (header->Version != WebcamSharedMemory.Version) return false;
+            var age = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - Volatile.Read(ref header->HeartbeatUnixMs);
+            return age >= 0 && age <= maxAgeMs;
+        }
+
+        public bool TryRead(out OpenCvSharp.Mat? frameBgr, out long frameNumber, int maxAgeMs)
+        {
+            frameBgr = null;
+            frameNumber = -1;
+            if (_ptr == null && !TryOpen()) return false;
+            var header = (WebcamSharedMemory.SharedHeader*)_ptr;
+            try
+            {
+                if (!HeaderFresh(header, maxAgeMs))
+                {
+                    // Producer gone (restarted / camera closed): drop the mapping so the next
+                    // call opens the new one a restarted producer creates.
+                    if (Volatile.Read(ref header->Magic) != WebcamSharedMemory.Magic)
+                        Close();
+                    return false;
+                }
+
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    var index = Volatile.Read(ref header->ActiveSlot) == 1 ? 1 : 0;
+                    var slot = WebcamSharedMemory.Slot(header, index);
+
+                    var seq1 = Volatile.Read(ref slot->Seq);
+                    if ((seq1 & 1) != 0) continue; // being written — retry
+                    Interlocked.MemoryBarrier();
+
+                    var w = slot->Width;
+                    var h = slot->Height;
+                    var stride = slot->Stride;
+                    var format = slot->Format;
+                    var frameNo = slot->FrameNumber;
+                    var bpp = format == WebcamSharedMemory.FormatBgra32 ? 4 : 3;
+                    if (w <= 0 || h <= 0 || stride < w * bpp || (long)stride * h > WebcamSharedMemory.MaxSlotBytes)
+                        return false;
+
+                    var mat = new OpenCvSharp.Mat(h, w, bpp == 4 ? OpenCvSharp.MatType.CV_8UC4 : OpenCvSharp.MatType.CV_8UC3);
+                    var src = _ptr + WebcamSharedMemory.SlotOffset(index);
+                    var rowBytes = w * bpp;
+                    var dstStride = (long)mat.Step();
+                    var dst = (byte*)mat.Data;
+                    for (var y = 0; y < h; y++)
+                        Buffer.MemoryCopy(src + (long)y * stride, dst + y * dstStride, rowBytes, rowBytes);
+
+                    Interlocked.MemoryBarrier();
+                    if (Volatile.Read(ref slot->Seq) != seq1)
+                    {
+                        mat.Dispose(); // lapped mid-copy: torn — retry
+                        continue;
+                    }
+
+                    if (bpp == 4)
+                    {
+                        var bgr = new OpenCvSharp.Mat();
+                        OpenCvSharp.Cv2.CvtColor(mat, bgr, OpenCvSharp.ColorConversionCodes.BGRA2BGR);
+                        mat.Dispose();
+                        mat = bgr;
+                    }
+                    frameBgr = mat;
+                    frameNumber = frameNo;
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                frameBgr?.Dispose();
+                frameBgr = null;
+                return false;
+            }
+        }
+
+        public void Dispose() => Close();
     }
 }
 

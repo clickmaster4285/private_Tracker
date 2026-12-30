@@ -8,6 +8,7 @@ using Xunit;
 
 namespace client.Tests;
 
+[Collection("webcam-shared-memory")]
 public class WebcamSharedMemoryTests
 {
     private static bool Write(WebcamSharedMemoryWriter writer, int w, int h, int stride, byte[] bytes)

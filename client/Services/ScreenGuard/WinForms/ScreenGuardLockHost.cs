@@ -83,6 +83,7 @@ public static class ScreenGuardLockHost
         // While the admin's message is shown, a new capture (tracker writes lock.json again) re-locks at once.
         private readonly System.Windows.Forms.Timer _relockWatch = new() { Interval = 300 };
         private bool _relocking;
+        private int _frontTicks;
 
         public LockContext()
         {
@@ -91,7 +92,14 @@ public static class ScreenGuardLockHost
             _pulse.Tick += (_, _) => Pulse();
             _relockWatch.Tick += (_, _) =>
             {
-                if (_messageMode && ScreenGuardLock.IsLocked) Relock();
+                if (_messageMode && ScreenGuardLock.IsLocked) { Relock(); return; }
+                // The face lock gives way while this message is up; keep the message itself in front
+                // (once a second, no activation fight) until OK / the auto-close.
+                if (_messageMode && _main is { IsDisposed: false } m && ++_frontTicks % 3 == 0)
+                {
+                    m.TopMost = true;
+                    m.BringToFront();
+                }
             };
 
             // Opened only to show the admin's unlock message (lock already lifted).

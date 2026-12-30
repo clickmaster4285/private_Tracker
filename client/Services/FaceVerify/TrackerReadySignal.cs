@@ -90,7 +90,11 @@ public sealed class TrackerReadySignal : BackgroundService
             var emp = await _store.GetEmployeeInfoAsync(ct);
             if (emp is null || string.IsNullOrWhiteSpace(emp.EmployeeId)) return "the tracker sign-in";
             if (RuntimeFeatureFlags.Webcam(_config) && !_webcam.IsActive) return "the camera";
-            if (RuntimeFeatureFlags.ScreenGuard(_config) && RuntimeFeatureFlags.Webcam(_config))
+            if (RuntimeFeatureFlags.ScreenGuard(_config) && RuntimeFeatureFlags.Webcam(_config)
+                // The vision host (service, models loaded since boot) already runs phone / person
+                // detection for this employee: the tracker loads no model of its own then, so its
+                // per-user model files are not needed (they never download in that mode).
+                && !client.Services.ScreenGuard.VisionHostEvents.ReadyFor(emp.EmployeeId))
             {
                 if (!client.Services.ScreenGuard.ScreenGuardModelDownloader.AllPresent())
                     return "the phone / watch / earbuds / person detection models";

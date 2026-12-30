@@ -30,6 +30,7 @@ public sealed class WebcamCaptureService : BackgroundService
 
     private VideoCapture? _cam;
     private WebcamSharedMemoryWriter? _shmWriter;
+    private DateTime? _hostWaitSince;
     private int _consecutiveReadFails;
     private volatile bool _isWebcamActive;
     private volatile bool _isWebcamAvailable;
@@ -196,9 +197,30 @@ public sealed class WebcamCaptureService : BackgroundService
                 }
             }
 
+            // 4a. Vision host (LocalSystem) owns the camera from boot: use its picture, never open
+            // the camera here (no camera off/on at sign-in). Falls back below if the host stops.
+            if (WebcamSharedMemoryReader.IsVisionHostActive())
+            {
+                if (_cam != null) CloseCamera("vision_host");
+                await RunVisionHostLoopAsync(emp.EmployeeId, ct);
+                continue;
+            }
+
             // 4. Employee is logged in according to shift -> Webcam must remain ON!
             if (_cam == null || !_cam.IsOpened())
             {
+                // The vision host is running but has not got the camera yet: leave it the camera
+                // (up to 30 s), otherwise it could never take it from us.
+                if (VisionHostStatus.Starting())
+                {
+                    _hostWaitSince ??= DateTime.UtcNow;
+                    if (DateTime.UtcNow - _hostWaitSince < TimeSpan.FromSeconds(30))
+                    {
+                        try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
+                        continue;
+                    }
+                }
+                _hostWaitSince = null;
                 if (!TryOpenCamera())
                 {
                     // Camera not available or unplugged; wait before retry
@@ -431,11 +453,98 @@ public sealed class WebcamCaptureService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Vision-host mode: copy the host's frames into <see cref="GetLatestFrame"/> (ScreenGuard, live
+    /// view) at the configured rate. Returns when the employee / shift / switches say stop (the outer
+    /// loop decides again) or when the host's picture is gone for 3 s (the outer loop then opens the
+    /// camera itself). Same-session readers already read the host's channel directly.
+    /// </summary>
+    private async Task RunVisionHostLoopAsync(string employeeId, CancellationToken ct)
+    {
+        var fps = Math.Clamp(_config.WebcamFps, 5, 30);
+        var delayMs = Math.Max(20, 1000 / fps);
+        var nextCheckAt = Environment.TickCount64 + 10_000;
+        var lastFrameAt = Environment.TickCount64;
+        using var reader = new WebcamSharedMemoryReader();
+        using var bgra = new Mat();
+        byte[]? buffer = null;
+        _logger.LogInformation("WebcamCaptureService: using the vision host's camera picture");
+        _isWebcamAvailable = true;
+        ClosedOnPurpose = false;
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                if (client.Core.TrackingStop.Stopped) { CloseCamera("tracking_stopped"); return; }
+                if (Environment.TickCount64 >= nextCheckAt)
+                {
+                    nextCheckAt = Environment.TickCount64 + 10_000;
+                    if (!RuntimeFeatureFlags.Webcam(_config)) { CloseCamera("webcam_switched_off"); return; }
+                    var curEmp = await _store.GetEmployeeInfoAsync(ct);
+                    if (curEmp == null || curEmp.EmployeeId != employeeId) { CloseCamera("employee_changed_or_signed_out"); return; }
+                    if (!RuntimeFeatureFlags.WebcamAlwaysOn(_config) && !FaceVerifyYield.ShouldYield)
+                    {
+                        var decision = ShiftUnlockGate.Evaluate(DateTimeOffset.UtcNow,
+                            (await ShiftSource.LoadAsync(employeeId, _config, ct)).Schedule, _config.FaceShiftEarlyMinutes);
+                        if (decision != null && !decision.Allowed) { CloseCamera("outside_shift"); return; }
+                    }
+                }
+
+                var sw = Stopwatch.StartNew();
+                if (reader.TryReadLatest(out var frame, 2000) && frame != null && reader.LastFromVisionHost)
+                {
+                    using (frame)
+                    {
+                        lastFrameAt = Environment.TickCount64;
+                        Cv2.CvtColor(frame, bgra, ColorConversionCodes.BGR2BGRA);
+                        var w = bgra.Width;
+                        var h = bgra.Height;
+                        _frameWidth = w;
+                        _frameHeight = h;
+                        var byteCount = w * h * 4;
+                        if (buffer == null || buffer.Length != byteCount) buffer = new byte[byteCount];
+                        Marshal.Copy(bgra.Data, buffer, 0, byteCount);
+                        var screenFrame = new ScreenFrame
+                        {
+                            Bgra = buffer,
+                            Width = w,
+                            Height = h,
+                            TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        };
+                        lock (_frameGate) _latestFrame = screenFrame;
+                        _isWebcamActive = true;
+                        Interlocked.Increment(ref _framesCaptured);
+                    }
+                }
+                else
+                {
+                    frame?.Dispose();
+                    if (Environment.TickCount64 - lastFrameAt > 3000)
+                    {
+                        _logger.LogWarning("WebcamCaptureService: the vision host's picture stopped — opening the camera here");
+                        CloseCamera("vision_host_lost");
+                        return;
+                    }
+                }
+
+                var rest = delayMs - (int)sw.ElapsedMilliseconds;
+                if (rest > 0) await Task.Delay(rest, ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "WebcamCaptureService: vision host frames failed");
+            CloseCamera("capture_exception");
+        }
+    }
+
     /// <summary>Reasons this service closes the camera itself (everything else = the camera failed).</summary>
     private static readonly HashSet<string> OnPurposeReasons = new(StringComparer.Ordinal)
     {
         "no_employee_logged_in", "outside_shift", "employee_changed_or_signed_out", "webcam_switched_off",
-        "face_check_direct_camera", "service_stopping", "service_disposed",
+        "face_check_direct_camera", "service_stopping", "service_disposed", "vision_host",
     };
 
     /// <summary>

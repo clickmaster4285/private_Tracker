@@ -46,7 +46,14 @@ public sealed class ScreenGuardService : BackgroundService
     /// Phone + person detection are running: models loaded, session open, first frame analysed.
     /// The sign-in face lock does not open the desktop before this (TrackerReadySignal).
     /// </summary>
-    public bool IsLoaded => _engine is not null && _warmedUp;
+    public bool IsLoaded => (_engine is not null && _warmedUp) || _hostMode;
+
+    /// <summary>
+    /// Vision host mode: phone / person detection runs in the vision host (LocalSystem, models
+    /// loaded since boot) for this employee. This service loads no model; it takes the host's events
+    /// and does the same as for its own: desktop screenshot, lock / face lock, upload.
+    /// </summary>
+    private volatile bool _hostMode;
 
     public ScreenGuardService(AppConfig config, ILogStore store, WebcamCaptureService webcam,
         HttpClient http, ILogger<ScreenGuardService> logger, IServiceProvider services)
@@ -155,6 +162,7 @@ public sealed class ScreenGuardService : BackgroundService
         if (!SwitchedOn())
         {
             CloseSession("switched_off");
+            _hostMode = false;
             _liveStatus = "SCREENGUARD: off (needs ScreenGuard and Webcam monitoring on)";
             return 5000;
         }
@@ -163,6 +171,7 @@ public sealed class ScreenGuardService : BackgroundService
         if (emp is null || string.IsNullOrWhiteSpace(emp.EmployeeId) || string.IsNullOrWhiteSpace(emp.DeviceToken))
         {
             CloseSession("no_employee");
+            _hostMode = false;
             _liveStatus = "SCREENGUARD: waiting for employee login";
             return 5000;
         }
@@ -177,6 +186,38 @@ public sealed class ScreenGuardService : BackgroundService
         {
             _nextStandbyCheckUtc = DateTime.UtcNow.AddSeconds(10);
             ScreenGuardLock.EnsureStandby();
+        }
+
+        if (VisionHostEvents.ReadyFor(emp.EmployeeId))
+        {
+            if (_engine is not null) CloseSession("vision_host");
+            if (!_hostMode)
+            {
+                _hostMode = true;
+                _logger.LogInformation("ScreenGuard: running in the vision host (models loaded since boot) — taking its events");
+            }
+            _liveStatus = "SCREENGUARD: running in the vision host";
+            var name = string.IsNullOrWhiteSpace(emp.Name) ? emp.EmployeeId : emp.Name.Trim();
+            foreach (var ev in VisionHostEvents.TakeNew(emp.EmployeeId))
+            {
+                // Act only on fresh alerts (a lock for something a minute ago helps nobody); older
+                // ones (tracker just started) are still uploaded as evidence.
+                var fresh = DateTimeOffset.UtcNow - ev.Timestamp < TimeSpan.FromSeconds(60);
+                HandleEngineEvent(ev, emp.EmployeeId, name, _config.ClientId, act: fresh);
+            }
+            var hostFrame = _webcam.GetLatestFrame();
+            if (hostFrame is not null && hostFrame.TimestampMs != _lastFrameTs)
+            {
+                _lastFrameTs = hostFrame.TimestampMs;
+                using var hostBgr = ToBgr(hostFrame);
+                if (CheckCameraBlocked(hostBgr, FaceVerifyYield.ShouldYield)) return 500;
+            }
+            return 300;
+        }
+        if (_hostMode)
+        {
+            _hostMode = false;
+            _logger.LogWarning("ScreenGuard: the vision host stopped analysing — loading ScreenGuard here");
         }
 
         // The face lock runs: ScreenGuard still LOADS (models, session, one warm-up frame) so phone +
@@ -653,42 +694,47 @@ public sealed class ScreenGuardService : BackgroundService
                 EarbudsEnabled = RuntimeFeatureFlags.ScreenGuardEarbuds(_config),
             },
             dir, sessionId,
-            ev =>
-            {
-                byte[]? screen = null;
-                if (ev.Event is "WRISTWATCH_ALERT" or "EARBUDS_ALERT")
-                {
-                    // Office policy: no watch / earbuds at the PC. Alert only (no lock, no face lock):
-                    // the camera picture + the desktop go to the server like a capture alert.
-                    screen = CaptureDesktopJpeg();
-                    _logger.LogWarning("ScreenGuard: {What} seen on the employee at the PC (conf {Conf}) — alert sent",
-                        ev.Event == "WRISTWATCH_ALERT" ? "wristwatch / smartwatch" : "earbuds / handsfree",
-                        ev.Payload["conf"]?.ToJsonString());
-                }
-                else if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
-                {
-                    // Grab the desktop BEFORE the lock window covers it: this is what was on screen
-                    // when the phone was pointed at it / the other person was looking.
-                    screen = CaptureDesktopJpeg();
-                    var personReason = ev.Event == "PERSON_ALERT" ? ev.Payload["reason"]?.ToString() : null;
-                    if (personReason is "unknown_person" or "multiple_persons"
-                        && OpenFaceLock(employeeId, employeeName, personReason))
-                    {
-                        // Someone who is not the signed-in employee, or more than one person: no
-                        // admin-only warning — the face lock opens at once and unlocks only when the
-                        // signed-in employee ALONE is in front of the camera (one face, matched).
-                        // The event is still sent to the server below.
-                    }
-                    else
-                    {
-                        TryLockOnAlert(ev, employeeId);
-                    }
-                }
-                ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId, screen);
-            });
+            ev => HandleEngineEvent(ev, employeeId, employeeName, machineId, act: true));
         _sessionEmployee = employeeId;
         _logger.LogInformation("ScreenGuard session started for {Emp} → {Dir} (identity: {Src}; face models on {Face}; phone models on {Phone})",
             employeeId, dir, _engine.IdentitySource, _engine.FaceDevice, _engine.Accelerator);
+    }
+
+    /// <summary>One ScreenGuard event (own engine or the vision host): desktop screenshot, lock /
+    /// face lock (when <paramref name="act"/>), queue for upload.</summary>
+    private void HandleEngineEvent(SgEvent ev, string employeeId, string employeeName, string machineId, bool act)
+    {
+        byte[]? screen = null;
+        if (!act) { /* older event (tracker just started): upload only */ }
+        else if (ev.Event is "WRISTWATCH_ALERT" or "EARBUDS_ALERT")
+        {
+            // Office policy: no watch / earbuds at the PC. Alert only (no lock, no face lock):
+            // the camera picture + the desktop go to the server like a capture alert.
+            screen = CaptureDesktopJpeg();
+            _logger.LogWarning("ScreenGuard: {What} seen on the employee at the PC (conf {Conf}) — alert sent",
+                ev.Event == "WRISTWATCH_ALERT" ? "wristwatch / smartwatch" : "earbuds / handsfree",
+                ev.Payload["conf"]?.ToJsonString());
+        }
+        else if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
+        {
+            // Grab the desktop BEFORE the lock window covers it: this is what was on screen
+            // when the phone was pointed at it / the other person was looking.
+            screen = CaptureDesktopJpeg();
+            var personReason = ev.Event == "PERSON_ALERT" ? ev.Payload["reason"]?.ToString() : null;
+            if (personReason is "unknown_person" or "multiple_persons"
+                && OpenFaceLock(employeeId, employeeName, personReason))
+            {
+                // Someone who is not the signed-in employee, or more than one person: no
+                // admin-only warning — the face lock opens at once and unlocks only when the
+                // signed-in employee ALONE is in front of the camera (one face, matched).
+                // The event is still sent to the server below.
+            }
+            else
+            {
+                TryLockOnAlert(ev, employeeId);
+            }
+        }
+        ScreenGuardPendingStore.Enqueue(ev, employeeId, machineId, screen);
     }
 
     /// <summary>

@@ -247,7 +247,7 @@ internal static class FaceGate
     // ─── Pipe requests from the gate screen ─────────────────────────────────
 
     /// <summary>The gate screen recognised <paramref name="employeeId"/>.</summary>
-    internal static object OpenProfile(string employeeId, int callerSession, ILogger log)
+    internal static object OpenProfile(string employeeId, int callerSession, ILogger log, bool byFace = true)
     {
         if (!Enabled) return new { ok = false, error = "face_gate_off" };
         string? user;
@@ -300,6 +300,10 @@ internal static class FaceGate
         SetEnabled(user, true);
         SetAutoLogon(user, "");
         log.LogWarning("Face Gate: recognised {Employee} — opening Windows profile '{User}'", employeeId, user);
+        // Face match (not the F2 password path): the tracker's sign-in face check may rely on it
+        // when the vision host keeps the same camera running (no second face check needed).
+        if (byFace) GateMatch.Write(employeeId, user);
+        else GateMatch.Clear();
 
         // Reply first, then sign the gate out; Windows signs the employee in automatically.
         _ = Task.Run(async () =>
@@ -420,7 +424,7 @@ internal static class FaceGate
                 return new { ok = false, error = "refused", message = message.Length > 0 ? message : OtpRefusedMessage };
             }
             log.LogWarning("Face Gate: one-time password accepted for {Employee}", employeeId);
-            return OpenProfile(employeeId, callerSession, log);
+            return OpenProfile(employeeId, callerSession, log, byFace: false);
         }
         finally
         {

@@ -1211,7 +1211,7 @@ internal static class WallpaperEnforcer
     }
 
     /// <summary>A signed-out user's NTUSER.DAT mounted under HKU for the duration of one write / restore.</summary>
-    private sealed class MountedHive : IDisposable
+    internal sealed class MountedHive : IDisposable
     {
         private readonly string _name;
         private readonly ILogger? _log;

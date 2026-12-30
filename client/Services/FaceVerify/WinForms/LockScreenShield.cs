@@ -253,18 +253,32 @@ internal sealed class LockScreenShield : IDisposable
 [SupportedOSPlatform("windows")]
 internal static class LockPriority
 {
-    /// <summary>The ScreenGuard warning is showing in this Windows sign-in.</summary>
+    /// <summary>
+    /// The ScreenGuard warning — or, after the admin unlocked, its green unlock message — is showing
+    /// in this Windows sign-in. The message counts too: otherwise the face lock pulled itself in front
+    /// of it every 150 ms the moment the lock was lifted, and both screens flickered.
+    /// </summary>
     public static bool ScreenGuardWarningUp()
     {
         try
         {
-            return client.Services.ScreenGuard.ScreenGuardLock.IsLocked
+            return (client.Services.ScreenGuard.ScreenGuardLock.IsLocked || UnlockMessageShowing())
                    && client.Services.ScreenGuard.ScreenGuardLock.IsWindowRunning();
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Unlock message file present and young: the message closes by itself after at most 10 min,
+    /// so an older file is a leftover and must never keep the face lock giving way.
+    /// </summary>
+    private static bool UnlockMessageShowing()
+    {
+        var path = client.Services.ScreenGuard.ScreenGuardLock.MessagePath;
+        return File.Exists(path) && DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromMinutes(11);
     }
 
     /// <summary>The face lock screen is up in this Windows sign-in.</summary>

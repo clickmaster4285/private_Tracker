@@ -199,7 +199,7 @@ public sealed class SgEngine : IDisposable
     private readonly SgFaceIdentity _id;
     private readonly SgPrimaryFaceTracker _tracker;
     private readonly SgCaptureDetector _capture;
-    private readonly SgRecorder _recorder;
+    private SgRecorder _recorder;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _prevMono;
     private double _fpsEma = 12.0;
@@ -217,6 +217,7 @@ public sealed class SgEngine : IDisposable
     // Person alerts (2+ faces near / not the employee): frames in a row, re-armed once it clears.
     private int _personStreak;
     private bool _personArmed = true;
+
     private long _statPersonAlerts;
     private int _lastNearFaces;
     private DateTime? _statLastPhoneUtc;
@@ -388,7 +389,7 @@ public sealed class SgEngine : IDisposable
         bool Alert, int PosStreak, double Fps, int Width, int Height, DateTime AtUtc, SgGadgetHud Gadgets);
     private volatile LiveOverlay? _overlay;
 
-    public SgSessionTracker Session { get; }
+    public SgSessionTracker Session { get; private set; }
     public bool AlertActive { get; private set; }
     public int PosStreak { get; private set; }
     public JsonObject LastStatus { get; private set; } = new();
@@ -869,6 +870,35 @@ public sealed class SgEngine : IDisposable
             Try("WRISTWATCH_ALERT", "wristwatch", _watchGate, ref _watchArmed, ref _lastWatchAlertMono, det.Watches, ref _statWatchAlerts);
         if (_earbudsEnabled)
             Try("EARBUDS_ALERT", "earbuds", _earbudsGate, ref _earbudsArmed, ref _lastEarbudsAlertMono, det.Earbuds, ref _statEarbudsAlerts);
+    }
+
+    /// <summary>
+    /// Vision host: the models stay loaded from boot and each sign-in only starts a new session —
+    /// the previous one is finalized, the signed-in employee's face templates become the identity,
+    /// and events go to <paramref name="onEvent"/>. No model is reloaded (this is what makes the
+    /// sign-in instant).
+    /// </summary>
+    public void BeginSession(string sessionDir, string sessionId, Action<SgEvent>? onEvent,
+        IReadOnlyList<float[]> loginTemplates, string personId)
+    {
+        WaitCapture();
+        if (!_closed) { try { Close(); } catch { /* best effort */ } }
+        _tracker.SeedFromLoginTemplates(loginTemplates, personId, _opt.LoginFaceThreshold);
+        _tracker.Reset();
+        Directory.CreateDirectory(sessionDir);
+        Session = new SgSessionTracker(sessionDir, sessionId, _opt.AbsentGraceSec, onEvent);
+        _recorder = new SgRecorder(Session, _opt);
+        Session.StatsProvider = Stats;
+        _prevMono = _clock.Elapsed.TotalSeconds;
+        _safeStreak = 0;
+        _personStreak = 0;
+        _personArmed = true;
+        _watchGate.Reset();
+        _earbudsGate.Reset();
+        _watchArmed = _earbudsArmed = true;
+        AlertActive = false;
+        PosStreak = 0;
+        _closed = false;
     }
 
     /// <summary>Finalize videos + CSV/JSON logs and emit SESSION_END. Safe to call twice.</summary>
