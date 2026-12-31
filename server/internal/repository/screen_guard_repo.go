@@ -220,6 +220,9 @@ type ScreenGuardLock struct {
 	DeliveredAt *time.Time `json:"deliveredAt"` // the PC was first told "unlocked"
 	AppliedAt   *time.Time `json:"appliedAt"`   // the PC confirmed the lock screen is gone (0.0.98+)
 	PcName      string     `json:"pcName"`
+	PcID        string     `json:"pcId"` // machines.id, for the "code for a PC with no network" dialog
+	// An answer code for a PC with no network was given for this lock (migration 135).
+	OfflineCodeAt *time.Time `json:"offlineCodeAt"`
 	PcLastSeen  *time.Time `json:"pcLastSeenAt"` // last message of that PC's background service
 	// Delivery: locked | sending | waiting_pc | delivered | applied (see LockDelivery).
 	Delivery string `json:"delivery"`
@@ -253,7 +256,7 @@ func LockDelivery(l *ScreenGuardLock, now time.Time) string {
 
 // The PC of a lock: its tracker device id → the device's computer name → the machines row.
 const screenGuardLockPc = `LATERAL (
-		SELECT m.hostname, m.last_seen_at FROM machines m
+		SELECT m.id, m.hostname, m.last_seen_at FROM machines m
 		WHERE m.machine_id = l.machine_id
 		   OR lower(m.hostname) IN (SELECT lower(d.device_name) FROM employee_devices d
 		                            WHERE d.machine_id = l.machine_id AND d.employee_id = l.employee_id)
@@ -263,7 +266,8 @@ const screenGuardLockCols = `l.id, l.event_id::text, l.employee_id, COALESCE(emp
 	l.capture_prob, l.unlocked_at, COALESCE(NULLIF(u.name, ''), l.unlocked_by), l.unlock_note,
 	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> ''), l.reason,
 	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.screen_rel_path <> ''),
-	l.last_poll_at, l.delivered_at, l.applied_at, COALESCE(pc.hostname, ''), pc.last_seen_at`
+	l.last_poll_at, l.delivered_at, l.applied_at, COALESCE(pc.hostname, ''), pc.last_seen_at, COALESCE(pc.id::text, ''),
+	(SELECT MAX(c.issued_at) FROM offline_unlock_codes c WHERE c.lock_id = l.id)`
 
 const screenGuardLockFrom = ` FROM screen_guard_locks l
 	LEFT JOIN employees emp ON emp.employee_id = l.employee_id
@@ -274,7 +278,7 @@ func scanScreenGuardLock(row pgx.Row) (*ScreenGuardLock, error) {
 	var l ScreenGuardLock
 	if err := row.Scan(&l.ID, &l.EventID, &l.EmployeeID, &l.EmployeeName, &l.MachineID, &l.LockedAt,
 		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason, &l.HasScreen,
-		&l.LastPollAt, &l.DeliveredAt, &l.AppliedAt, &l.PcName, &l.PcLastSeen); err != nil {
+		&l.LastPollAt, &l.DeliveredAt, &l.AppliedAt, &l.PcName, &l.PcLastSeen, &l.PcID, &l.OfflineCodeAt); err != nil {
 		return nil, err
 	}
 	l.Delivery = LockDelivery(&l, time.Now())
@@ -306,6 +310,17 @@ func (r *ScreenGuardRepo) CreateLock(ctx context.Context, ev *ScreenGuardEvent) 
 		VALUES ($1::uuid, $2, $3, $4, $5, $6)
 		ON CONFLICT (event_id) DO NOTHING`,
 		ev.ID, ev.EmployeeID, ev.MachineID, ev.OccurredAt, ev.CaptureProb, reason)
+	if err != nil {
+		return err
+	}
+	// The PC was offline when it locked and was already unlocked with a phone code before this alert
+	// could be uploaded (migration 135): the lock arrives as unlocked, with the real time.
+	_, err = r.pool.Exec(ctx, `
+		UPDATE screen_guard_locks l SET unlocked_at = c.used_at, unlocked_by = c.issued_by,
+			unlock_note = 'Unlocked with a phone code (the PC had no network).',
+			delivered_at = c.used_at, applied_at = c.used_at
+		FROM offline_unlock_codes c
+		WHERE l.event_id = $1::uuid AND c.event_id = l.event_id AND c.used_at IS NOT NULL AND l.unlocked_at IS NULL`, ev.ID)
 	return err
 }
 

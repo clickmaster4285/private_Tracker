@@ -277,6 +277,8 @@ public static class ScreenGuardLockHost
             v.CameraLabel = "Camera: " + Environment.UserName;
             Controls.Add(_surface);
             if (primary) SirenStopPanel.Attach(this);
+            // No network: the code to read to the administrator by phone appears by itself.
+            if (primary && state is not null) OfflineUnlockPanel.Attach(this);
 
             FormClosing += (_, e) =>
             {

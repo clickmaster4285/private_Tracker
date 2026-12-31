@@ -60,6 +60,10 @@ S 'Trusted organisation certificates (LocalMachine Root) + Face Gate saved emplo
 Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -match 'Fortinet|mkcert' } | ForEach-Object { "$($_.Thumbprint)  $($_.Subject)  until $($_.NotAfter)" }
 Get-ChildItem (Join-Path $env:ProgramFiles 'Alpha*\tls') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName -Tail 3 }
 $fg = Join-Path $vh 'dlp\face_gate_users.json'; if (Test-Path $fg) { 'face_gate_users.json: ' + (Get-Content $fg -Raw) } else { 'face_gate_users.json: not written yet' }
+S 'Network watchdog (last 40 lines) + offline unlock codes waiting to be reported'
+$nw = Join-Path $vh 'dlp\network_watchdog.log'; if (Test-Path $nw) { Get-Content $nw -Tail 40 } else { 'no outage recorded yet' }
+$ne = Join-Path $vh 'dlp\network_watchdog.json'; if (Test-Path $ne) { 'outage in progress: ' + (Get-Content $ne -Raw) }
+$ou = Join-Path $vh 'dlp\offline_unlock_used.json'; if (Test-Path $ou) { 'used codes not reported yet: ' + (Get-Content $ou -Raw) } else { 'used codes not reported yet: none' }
 S 'Lock screen shell settings (saved earlier values, per account SID)'
 $ls = Join-Path $vh 'dlp\lock_shell.json'; if (Test-Path $ls) { Get-Content $ls -Raw } else { 'none written yet' }
 Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {

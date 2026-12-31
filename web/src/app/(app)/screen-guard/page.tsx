@@ -4,11 +4,11 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import Link from 'next/link';
-import { AlertTriangle, CheckCircle2, Clock, Loader2, Lock, LockOpen, WifiOff, ScanEye, ScanFace, ShieldAlert, Smartphone, UserCheck, UserX } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Loader2, Lock, LockOpen, PhoneCall, WifiOff, ScanEye, ScanFace, ShieldAlert, Smartphone, UserCheck, UserX } from 'lucide-react';
 import ActivityFilters from '@/components/journey/ActivityFilters';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useUrlActivityFilter } from '@/hooks/use-url-activity-filter';
-import { employeesApi, screenGuardApi, type ScreenGuardEvent, type ScreenGuardLock } from '@/lib/api';
+import { employeesApi, machinesApi, screenGuardApi, type ScreenGuardEvent, type ScreenGuardLock } from '@/lib/api';
 
 type View = 'alerts' | 'locks' | 'presence' | 'all';
 
@@ -205,6 +205,135 @@ function lockReason(l: ScreenGuardLock): string {
   return l.reason === 'capture' && l.captureProb != null ? `${label} ${Math.round(l.captureProb * 100)}%` : label;
 }
 
+/** Which PC the phone-code dialog is for: a listed lock, or a PC the admin picks (lock not uploaded yet). */
+type OfflineCodeTarget = { pcId?: string; pcName?: string; lockId?: number; employee?: string };
+
+/**
+ * A locked PC with no network shows a request code on its lock screen. The employee reads it by phone;
+ * this gives the answer code to read back.
+ */
+function OfflineCodeDialog({ target, onClose }: { target: OfflineCodeTarget | null; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const [pc, setPc] = useState('');
+  const [code, setCode] = useState('');
+  const [answer, setAnswer] = useState<{ answer: string; pcName: string } | null>(null);
+  const open = !!target;
+  useEffect(() => {
+    if (open) {
+      setPc(target?.pcId ?? '');
+      setCode('');
+      setAnswer(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, target?.pcId, target?.lockId]);
+  const machines = useQuery({
+    queryKey: ['machines', 'offline-code-picker'],
+    queryFn: machinesApi.list,
+    enabled: open && !target?.pcId,
+    staleTime: 60_000,
+  });
+  const digits = code.replace(/\D/g, '').slice(0, 8);
+  const issue = useMutation({
+    mutationFn: () => machinesApi.offlineUnlockCode(pc, digits, target?.lockId),
+    onSuccess: (r) => {
+      setAnswer(r);
+      queryClient.invalidateQueries({ queryKey: ['screen-guard'] });
+    },
+  });
+  const pcs = [...(machines.data?.machines ?? [])].sort((a, b) => a.hostname.localeCompare(b.hostname));
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Unlock a PC that has no network</DialogTitle>
+        </DialogHeader>
+        <p className="text-sm text-muted-foreground">
+          The lock screen of a PC with no network shows a code. Ask the employee to read it to you, type it here, and read
+          the answer back. The employee types the answer on the lock screen.
+        </p>
+        <label className="text-sm font-medium" htmlFor="sg-offline-pc">
+          PC
+        </label>
+        {target?.pcId ? (
+          <div id="sg-offline-pc" className="rounded-md border border-border bg-muted px-2 py-1.5 text-sm">
+            {target.pcName || 'This PC'}
+            {target.employee ? <span className="text-muted-foreground"> · {target.employee}</span> : null}
+          </div>
+        ) : (
+          <select
+            id="sg-offline-pc"
+            value={pc}
+            onChange={(e) => {
+              setPc(e.target.value);
+              setAnswer(null);
+              issue.reset();
+            }}
+            className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm"
+          >
+            <option value="">{machines.isLoading ? 'Loading PCs' : 'Choose the PC'}</option>
+            {pcs.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.hostname}
+                {m.online ? '' : ' (offline)'}
+              </option>
+            ))}
+          </select>
+        )}
+        <label className="text-sm font-medium" htmlFor="sg-offline-code">
+          Code on the lock screen
+        </label>
+        <input
+          id="sg-offline-code"
+          inputMode="numeric"
+          autoComplete="off"
+          value={digits.length > 4 ? `${digits.slice(0, 4)}-${digits.slice(4)}` : digits}
+          onChange={(e) => {
+            setCode(e.target.value);
+            setAnswer(null);
+            issue.reset();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && pc && digits.length === 8 && !issue.isPending) issue.mutate();
+          }}
+          placeholder="0000-0000"
+          className="h-11 w-full rounded-md border border-border bg-background px-3 text-center font-mono text-xl tracking-widest"
+        />
+        {issue.isError && (
+          <p className="text-sm font-medium text-red-600 dark:text-red-400">
+            {(issue.error as Error).message || 'The code was not accepted.'}
+          </p>
+        )}
+        {answer && (
+          <div className="rounded-md border border-emerald-600/40 bg-emerald-600/10 p-3 text-center">
+            <div className="text-xs text-muted-foreground">Answer for {answer.pcName}. Read it to the employee:</div>
+            <div className="my-1 font-mono text-4xl font-bold tracking-widest text-emerald-700 dark:text-emerald-400">
+              {answer.answer}
+            </div>
+            <div className="text-xs text-muted-foreground">
+              It opens this one lock only and is recorded with your name. The web shows the PC as unlocked when its network
+              is back.
+            </div>
+          </div>
+        )}
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="h-9 rounded-md border border-border px-3 text-sm">
+            Close
+          </button>
+          <button
+            type="button"
+            disabled={!pc || digits.length !== 8 || issue.isPending}
+            onClick={() => issue.mutate()}
+            className="inline-flex h-9 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+          >
+            {issue.isPending && <Loader2 className="w-4 h-4 animate-spin" />}
+            Get answer code
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function fmtClock(iso: string | null): string {
   if (!iso) return '';
   const d = new Date(iso);
@@ -224,6 +353,13 @@ function DeliveryStatus({ lock: l }: { lock: ScreenGuardLock }) {
     // Not unlocked yet: warn before the admin clicks, when the PC cannot receive anything.
     const last = lastContact(l);
     const stale = !l.lastPollAt || Date.now() - Date.parse(l.lastPollAt) > 45_000;
+    if (l.offlineCodeAt)
+      return (
+        <div className="flex items-start gap-1 text-xs font-medium text-sky-700 dark:text-sky-400">
+          <PhoneCall className="mt-px w-3.5 h-3.5 shrink-0" />
+          Phone code given at {fmtClock(l.offlineCodeAt)}. Shown as unlocked here when {pc} reconnects.
+        </div>
+      );
     if (!stale) return null;
     return (
       <div className="flex items-start gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
@@ -265,6 +401,7 @@ function DeliveryStatus({ lock: l }: { lock: ScreenGuardLock }) {
 /** PCs that are locked right now — only an admin can unlock them. */
 function LockedPcs({ employeeId }: { employeeId?: string }) {
   const [confirm, setConfirm] = useState<UnlockTarget | null>(null);
+  const [phoneCode, setPhoneCode] = useState<OfflineCodeTarget | null>(null);
   const locks = useQuery({
     queryKey: ['screen-guard', 'locks', 'active', employeeId ?? ''],
     queryFn: () => screenGuardApi.locks({ status: 'active', employeeId }),
@@ -323,19 +460,33 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
               <DeliveryStatus lock={l} />
             </div>
             {!l.unlockedAt && (
-              <button
-                type="button"
-                onClick={() => setConfirm({ kind: 'one', lock: l })}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
-              >
-                <LockOpen className="w-4 h-4" />
-                Unlock PC
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPhoneCode({ pcId: l.pcId || undefined, pcName: l.pcName, lockId: l.id, employee: l.employeeName || l.employeeId })
+                  }
+                  title="The PC has no network: give the employee an unlock code by phone"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-sm font-medium hover:bg-muted"
+                >
+                  <PhoneCall className="w-4 h-4" />
+                  Phone code
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirm({ kind: 'one', lock: l })}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
+                >
+                  <LockOpen className="w-4 h-4" />
+                  Unlock PC
+                </button>
+              </div>
             )}
           </div>
         ))}
       </div>
       <UnlockDialog target={confirm} onClose={() => setConfirm(null)} />
+      <OfflineCodeDialog target={phoneCode} onClose={() => setPhoneCode(null)} />
     </div>
   );
 }
@@ -503,6 +654,7 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
 function ScreenGuardInner() {
   // Default All time: alerts are sparse (often none today). Today showed an empty
   // page even when 1400+ historical CAPTURE/PERSON/watch alerts exist.
+  const [phoneCode, setPhoneCode] = useState<OfflineCodeTarget | null>(null);
   const { filter, setFilter, extra, setExtra } = useUrlActivityFilter<{ employeeId: string; view: string; kind: string }>(
     { employeeId: {}, view: {}, kind: {} },
     { employeeId: '', view: 'alerts', kind: '' },
@@ -605,6 +757,18 @@ function ScreenGuardInner() {
         </div>
 
         <LockedPcs employeeId={extra.employeeId || undefined} />
+
+        <div className="-mt-1 flex justify-end">
+          <button
+            type="button"
+            onClick={() => setPhoneCode({})}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-sm hover:bg-muted"
+          >
+            <PhoneCall className="w-4 h-4" />
+            Unlock a PC that has no network
+          </button>
+        </div>
+        <OfflineCodeDialog target={phoneCode} onClose={() => setPhoneCode(null)} />
 
         <ActivityFilters value={filter} onChange={setFilter} searchShow={false} />
 

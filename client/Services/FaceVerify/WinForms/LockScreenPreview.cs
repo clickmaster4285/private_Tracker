@@ -191,6 +191,44 @@ internal static class LockScreenPreview
                 v.Status = new[] { ("AI SURVEILLANCE", "ACTIVE"), ("SCREEN LOCKED", "FOR SECURITY"), ("ADMINISTRATOR", "UNLOCK REQUIRED") };
             }, withCamera: false);
         }
+        // ── ScreenGuard lock with no network: the phone-code box ──
+        foreach (var (name, online, wait) in new[] { ("offline", false, 0), ("offline-connection-back", true, 0), ("offline-too-many", false, 240) })
+        {
+            using var surface = new CiisLockSurface { Dock = System.Windows.Forms.DockStyle.None, Size = new Size(width, height) };
+            var v = surface.View;
+            var (title, why, badge) = ScreenGuardLockHost.DescribeReason("usb");
+            v.BannerTitle = title;
+            v.BannerDetail = "This PC is locked by security policy. Your administrator has been notified.";
+            v.BannerWarning = true;
+            v.CameraBadge = badge;
+            v.CameraLabel = "Camera: Officer";
+            v.CenterTitle = "PC LOCKED";
+            v.CenterBody = why;
+            v.CenterAccent = "Only an administrator can unlock this PC.";
+            v.CenterFooter = $"Locked at {DateTime.Now:HH:mm:ss}  ·  {DateTime.Now:dd MMM yyyy}";
+            v.Status = new[] { ("AI SURVEILLANCE", "ACTIVE"), ("SCREEN LOCKED", "FOR SECURITY"), ("ADMINISTRATOR", "UNLOCK REQUIRED") };
+            var at = client.Services.ScreenGuard.WinForms.OfflineUnlockPanel.PlaceOn(new Size(width, height));
+            using var box = new client.Services.ScreenGuard.WinForms.OfflineUnlockPanel(at.Size) { Location = at.Location };
+            box.Apply(new client.Services.ScreenGuard.WinForms.OfflineUnlockPanel.Status(true, online, "The network cable of this PC is not connected.", "4827-1953", wait));
+            using var host = new System.Windows.Forms.Form
+            {
+                FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, ShowInTaskbar = false,
+                StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new Point(-9000, -9000), ClientSize = new Size(width, height),
+            };
+            host.Controls.Add(surface);
+            host.Controls.Add(box);
+            box.BringToFront();
+            host.Show();
+            host.Update();
+            // A window draws its controls back to front in the wrong order: draw the two layers ourselves.
+            using var bmp = new Bitmap(width, height);
+            surface.DrawToBitmap(bmp, new Rectangle(0, 0, width, height));
+            using var boxBmp = new Bitmap(at.Width, at.Height);
+            box.DrawToBitmap(boxBmp, new Rectangle(0, 0, at.Width, at.Height));
+            using (var g = Graphics.FromImage(bmp)) g.DrawImageUnscaled(boxBmp, at.Location);
+            n++;
+            bmp.Save(Path.Combine(folder, $"{n:00}-screenguard-{name}.png"), ImageFormat.Png);
+        }
         // ── Ctrl + Shift + F11 while the siren sounds ──
         using (var siren = new SirenStopPanel(96))
         using (var bmp = new Bitmap(siren.Width, siren.Height))

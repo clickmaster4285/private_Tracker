@@ -528,6 +528,8 @@ func main() {
 	machineSelf.GET("/gate-faces", machineHandler.GateFaces)
 	// Face Gate one-time password (F2 on the gate screen): checked here, works once (migration 122).
 	machineSelf.POST("/gate-otp/verify", machineHandler.VerifyGateOtp)
+	// A PC with no network was unlocked with a phone code; reported when the network is back (migration 135).
+	machineSelf.POST("/offline-unlock-used", machineHandler.OfflineUnlockUsed)
 	// Face Gate shift check: shifts of every employee assigned to this PC, same answer as
 	// /schedules/me, so the gate knows the shift of someone who never signed in here before.
 	machineHandler.SetShiftService(timeAttendanceService)
@@ -588,6 +590,8 @@ func main() {
 	machinesAdmin.PUT("/:id/assignments/:employeeId/tracking", machineHandler.SetTracking)
 	// One-time sign-in password for one employee on one PC (company admin; migration 122).
 	machinesAdmin.POST("/:id/assignments/:employeeId/gate-otp", machineHandler.IssueGateOtp)
+	// Answer code for a locked PC that has no network (company admin; migration 135).
+	machinesAdmin.POST("/:id/offline-unlock-code", machineHandler.IssueOfflineUnlockCode)
 	// Background loop: a removal with an end time comes back on by itself (one SQL statement / 60 s).
 	machineHandler.StartTrackingStopSweep(sweepCtx, time.Minute)
 	// Background loop: PC last_seen_at went quiet → open machine_disconnected on All Alerts.

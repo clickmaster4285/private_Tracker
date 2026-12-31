@@ -3,6 +3,31 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-31: **Network watchdog + unlock code for a PC with no network (0.0.99, DlpService + client +
+>   server + web).** **Watchdog (`NetworkWatchdogWorker`, every 10 s / 5 s while offline):** opens the server's
+>   port; on failure measures the real cards (registry NCF_PHYSICAL, so Hyper-V / VPN cards do not hide a pulled
+>   cable), address, gateway and server by ARP (`SendARP`: the lockdown firewall stops ping, not ARP). Pure
+>   `NetworkDiagnosis.Decide` → cable | no_address | no_gateway | gateway | dns | server_off | server_app |
+>   server. Repairs (`NextRepair`, one step per round, spaced): `ipconfig /renew`, clear ARP cache,
+>   `ipconfig /flushdns`, and after 2 min of "nothing answers" a network card restart (at most once / 30 min).
+>   Nothing is tried for cable / server causes. Outage kept in `dlp\network_watchdog.json` (survives a restart),
+>   history in `dlp\network_watchdog.log`; back online after ≥ 60 s → alert `network_report` (low) with duration,
+>   cause and repairs. Switches `ALPHA_NET_WATCHDOG`, `…_REPAIR`, `…_RESTART_CARD` (default on, not seeded).
+>   **Offline unlock:** the ScreenGuard lock window asks pipe `OfflineUnlock` every 3 s; when the server is not
+>   reachable `OfflineUnlockPanel` shows an 8-digit request code (6 random + 2 check digits) and takes a 6-digit
+>   answer. Secret = SHA-256 of the PC's machine token (= `machines.token_hash`), so nothing is downloaded first;
+>   same HMAC arithmetic in `OfflineUnlock.cs` and `machine_offline_unlock.go` (shared test vectors). Code lives
+>   10 min (+3 min grace), one use, 5 wrong → 5 min. JWT company admin `POST /machines/:id/offline-unlock-code`
+>   → answer + audit `offline_unlock_issued`; migration **135** `offline_unlock_codes`. The service keeps used
+>   codes in `dlp\offline_unlock_used.json` and reports them with machine-token
+>   `POST /machines/self/offline-unlock-used` → lock unlocked with the real time + alert `offline_unlock_used`
+>   (high when the server never gave that code); a lock uploaded later arrives already unlocked (`CreateLock`).
+>   Web `/screen-guard`: "Phone code" on each locked row, "Unlock a PC that has no network" (PC picker), line
+>   "Phone code given at …". Verified: Go tests + 18 live checks on the real DB (temporary rows, removed),
+>   client tests (9 new), watchdog measurement run on the dev PC, browser test of the dialog, lock screen
+>   preview. NOT yet run on a real PC (pipe between lock window and service, repairs as SYSTEM).
+>   Restart API (**135**) before PCs get 0.0.99.
+>
 > - 2026-12-31: **Unlock delivery status (0.0.98, server + web + client).** The web shows whether an admin
 >   unlock reached the PC. Migration **134**: `screen_guard_locks.last_poll_at / delivered_at / applied_at`
 >   (old unlocked rows count as delivered). `GET /screen-guard/lock/:eventId` (the PC's 5 s check) stamps

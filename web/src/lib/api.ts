@@ -831,6 +831,15 @@ export const machinesApi = {
   /** Assign many PC↔employee pairs at once (test setup). Each pair is reported independently. */
   bulkAssign: (pairs: { machineId: string; employeeId: string }[]) =>
     request<BulkAssignResult>('/machines/bulk-assign', { method: 'POST', body: { pairs } }),
+  /**
+   * A locked PC with no network shows an 8-digit request code. Returns the 6-digit answer the employee
+   * types on the lock screen (company admin only; recorded with the admin's name).
+   */
+  offlineUnlockCode: (machineId: string, requestCode: string, lockId?: number) =>
+    request<{ answer: string; pcName: string; requestCode: string }>(
+      '/machines/' + encodeURIComponent(machineId) + '/offline-unlock-code',
+      { method: 'POST', body: { requestCode, lockId: lockId ?? null } },
+    ),
   remove: (machineId: string) =>
     request<void>('/machines/' + machineId, { method: 'DELETE' }),
   stopSiren: (machineId: string) =>
@@ -2453,6 +2462,10 @@ export interface ScreenGuardLock {
   appliedAt: string | null;
   pcName: string;
   pcLastSeenAt: string | null;
+  /** machines.id of that PC ('' when the PC is not known). */
+  pcId: string;
+  /** An answer code for a PC with no network was given for this lock (migration 135). */
+  offlineCodeAt: string | null;
 }
 
 // ──────────────────────────

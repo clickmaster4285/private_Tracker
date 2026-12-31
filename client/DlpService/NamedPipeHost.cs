@@ -396,6 +396,10 @@ public sealed class NamedPipeHost : BackgroundService
                 // Ctrl+Shift+F11 "stop siren": the password itself is the permission (Windows administrator).
                 "StopSiren" => JsonSerializer.Serialize(SirenStop.TryStop(
                     Text(doc.RootElement, "user"), Text(doc.RootElement, "password"), _logger)),
+                // ScreenGuard lock with no network: request code to read by phone / check the answer.
+                "OfflineUnlock" => Text(doc.RootElement, "action") == "verify"
+                    ? OfflineUnlock.VerifyJson(Text(doc.RootElement, "eventId"), Text(doc.RootElement, "answer"), _logger)
+                    : OfflineUnlock.StatusJson(Text(doc.RootElement, "eventId")),
                 "GateAdmin" => GateJson(pipeServer, s => FaceGate.OpenAdminSignIn(s, _logger)),
                 // F2 on the gate screen: user name + one-time password created on the web.
                 "GatePassword" => await GatePasswordJson(pipeServer, doc.RootElement, ct),

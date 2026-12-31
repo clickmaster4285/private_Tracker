@@ -100,6 +100,7 @@ builder.Services.AddHostedService<ClockSyncWorker>();   // clock + time zone fro
 builder.Services.AddHostedService<DriverInstallWorker>(); // OS Deployment PCs: vendor drivers via pnputil from the server share
 // PC-first registration + per-employee Windows accounts (server /api/v1/machines).
 builder.Services.AddHostedService<MachineAccountWorker>();
+builder.Services.AddHostedService<NetworkWatchdogWorker>(); // why the server is unreachable + safe repairs + offline unlock reports
 builder.Services.AddHostedService<AccountHygieneWorker>(); // idle admin sign-out, defaultuser0, extra admins
 builder.Services.AddHostedService<VisionHostWorker>();     // camera owned from boot (pilot: ALPHA_VISION_HOST / _PCS)
 builder.Services.AddHostedService<OsUpdateWorker>(); // offline Windows + Defender updates from the server (migration 127)
