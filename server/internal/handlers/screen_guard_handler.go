@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -122,6 +123,15 @@ func (h *ScreenGuardHandler) Upload(c echo.Context) error {
 		}
 	}
 
+	// Webcam picture without the detection drawings (evidence copy): best effort, like "screen".
+	var clean []byte
+	if fh, err := c.FormFile("clean"); err == nil && fh.Size <= h.svc.MaxSnapBytes() {
+		if src, err := fh.Open(); err == nil {
+			clean, _ = io.ReadAll(io.LimitReader(src, h.svc.MaxSnapBytes()+1))
+			src.Close()
+		}
+	}
+
 	ev := &repository.ScreenGuardEvent{
 		ID:            in.ID,
 		EmployeeID:    empID,
@@ -136,7 +146,7 @@ func (h *ScreenGuardHandler) Upload(c echo.Context) error {
 		CaptureProb:   in.CaptureProb,
 		Payload:       in.Payload,
 	}
-	replay, err := h.svc.Save(c.Request().Context(), ev, snapshot, screen)
+	replay, err := h.svc.Save(c.Request().Context(), ev, snapshot, screen, clean)
 	if err != nil {
 		msg := err.Error()
 		switch {
@@ -239,12 +249,16 @@ func (h *ScreenGuardHandler) Summary(c echo.Context) error {
 }
 
 // Snapshot handles JWT GET /screen-guard/events/:id/snapshot (annotated webcam alert JPEG).
-func (h *ScreenGuardHandler) Snapshot(c echo.Context) error { return h.serveMedia(c, false) }
+func (h *ScreenGuardHandler) Snapshot(c echo.Context) error { return h.serveMedia(c, "snapshot") }
+
+// Clean handles JWT GET /screen-guard/events/:id/clean (the same webcam picture without the
+// detection drawings; 404 for alerts from older PCs).
+func (h *ScreenGuardHandler) Clean(c echo.Context) error { return h.serveMedia(c, "clean") }
 
 // Screen handles JWT GET /screen-guard/events/:id/screen (desktop screenshot taken with the alert).
-func (h *ScreenGuardHandler) Screen(c echo.Context) error { return h.serveMedia(c, true) }
+func (h *ScreenGuardHandler) Screen(c echo.Context) error { return h.serveMedia(c, "screen") }
 
-func (h *ScreenGuardHandler) serveMedia(c echo.Context, screen bool) error {
+func (h *ScreenGuardHandler) serveMedia(c echo.Context, kind string) error {
 	id := strings.TrimSpace(c.Param("id"))
 	if _, err := uuid.Parse(id); err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid id")
@@ -257,8 +271,11 @@ func (h *ScreenGuardHandler) serveMedia(c echo.Context, screen bool) error {
 		return echo.NewHTTPError(http.StatusNotFound, "no snapshot")
 	}
 	rel := ev.SnapshotRelPath
-	if screen {
+	switch kind {
+	case "screen":
 		rel = ev.ScreenRelPath
+	case "clean":
+		rel = services.CleanRelPath(ev)
 	}
 	if rel == "" {
 		return echo.NewHTTPError(http.StatusNotFound, "no snapshot")
@@ -303,8 +320,30 @@ func (h *ScreenGuardHandler) LockStatus(c echo.Context) error {
 	if l.UnlockedAt != nil {
 		state = "unlocked"
 	}
+	// Delivery status for the web: the PC asked now; an "unlocked" answer is the delivery.
+	if err := h.svc.TouchLockPoll(c.Request().Context(), id); err != nil {
+		log.Printf("[screen-guard] lock %s: delivery status not recorded: %v", id, err)
+	}
 	return c.JSON(http.StatusOK, map[string]any{"state": state, "lockId": l.ID, "unlockedAt": l.UnlockedAt,
 		"unlockedBy": l.UnlockedBy, "unlockNote": l.UnlockNote})
+}
+
+// LockAck handles DeviceAuth POST /screen-guard/lock/:eventId/ack — the PC removed the lock screen
+// after an admin unlock (client 0.0.98+). The web then shows "Unlocked on the PC".
+func (h *ScreenGuardHandler) LockAck(c echo.Context) error {
+	empID, _ := c.Get("employee_id").(string)
+	id := strings.TrimSpace(c.Param("eventId"))
+	if _, err := uuid.Parse(id); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "invalid event id")
+	}
+	ok, err := h.svc.AckLockUnlocked(c.Request().Context(), id, empID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+	}
+	if !ok {
+		return echo.NewHTTPError(http.StatusNotFound, "no unlocked lock of yours with this id")
+	}
+	return c.JSON(http.StatusOK, map[string]any{"ok": true})
 }
 
 // ListLocks handles JWT GET /screen-guard/locks?status=active|all&employeeId=&from=&to=&cursor=&limit=

@@ -83,6 +83,12 @@ internal sealed class VisionScreenGuard
                 using var frame = _latestFrame();
                 if (frame == null || frame.Empty()) continue;
                 var (annotated, _) = _engine.ProcessFrame(frame);
+                if (annotated is { IsDisposed: false } a && !a.Empty())
+                {
+                    // Live "ScreenGuard Detection" view for the admin (read by the tracker; memory only).
+                    _guardOut ??= new WebcamSharedMemoryWriter(global: true, WebcamSharedMemory.GuardMapName);
+                    if (a.IsContinuous()) _guardOut.WriteFrame(a.Cols, a.Rows, a.Data, (int)a.Step());
+                }
                 annotated?.Dispose();
             }
             catch (Exception ex)
@@ -93,7 +99,10 @@ internal sealed class VisionScreenGuard
             }
         }
         try { _engine?.Dispose(); } catch { /* ignore */ }
+        try { _guardOut?.Dispose(); } catch { /* ignore */ }
     }
+
+    private WebcamSharedMemoryWriter? _guardOut;
 
     private void UpdateContext()
     {
@@ -203,6 +212,7 @@ internal sealed class VisionScreenGuard
             Directory.CreateDirectory(EventsDir);
             var basePath = Path.Combine(EventsDir, $"{ev.Timestamp.UtcTicks:D19}_{ev.Id}");
             if (ev.SnapshotJpeg is { Length: > 0 } jpg) File.WriteAllBytes(basePath + ".jpg", jpg);
+            if (ev.CleanJpeg is { Length: > 0 } clean) File.WriteAllBytes(basePath + ".clean.jpg", clean);
             var doc = new JsonObject
             {
                 ["id"] = ev.Id,

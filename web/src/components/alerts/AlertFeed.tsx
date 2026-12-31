@@ -4,7 +4,7 @@
 //   • every new alert from any PC arrives over a WebSocket (GET /alerts/feed) within a second;
 //   • Windows-style desktop pop-up (browser Notification) — also when the tab is in the background;
 //   • the bell in the top bar: unread count + the latest alerts;
-//   • high / critical alerts: the whole page flashes red with a sound until the admin clicks.
+//   • high / critical alerts: the whole page flashes red with a sound for 2 seconds.
 // Only users who may open the alert pages get the feed (server checks RBAC "alerts" / "dlp-alerts").
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
@@ -117,7 +117,9 @@ export function AlertFeedProvider({ children }: { children: React.ReactNode }) {
     if (baseTitle.current) document.title = baseTitle.current;
   };
 
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stopFlash = useCallback(() => {
+    if (flashTimer.current) { clearTimeout(flashTimer.current); flashTimer.current = null; }
     setFlashing(null);
     stopTitleBlink();
   }, []);
@@ -174,9 +176,15 @@ export function AlertFeedProvider({ children }: { children: React.ReactNode }) {
           /* some browsers only allow notifications from a service worker */
         }
       }
-      // High / critical: flash the page + sound + blinking tab title until clicked.
+      // High / critical: flash the page + sound + blinking tab title for 2 seconds (or until clicked).
       if (isLoud(a.severity)) {
         setFlashing(a);
+        if (flashTimer.current) clearTimeout(flashTimer.current);
+        flashTimer.current = setTimeout(() => {
+          flashTimer.current = null;
+          setFlashing(null);
+          stopTitleBlink();
+        }, 2000);
         if (soundRef.current) beep();
         if (!titleTimer.current) {
           baseTitle.current = document.title;

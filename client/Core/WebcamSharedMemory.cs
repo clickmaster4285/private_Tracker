@@ -24,6 +24,12 @@ public static class WebcamSharedMemory
     /// Only SYSTEM / Administrators can write it; signed-in users can only read.
     /// </summary>
     public const string GlobalMapName = "Global\\AlphaAI_Webcam_Frame_v2";
+    /// <summary>
+    /// Machine-wide channel with the vision host's newest ANALYSED frame, detection drawn on it (boxes,
+    /// skeleton, alert banner). The tracker shows it as the live "ScreenGuard Detection" source when
+    /// ScreenGuard runs in the vision host. Same ACL as <see cref="GlobalMapName"/>.
+    /// </summary>
+    public const string GuardMapName = "Global\\AlphaAI_Guard_Frame_v1";
     internal const string GlobalSddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)";
     public const int Magic = 0x4D414357; // "WCAM"
     public const int Version = 2;
@@ -81,16 +87,19 @@ public unsafe sealed class WebcamSharedMemoryWriter : IDisposable
 
     /// <param name="global">true = the machine-wide vision-host channel (needs LocalSystem /
     /// SeCreateGlobalPrivilege); false = this sign-in only (the tracker).</param>
-    public WebcamSharedMemoryWriter(bool global)
+    public WebcamSharedMemoryWriter(bool global) : this(global, WebcamSharedMemory.GlobalMapName) { }
+
+    /// <param name="globalName">Machine-wide channel name (used when <paramref name="global"/>).</param>
+    public WebcamSharedMemoryWriter(bool global, string globalName)
     {
         if (!OperatingSystem.IsWindows()) return;
         try
         {
             if (global)
             {
-                _globalSection = GlobalSection.Create(WebcamSharedMemory.GlobalMapName,
+                _globalSection = GlobalSection.Create(globalName,
                     WebcamSharedMemory.TotalMappedSize, WebcamSharedMemory.GlobalSddl);
-                _mmf = MemoryMappedFile.OpenExisting(WebcamSharedMemory.GlobalMapName, MemoryMappedFileRights.ReadWrite);
+                _mmf = MemoryMappedFile.OpenExisting(globalName, MemoryMappedFileRights.ReadWrite);
             }
             else
             _mmf = MemoryMappedFile.CreateOrOpen(
@@ -223,6 +232,26 @@ internal static class GlobalSection
     public static void Close(IntPtr h) { try { CloseHandle(h); } catch { /* ignore */ } }
 }
 
+/// <summary>Reads the vision host's analysed frame with the ScreenGuard detection drawn on it.</summary>
+public sealed class GuardFrameReader : IDisposable
+{
+    private readonly WebcamSharedMemoryReader.MapView _view = new(WebcamSharedMemory.GuardMapName);
+
+    /// <summary>True when the vision host published a detection frame within <paramref name="maxAgeMs"/>.</summary>
+    public static bool IsActive(int maxAgeMs = 3000) =>
+        OperatingSystem.IsWindows() && WebcamSharedMemoryReader.MapView.IsFresh(WebcamSharedMemory.GuardMapName, maxAgeMs);
+
+    /// <summary>Newest detection frame as BGR (caller disposes); false when none is fresh.</summary>
+    public bool TryRead(out OpenCvSharp.Mat? frameBgr, int maxAgeMs = 3000)
+    {
+        frameBgr = null;
+        if (!OperatingSystem.IsWindows()) return false;
+        return _view.TryRead(out frameBgr, out _, maxAgeMs);
+    }
+
+    public void Dispose() => _view.Dispose();
+}
+
 /// <summary>Consumer: copies the newest complete frame into an OpenCV BGR <c>Mat</c>.
 /// Reads the vision host's machine-wide picture when it is live, else this sign-in's tracker.</summary>
 public unsafe sealed class WebcamSharedMemoryReader : IDisposable
@@ -288,7 +317,7 @@ public unsafe sealed class WebcamSharedMemoryReader : IDisposable
     }
 
     /// <summary>One named mapping, opened read-only on demand and re-opened after the producer restarts.</summary>
-    private sealed class MapView : IDisposable
+    internal sealed class MapView : IDisposable
     {
         private readonly string _name;
         private MemoryMappedFile? _mmf;
@@ -301,7 +330,7 @@ public unsafe sealed class WebcamSharedMemoryReader : IDisposable
         public MapView(string name)
         {
             _name = name;
-            _throttle = name == WebcamSharedMemory.GlobalMapName;
+            _throttle = name.StartsWith("Global\\", StringComparison.Ordinal);
         }
 
         private bool TryOpen()

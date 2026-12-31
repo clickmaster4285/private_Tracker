@@ -119,6 +119,17 @@ internal static class LockScreenPreview
         }
         Save("gate-starting", v => { Gate(v); v.CenterTitle = "Starting the camera"; v.CenterBody = "Face sign-in is getting ready."; }, false);
         Save("gate-ready", v => { Gate(v); v.CameraMessage = "Ready. 3 employee(s) can sign in here."; }, true);
+        var people = new Dictionary<string, string> { ["CIIS-0018"] = "Sohaib Mushtaq", ["CIIS-0017"] = "Muhammad Umer Farooq Khan", ["CIIS-0021"] = "Bilal Ahmed", ["CIIS-0022"] = "Talha Fayyaz", ["CIIS-0025"] = "Amir Khan" };
+        void Roster(string name, int count, bool on, string day) => Save("gate-roster-" + name, v =>
+        {
+            Gate(v);
+            v.CameraMessage = "Look at the camera.";
+            FaceGateForm.FillRoster(v, people.Keys.Take(count).Select(id => new FaceGateForm.RosterRow(id, "Day Shift", on, "07:00 to 14:59", day)).ToList(), people);
+        }, true);
+        Roster("on-shift", 2, true, "today");
+        Roster("many", 5, true, "today");
+        Roster("next", 1, false, "tomorrow");
+        Roster("none", 0, false, "today");
         Save("gate-hold-still", v => { Gate(v); v.CameraMessage = "Hold still while your face is verified."; }, true);
         Save("gate-not-recognised", v => { Gate(v); v.CameraMessage = "Face not recognised."; v.CameraMessageRed = true; }, true);
         Save("gate-welcome", v =>
@@ -163,7 +174,7 @@ internal static class LockScreenPreview
         }, false);
 
         // ── ScreenGuard warning (administrator unlock) ──
-        foreach (var reason in new[] { "capture", "multiple_persons", "unknown_person", "camera_blocked" })
+        foreach (var reason in new[] { "capture", "multiple_persons", "unknown_person", "camera_blocked", "wristwatch", "earbuds", "usb" })
         {
             var (title, why, badge) = ScreenGuardLockHost.DescribeReason(reason);
             Save("screenguard-" + reason, v =>
@@ -179,6 +190,23 @@ internal static class LockScreenPreview
                 v.CenterFooter = $"Locked at {DateTime.Now:HH:mm:ss}  ·  {DateTime.Now:dd MMM yyyy}";
                 v.Status = new[] { ("AI SURVEILLANCE", "ACTIVE"), ("SCREEN LOCKED", "FOR SECURITY"), ("ADMINISTRATOR", "UNLOCK REQUIRED") };
             }, withCamera: false);
+        }
+        // ── Ctrl + Shift + F11 while the siren sounds ──
+        using (var siren = new SirenStopPanel(96))
+        using (var bmp = new Bitmap(siren.Width, siren.Height))
+        {
+            // Text boxes paint only on a shown window: show it off-screen.
+            using var host = new System.Windows.Forms.Form
+            {
+                FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, ShowInTaskbar = false,
+                StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new Point(-5000, -5000), ClientSize = siren.Size,
+            };
+            host.Controls.Add(siren);
+            host.Show();
+            host.Update();
+            siren.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+            n++;
+            bmp.Save(Path.Combine(folder, $"{n:00}-siren-stop-box.png"), ImageFormat.Png);
         }
         return n;
     }

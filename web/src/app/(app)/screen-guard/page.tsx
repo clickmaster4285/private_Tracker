@@ -4,7 +4,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import Link from 'next/link';
-import { AlertTriangle, Clock, Loader2, Lock, LockOpen, ScanEye, ScanFace, ShieldAlert, Smartphone, UserCheck, UserX } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, Loader2, Lock, LockOpen, WifiOff, ScanEye, ScanFace, ShieldAlert, Smartphone, UserCheck, UserX } from 'lucide-react';
 import ActivityFilters from '@/components/journey/ActivityFilters';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useUrlActivityFilter } from '@/hooks/use-url-activity-filter';
@@ -12,7 +12,7 @@ import { employeesApi, screenGuardApi, type ScreenGuardEvent, type ScreenGuardLo
 
 type View = 'alerts' | 'locks' | 'presence' | 'all';
 
-const ALERT_TYPES = 'CAPTURE_ALERT,PERSON_ALERT,WRISTWATCH_ALERT,EARBUDS_ALERT';
+const ALERT_TYPES = 'CAPTURE_ALERT,PERSON_ALERT,WRISTWATCH_ALERT,EARBUDS_ALERT,USB_ALERT';
 
 const VIEW_TYPES: Record<View, string | undefined> = {
   alerts: ALERT_TYPES,
@@ -26,6 +26,7 @@ const EVENT_LABEL: Record<string, { label: string; className: string }> = {
   PERSON_ALERT: { label: 'Person alert', className: 'bg-red-500/15 text-red-600 dark:text-red-400' },
   WRISTWATCH_ALERT: { label: 'Wristwatch / smartwatch', className: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-400' },
   EARBUDS_ALERT: { label: 'Earbuds / handsfree', className: 'bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-400' },
+  USB_ALERT: { label: 'USB device', className: 'bg-orange-500/15 text-orange-700 dark:text-orange-400' },
   PERSON_ENTER: { label: 'Employee in front', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
   PERSON_RETURN: { label: 'Employee returned', className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' },
   PERSON_ABSENT: { label: 'Employee away', className: 'bg-amber-500/15 text-amber-700 dark:text-amber-400' },
@@ -40,10 +41,11 @@ const ALERT_KINDS = [
   ['person', 'Person', 'PERSON_ALERT'],
   ['watch', 'Wristwatch / smartwatch', 'WRISTWATCH_ALERT'],
   ['earbuds', 'Earbuds / handsfree', 'EARBUDS_ALERT'],
+  ['usb', 'USB device', 'USB_ALERT'],
 ] as const;
 
 function isAlertEvent(t: string): boolean {
-  return t === 'CAPTURE_ALERT' || t === 'PERSON_ALERT' || t === 'WRISTWATCH_ALERT' || t === 'EARBUDS_ALERT';
+  return t === 'CAPTURE_ALERT' || t === 'PERSON_ALERT' || t === 'WRISTWATCH_ALERT' || t === 'EARBUDS_ALERT' || t === 'USB_ALERT';
 }
 
 /** Dialog title for one alert. */
@@ -51,6 +53,7 @@ function alertTitle(t: string | undefined): string {
   if (t === 'PERSON_ALERT') return 'Person alert';
   if (t === 'WRISTWATCH_ALERT') return 'Wristwatch / smartwatch alert';
   if (t === 'EARBUDS_ALERT') return 'Earbuds / handsfree alert';
+  if (t === 'USB_ALERT') return 'USB device alert';
   return 'Capture alert';
 }
 
@@ -58,6 +61,7 @@ function alertTitle(t: string | undefined): string {
 function alertBadgeLabel(t: string): string {
   if (t === 'PERSON_ALERT') return 'Reason';
   if (t === 'WRISTWATCH_ALERT' || t === 'EARBUDS_ALERT') return 'Seen';
+  if (t === 'USB_ALERT') return 'Device';
   return 'Capture probability';
 }
 
@@ -66,6 +70,9 @@ const REASON_LABEL: Record<string, string> = {
   multiple_persons: 'More than one person',
   unknown_person: 'Not the employee',
   camera_blocked: 'Camera blocked',
+  wristwatch: 'Wristwatch',
+  earbuds: 'Earbuds',
+  usb: 'USB device',
 };
 
 /**
@@ -78,6 +85,9 @@ function alertBadge(ev: ScreenGuardEvent): string {
     const conf = typeof ev.payload?.conf === 'number' ? ev.payload.conf : null;
     const count = typeof ev.payload?.count === 'number' && ev.payload.count > 1 ? ` ${ev.payload.count}` : '';
     return `${name}${count}${conf != null ? ` · ${Math.round(conf * 100)}%` : ''}`;
+  }
+  if (ev.eventType === 'USB_ALERT') {
+    return typeof ev.payload?.device === 'string' && ev.payload.device ? ev.payload.device : 'USB device';
   }
   if (ev.eventType === 'PERSON_ALERT') {
     const reason = typeof ev.payload?.reason === 'string' ? ev.payload.reason : 'multiple_persons';
@@ -131,8 +141,8 @@ function UnlockDialog({ target, onClose }: { target: UnlockTarget | null; onClos
     onSuccess: (n, t) => {
       toast.success(
         t.kind === 'one'
-          ? `Unlock sent — ${t.lock.employeeName || t.lock.employeeId}'s PC unlocks within a few seconds`
-          : `Unlock sent to ${n} PC(s) — they unlock within a few seconds`,
+          ? `Unlock saved for ${t.lock.employeeName || t.lock.employeeId}. The list shows when the PC has received it.`
+          : `Unlock saved for ${n} PC(s). The list shows when each PC has received it.`,
       );
       setNote('');
       onClose();
@@ -195,30 +205,93 @@ function lockReason(l: ScreenGuardLock): string {
   return l.reason === 'capture' && l.captureProb != null ? `${label} ${Math.round(l.captureProb * 100)}%` : label;
 }
 
+function fmtClock(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString();
+}
+
+/** Last time the PC was in contact (its lock check, else its background service). */
+function lastContact(l: ScreenGuardLock): string {
+  const t = Math.max(Date.parse(l.lastPollAt ?? '') || 0, Date.parse(l.pcLastSeenAt ?? '') || 0);
+  return t > 0 ? new Date(t).toLocaleTimeString() : '';
+}
+
+/** Did the admin's unlock reach the PC? One line under every lock. */
+function DeliveryStatus({ lock: l }: { lock: ScreenGuardLock }) {
+  const pc = l.pcName || 'the PC';
+  if (l.delivery === 'locked') {
+    // Not unlocked yet: warn before the admin clicks, when the PC cannot receive anything.
+    const last = lastContact(l);
+    const stale = !l.lastPollAt || Date.now() - Date.parse(l.lastPollAt) > 45_000;
+    if (!stale) return null;
+    return (
+      <div className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+        <WifiOff className="w-3.5 h-3.5 shrink-0" />
+        {pc} is not in contact{last ? ` (last ${last})` : ''}. An unlock will wait until it reconnects.
+      </div>
+    );
+  }
+  if (l.delivery === 'applied')
+    return (
+      <div className="flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        Unlocked on {pc} at {fmtClock(l.appliedAt)}
+      </div>
+    );
+  if (l.delivery === 'delivered')
+    return (
+      <div className="flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        Delivered to {pc} at {fmtClock(l.deliveredAt)}
+      </div>
+    );
+  if (l.delivery === 'sending')
+    return (
+      <div className="flex items-center gap-1 text-xs font-medium text-sky-700 dark:text-sky-400">
+        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+        Sending to {pc}. It arrives within a few seconds.
+      </div>
+    );
+  const last = lastContact(l);
+  return (
+    <div className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+      <WifiOff className="w-3.5 h-3.5 shrink-0" />
+      Not delivered: {pc} is offline{last ? ` since ${last}` : ''}. It unlocks when it reconnects.
+    </div>
+  );
+}
+
 /** PCs that are locked right now — only an admin can unlock them. */
 function LockedPcs({ employeeId }: { employeeId?: string }) {
   const [confirm, setConfirm] = useState<UnlockTarget | null>(null);
   const locks = useQuery({
     queryKey: ['screen-guard', 'locks', 'active', employeeId ?? ''],
     queryFn: () => screenGuardApi.locks({ status: 'active', employeeId }),
-    refetchInterval: 10_000,
+    // Faster while an unlock is on its way, so "Delivered" shows without a wait.
+    refetchInterval: (q) => (q.state.data?.data.some((l) => l.unlockedAt) ? 3_000 : 10_000),
   });
   const rows = locks.data?.data ?? [];
+  // Also listed: unlocks the PC has not received yet.
+  const locked = rows.filter((l) => !l.unlockedAt).length;
   if (rows.length === 0) return null;
 
   return (
     <div className="rounded-lg border border-red-500/40 bg-red-500/5 p-3 space-y-2">
       <div className="flex items-center gap-2 text-sm font-semibold text-red-700 dark:text-red-400">
         <Lock className="w-4 h-4" />
-        <span className="flex-1">Locked PCs ({rows.length}) — only an admin can unlock</span>
-        {rows.length > 1 && (
+        <span className="flex-1">
+          Locked PCs ({locked}) — only an admin can unlock
+          {rows.length > locked ? ` · ${rows.length - locked} unlock(s) not delivered yet` : ''}
+        </span>
+        {locked > 1 && (
           <button
             type="button"
-            onClick={() => setConfirm({ kind: 'all', count: rows.length, employeeId })}
+            onClick={() => setConfirm({ kind: 'all', count: locked, employeeId })}
             className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
           >
             <LockOpen className="w-4 h-4" />
-            Unlock all ({rows.length})
+            Unlock all ({locked})
           </button>
         )}
       </div>
@@ -245,16 +318,20 @@ function LockedPcs({ employeeId }: { employeeId?: string }) {
                 Locked {fmtTime(l.lockedAt)}
                 {' · '}
                 <span className="font-medium text-red-600 dark:text-red-400">{lockReason(l)}</span>
+                {l.unlockedAt ? ` · Unlock pressed ${fmtClock(l.unlockedAt)}` : ''}
               </div>
+              <DeliveryStatus lock={l} />
             </div>
-            <button
-              type="button"
-              onClick={() => setConfirm({ kind: 'one', lock: l })}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
-            >
-              <LockOpen className="w-4 h-4" />
-              Unlock PC
-            </button>
+            {!l.unlockedAt && (
+              <button
+                type="button"
+                onClick={() => setConfirm({ kind: 'one', lock: l })}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700"
+              >
+                <LockOpen className="w-4 h-4" />
+                Unlock PC
+              </button>
+            )}
           </div>
         ))}
       </div>
@@ -357,6 +434,7 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
                     Unlocked {fmtTime(l.unlockedAt)}
                     {l.unlockedBy ? ` by ${l.unlockedBy}` : ''} · after{' '}
                     {hms((Date.parse(l.unlockedAt) - Date.parse(l.lockedAt)) / 1000)}
+                    <DeliveryStatus lock={l} />
                   </div>
                 ) : (
                   <button
@@ -386,7 +464,7 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
 
       <UnlockDialog target={confirm} onClose={() => setConfirm(null)} />
       <Dialog open={!!open} onOpenChange={(o) => !o && setOpen(null)}>
-        <DialogContent className="max-w-4xl">
+        <DialogContent className="max-w-[min(96vw,1600px)] max-h-[94vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               Blocked screen — {open?.employeeName || open?.employeeId} · {open ? fmtTime(open.lockedAt) : ''}
@@ -404,6 +482,7 @@ function BlockedScreens({ base }: { base: { employeeId?: string; from?: string; 
               <div>
                 <div className="text-xs text-muted-foreground">Status</div>
                 {open.unlockedAt ? 'Unlocked' : 'Still locked'}
+                <DeliveryStatus lock={open} />
               </div>
               <div>
                 <div className="text-xs text-muted-foreground">Unlocked</div>
@@ -688,7 +767,7 @@ function ScreenGuardInner() {
       </div>
 
       <Dialog open={!!open} onOpenChange={(o) => !o && setOpen(null)}>
-        <DialogContent className="max-w-4xl">
+        <DialogContent className="max-w-[min(96vw,1600px)] max-h-[94vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               {alertTitle(open?.eventType)} — {open?.employeeName || open?.employeeId} ·{' '}
@@ -753,16 +832,17 @@ function AlertImages({
     );
   }
   if (large) {
+    // Camera and screen side by side (same moment), the clean camera copy below.
+    // Click any picture to open the original file in a new tab.
+    const big = [
+      ...(hasCamera ? [{ key: 'camera', caption: 'Camera — with detection', src: screenGuardApi.snapshotSrc(eventId), optional: false }] : []),
+      ...(hasScreen ? [{ key: 'screen', caption: 'Screen at the moment of the alert', src: screenGuardApi.screenSrc(eventId), optional: false }] : []),
+      ...(hasCamera ? [{ key: 'clean', caption: 'Camera — clean picture (evidence)', src: screenGuardApi.cleanSrc(eventId), optional: true }] : []),
+    ];
     return (
-      <div className={`grid gap-3 ${items.length > 1 ? 'md:grid-cols-2' : ''}`}>
-        {items.map((i) => (
-          <figure key={i.key} className="space-y-1">
-            <figcaption className="text-xs font-medium text-muted-foreground">{i.caption}</figcaption>
-            <a href={i.src} target="_blank" rel="noreferrer">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={i.src} alt={i.caption} className="w-full rounded-md bg-muted" />
-            </a>
-          </figure>
+      <div className="grid gap-4 md:grid-cols-2">
+        {big.map((i) => (
+          <BigImage key={i.key} caption={i.caption} src={i.src} optional={i.optional} />
         ))}
       </div>
     );
@@ -779,6 +859,26 @@ function AlertImages({
         </div>
       ))}
     </div>
+  );
+}
+
+/** One full-width evidence picture; an optional one (clean copy) hides itself when the server has none. */
+function BigImage({ caption, src, optional }: { caption: string; src: string; optional: boolean }) {
+  const [missing, setMissing] = useState(false);
+  if (missing && optional) return null;
+  return (
+    <figure className="space-y-1">
+      <figcaption className="flex items-center justify-between text-xs font-medium text-muted-foreground">
+        <span>{caption}</span>
+        <a href={src} target="_blank" rel="noreferrer" className="underline">
+          Open full size
+        </a>
+      </figcaption>
+      <a href={src} target="_blank" rel="noreferrer">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={src} alt={caption} onError={() => setMissing(true)} className="w-full rounded-md bg-muted" />
+      </a>
+    </figure>
   );
 }
 

@@ -391,6 +391,11 @@ public sealed class NamedPipeHost : BackgroundService
                 // Face Gate screen (only the AlphaGate account may ask).
                 "GateMatched" => GateJson(pipeServer, s => FaceGate.OpenProfile(
                     doc.RootElement.TryGetProperty("employeeId", out var ge) ? ge.GetString() ?? "" : "", s, _logger)),
+                // "On shift now" list on the gate screen.
+                "GateRoster" => GateJson(pipeServer, _ => GateRoster.Snapshot()),
+                // Ctrl+Shift+F11 "stop siren": the password itself is the permission (Windows administrator).
+                "StopSiren" => JsonSerializer.Serialize(SirenStop.TryStop(
+                    Text(doc.RootElement, "user"), Text(doc.RootElement, "password"), _logger)),
                 "GateAdmin" => GateJson(pipeServer, s => FaceGate.OpenAdminSignIn(s, _logger)),
                 // F2 on the gate screen: user name + one-time password created on the web.
                 "GatePassword" => await GatePasswordJson(pipeServer, doc.RootElement, ct),
@@ -443,6 +448,9 @@ public sealed class NamedPipeHost : BackgroundService
             stoppedUntil = hit?.StoppedUntil,
         });
     }
+
+    private static string Text(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
 
     private static string GateJson(NamedPipeServerStream? pipeServer, Func<int, object> action)
     {

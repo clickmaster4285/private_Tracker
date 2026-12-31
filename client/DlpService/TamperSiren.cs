@@ -40,6 +40,24 @@ internal static class TamperSiren
             _cts = null;
             _loop = null;
         }
+        Unmark();
+    }
+
+    /// <summary>
+    /// "The siren is sounding" file, refreshed every ~3 s while it plays. The tracker and the lock
+    /// screens accept the Ctrl+Shift+F11 shortcut while it is fresh. It opens a box only: stopping needs
+    /// a Windows administrator's password (<see cref="SirenStop"/>), so a planted file does nothing.
+    /// </summary>
+    internal static string MarkerPath => Path.Combine(DlpDataPaths.DlpRoot, "siren.on");
+
+    private static void Mark()
+    {
+        try { File.WriteAllText(MarkerPath, DateTimeOffset.UtcNow.ToString("O")); } catch { /* button only */ }
+    }
+
+    private static void Unmark()
+    {
+        try { File.Delete(MarkerPath); } catch { /* goes stale by itself */ }
     }
 
     private static void Run(ILogger? log, CancellationToken ct)
@@ -52,6 +70,7 @@ internal static class TamperSiren
             while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < _until)
             {
                 ForceLoud();
+                Mark();
                 try { player.PlaySync(); }
                 catch (Exception ex)
                 {
@@ -71,6 +90,7 @@ internal static class TamperSiren
         }
         finally
         {
+            Unmark();
             lock (Gate)
             {
                 if (_loop?.IsCompleted != false) { _loop = null; _cts = null; }

@@ -784,22 +784,14 @@ end;
 // where nobody can see or click the box and it would block the update forever).
 // A failure does NOT abort setup: the PC keeps the old trust state and IT can re-run
 //   certutil -addstore -f Root "<app>\tls\rootCA.pem"
-procedure InstallOrgTlsCa;
+procedure InstallOneTlsCa(CaPath, LogPath: string);
 var
-  CaPath, LogPath, CertUtil, Output, Msg: string;
+  CertUtil, Output, Msg: string;
   ResultCode: Integer;
   Ok: Boolean;
   Raw: AnsiString;
 begin
-  CaPath := ExpandConstant('{app}\tls\rootCA.pem');
-  if not FileExists(CaPath) then
-  begin
-    Log('InstallOrgTlsCa: no bundled CA (' + CaPath + ') — skipped');
-    Exit;
-  end;
-
   WizardForm.StatusLabel.Caption := 'Installing organisation security certificate…';
-  LogPath := ExpandConstant('{app}\tls\ca_install.log');
   CertUtil := ExpandConstant('{sys}\certutil.exe');
   DeleteFile(LogPath);
 
@@ -836,6 +828,32 @@ begin
     '  certutil -addstore -f Root "' + CaPath + '"'#13#10#13#10 +
     'Log: ' + LogPath,
     mbError, MB_OK, IDOK);
+end;
+
+// Main root CA (tls\rootCA.pem) + every extra CA (tls\extra\*.pem, e.g. the FortiGate
+// SSL-inspection CA), each into LocalMachine\Root. A missing file / folder is a no-op.
+procedure InstallOrgTlsCa;
+var
+  FindRec: TFindRec;
+  ExtraDir: string;
+begin
+  if FileExists(ExpandConstant('{app}\tls\rootCA.pem')) then
+    InstallOneTlsCa(ExpandConstant('{app}\tls\rootCA.pem'), ExpandConstant('{app}\tls\ca_install.log'))
+  else
+    Log('InstallOrgTlsCa: no bundled root CA — skipped');
+
+  ExtraDir := ExpandConstant('{app}\tls\extra');
+  if FindFirst(ExtraDir + '\*.pem', FindRec) then
+  begin
+    try
+      repeat
+        if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0 then
+          InstallOneTlsCa(ExtraDir + '\' + FindRec.Name, ExtraDir + '\' + ChangeFileExt(FindRec.Name, '') + '_install.log');
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

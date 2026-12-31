@@ -185,12 +185,12 @@ func (r *ScreenGuardRepo) Summary(ctx context.Context, f ScreenGuardListFilter) 
 		)
 		-- Alerts / last alert: every alert type (the web tile lists all four); max probability stays phone-only.
 		SELECT
-			(SELECT COUNT(*) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT')),
+			(SELECT COUNT(*) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT','USB_ALERT')),
 			(SELECT COUNT(*) FROM last_per_session),
 			(SELECT COUNT(DISTINCT employee_id) FROM ev),
 			COALESCE((SELECT SUM(present_total_s) FROM last_per_session), 0),
 			COALESCE((SELECT SUM(absent_total_s) FROM last_per_session), 0),
-			(SELECT MAX(occurred_at) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT')),
+			(SELECT MAX(occurred_at) FROM ev WHERE event_type IN ('CAPTURE_ALERT','PERSON_ALERT','WRISTWATCH_ALERT','EARBUDS_ALERT','USB_ALERT')),
 			COALESCE((SELECT MAX(capture_prob) FROM ev WHERE event_type = 'CAPTURE_ALERT'), 0)`, args...).
 		Scan(&s.Alerts, &s.Sessions, &s.Employees, &s.PresentTotalS, &s.AbsentTotalS, &s.LastAlertAt, &s.MaxCaptureProb)
 	if err != nil {
@@ -215,29 +215,83 @@ type ScreenGuardLock struct {
 	HasScreen    bool       `json:"hasScreen"`
 	// Reason: capture | multiple_persons | unknown_person | camera_blocked (migration 082).
 	Reason string `json:"reason"`
+	// Delivery of the admin's unlock to the PC (migration 134).
+	LastPollAt  *time.Time `json:"lastPollAt"`  // the PC last asked for this lock's state
+	DeliveredAt *time.Time `json:"deliveredAt"` // the PC was first told "unlocked"
+	AppliedAt   *time.Time `json:"appliedAt"`   // the PC confirmed the lock screen is gone (0.0.98+)
+	PcName      string     `json:"pcName"`
+	PcLastSeen  *time.Time `json:"pcLastSeenAt"` // last message of that PC's background service
+	// Delivery: locked | sending | waiting_pc | delivered | applied (see LockDelivery).
+	Delivery string `json:"delivery"`
 }
+
+// LockPcFresh: a PC that asked / reported this recently can receive an unlock right now.
+const LockPcFresh = 45 * time.Second
+
+// LockDelivery is the one status the web shows for a lock (pure, unit-tested).
+//
+//	locked      not unlocked yet
+//	applied     the PC confirmed the lock screen is gone
+//	delivered   the PC received the unlock (older PCs never confirm)
+//	sending     unlocked, the PC is in contact: it arrives within seconds
+//	waiting_pc  unlocked, the PC is not in contact: it unlocks when it reconnects
+func LockDelivery(l *ScreenGuardLock, now time.Time) string {
+	switch {
+	case l.UnlockedAt == nil:
+		return "locked"
+	case l.AppliedAt != nil:
+		return "applied"
+	case l.DeliveredAt != nil:
+		return "delivered"
+	}
+	fresh := func(t *time.Time) bool { return t != nil && now.Sub(*t) <= LockPcFresh }
+	if fresh(l.LastPollAt) || fresh(l.PcLastSeen) {
+		return "sending"
+	}
+	return "waiting_pc"
+}
+
+// The PC of a lock: its tracker device id → the device's computer name → the machines row.
+const screenGuardLockPc = `LATERAL (
+		SELECT m.hostname, m.last_seen_at FROM machines m
+		WHERE m.machine_id = l.machine_id
+		   OR lower(m.hostname) IN (SELECT lower(d.device_name) FROM employee_devices d
+		                            WHERE d.machine_id = l.machine_id AND d.employee_id = l.employee_id)
+		ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1) pc`
 
 const screenGuardLockCols = `l.id, l.event_id::text, l.employee_id, COALESCE(emp.name, ''), l.machine_id, l.locked_at,
 	l.capture_prob, l.unlocked_at, COALESCE(NULLIF(u.name, ''), l.unlocked_by), l.unlock_note,
 	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.snapshot_rel_path <> ''), l.reason,
-	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.screen_rel_path <> '')`
+	EXISTS(SELECT 1 FROM screen_guard_events e WHERE e.id = l.event_id AND e.screen_rel_path <> ''),
+	l.last_poll_at, l.delivered_at, l.applied_at, COALESCE(pc.hostname, ''), pc.last_seen_at`
 
 const screenGuardLockFrom = ` FROM screen_guard_locks l
 	LEFT JOIN employees emp ON emp.employee_id = l.employee_id
-	LEFT JOIN users u ON u.id::text = l.unlocked_by`
+	LEFT JOIN users u ON u.id::text = l.unlocked_by
+	LEFT JOIN ` + screenGuardLockPc + ` ON TRUE`
 
 func scanScreenGuardLock(row pgx.Row) (*ScreenGuardLock, error) {
 	var l ScreenGuardLock
 	if err := row.Scan(&l.ID, &l.EventID, &l.EmployeeID, &l.EmployeeName, &l.MachineID, &l.LockedAt,
-		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason, &l.HasScreen); err != nil {
+		&l.CaptureProb, &l.UnlockedAt, &l.UnlockedBy, &l.UnlockNote, &l.HasSnapshot, &l.Reason, &l.HasScreen,
+		&l.LastPollAt, &l.DeliveredAt, &l.AppliedAt, &l.PcName, &l.PcLastSeen); err != nil {
 		return nil, err
 	}
+	l.Delivery = LockDelivery(&l, time.Now())
 	return &l, nil
 }
 
 // CreateLock records the lock raised by a CAPTURE_ALERT / PERSON_ALERT (idempotent on the alert id).
 func (r *ScreenGuardRepo) CreateLock(ctx context.Context, ev *ScreenGuardEvent) error {
 	reason := "capture"
+	switch ev.EventType {
+	case "WRISTWATCH_ALERT":
+		reason = "wristwatch"
+	case "EARBUDS_ALERT":
+		reason = "earbuds"
+	case "USB_ALERT":
+		reason = "usb"
+	}
 	if ev.EventType == "PERSON_ALERT" {
 		reason = "multiple_persons"
 		var p struct {
@@ -285,7 +339,10 @@ func (r *ScreenGuardRepo) ListLocks(ctx context.Context, f ScreenGuardLockFilter
 	where := "1=1"
 	args := []any{}
 	if f.ActiveOnly {
-		where += " AND l.unlocked_at IS NULL"
+		// Still locked, plus unlocks of the last 24 h the PC has not received yet: the admin must
+		// see that an unlock is still on its way.
+		where += ` AND (l.unlocked_at IS NULL
+			OR (l.delivered_at IS NULL AND l.unlocked_at > NOW() - INTERVAL '24 hours'))`
 	}
 	if f.EmployeeID != "" {
 		args = append(args, f.EmployeeID)
@@ -319,6 +376,29 @@ func (r *ScreenGuardRepo) ListLocks(ctx context.Context, f ScreenGuardLockFilter
 		out = append(out, *l)
 	}
 	return out, rows.Err()
+}
+
+// TouchLockPoll: the PC asked for this lock's state just now. When the lock is already unlocked the
+// answer it gets IS the unlock, so that moment is the delivery time (kept from the first time).
+func (r *ScreenGuardRepo) TouchLockPoll(ctx context.Context, eventID string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE screen_guard_locks SET last_poll_at = NOW(),
+			delivered_at = CASE WHEN unlocked_at IS NOT NULL THEN COALESCE(delivered_at, NOW()) ELSE delivered_at END
+		WHERE event_id = $1::uuid`, eventID)
+	return err
+}
+
+// AckLockUnlocked: the PC confirms it removed the lock screen. Only for a lock that IS unlocked and
+// belongs to that employee. Returns false when nothing matched.
+func (r *ScreenGuardRepo) AckLockUnlocked(ctx context.Context, eventID, employeeID string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE screen_guard_locks SET applied_at = COALESCE(applied_at, NOW()),
+			delivered_at = COALESCE(delivered_at, NOW()), last_poll_at = NOW()
+		WHERE event_id = $1::uuid AND employee_id = $2 AND unlocked_at IS NOT NULL`, eventID, employeeID)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // UnlockAll unlocks every still-locked PC (optionally one employee's) with the same admin + note.

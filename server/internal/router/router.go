@@ -225,6 +225,7 @@ func Setup(
 		syncGroup.GET("/screen-guard/models/:name", screenGuardHandler.DownloadModel)
 		syncGroup.POST("/screen-guard/events/upload", screenGuardHandler.Upload, screenshotRL.Middleware(byIP))
 		syncGroup.GET("/screen-guard/lock/:eventId", screenGuardHandler.LockStatus)
+		syncGroup.POST("/screen-guard/lock/:eventId/ack", screenGuardHandler.LockAck)
 	}
 
 	// ─────────────────────────────
@@ -556,6 +557,7 @@ func Setup(
 		protected.GET("/screen-guard/summary", screenGuardHandler.Summary)
 		protected.GET("/screen-guard/events/:id/snapshot", screenGuardHandler.Snapshot)
 		protected.GET("/screen-guard/events/:id/screen", screenGuardHandler.Screen)
+		protected.GET("/screen-guard/events/:id/clean", screenGuardHandler.Clean)
 		protected.GET("/screen-guard/locks", screenGuardHandler.ListLocks)
 		protected.POST("/screen-guard/locks/unlock-all", screenGuardHandler.UnlockAll)
 		protected.POST("/screen-guard/locks/:id/unlock", screenGuardHandler.Unlock)

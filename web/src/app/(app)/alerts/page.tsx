@@ -455,7 +455,7 @@ function AlertsInner() {
       </div>
 
       <Dialog open={!!open} onOpenChange={(o) => !o && setFilters({ open: '' })}>
-        <DialogContent className="max-w-4xl">
+        <DialogContent className="max-w-[min(96vw,1600px)] max-h-[94vh] overflow-y-auto">
           {open && (
             <>
               <DialogHeader>
@@ -484,14 +484,18 @@ function AlertsInner() {
                     <figure>
                       <figcaption className="mb-1 text-xs text-muted-foreground">Camera at the moment of the alert</figcaption>
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={screenGuardApi.snapshotSrc(open.id)} alt="Camera" className="w-full rounded-md bg-muted" />
+                      <a href={screenGuardApi.snapshotSrc(open.id)} target="_blank" rel="noreferrer" title="Open full size">
+                        <img src={screenGuardApi.snapshotSrc(open.id)} alt="Camera" className="w-full rounded-md bg-muted" />
+                      </a>
                     </figure>
                   )}
                   {open.hasScreen && (
                     <figure>
                       <figcaption className="mb-1 text-xs text-muted-foreground">Screen at the moment of the alert</figcaption>
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={screenGuardApi.screenSrc(open.id)} alt="Screen" className="w-full rounded-md bg-muted" />
+                      <a href={screenGuardApi.screenSrc(open.id)} target="_blank" rel="noreferrer" title="Open full size">
+                        <img src={screenGuardApi.screenSrc(open.id)} alt="Screen" className="w-full rounded-md bg-muted" />
+                      </a>
                     </figure>
                   )}
                 </div>

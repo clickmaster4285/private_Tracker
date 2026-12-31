@@ -22,6 +22,7 @@ import (
 
 	"github.com/alpha-ai-tracker/server/internal/dto"
 	"github.com/alpha-ai-tracker/server/internal/services"
+	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -91,6 +92,9 @@ func (h *MachineHandler) SecurityAlert(c echo.Context) error {
 		Detail     string     `json:"detail"`
 		OccurredAt *time.Time `json:"occurredAt"`
 		Action     string     `json:"action"`
+		// Optional: the PC's own id for this alert (USB plug-in: the ScreenGuard event with the
+		// pictures has the same id, so both become one alert).
+		ID string `json:"id"`
 	}
 	if err := c.Bind(&req); err != nil || strings.TrimSpace(req.Type) == "" {
 		return apiErr(c, http.StatusBadRequest, "type is required")
@@ -117,12 +121,15 @@ func (h *MachineHandler) SecurityAlert(c echo.Context) error {
 	if machineID == "" {
 		machineID = regMachineID
 	}
-	var id string
-	err := h.pool.QueryRow(ctx, `
+	id := strings.TrimSpace(req.ID)
+	if _, err := uuid.Parse(id); err != nil {
+		id = uuid.NewString()
+	}
+	_, err := h.pool.Exec(ctx, `
 		INSERT INTO dlp_alerts (id, employee_id, machine_id, type, severity, action_taken, occurred_at, status, notes)
-		VALUES (gen_random_uuid(), $1, $2, $3, $4, $7, $5, 'open', $6)
-		RETURNING id::text`,
-		clip(emp, 50), machineID, clip(strings.TrimSpace(req.Type), 64), sev, at, clip(req.Detail, 1000), action).Scan(&id)
+		VALUES ($8::uuid, $1, $2, $3, $4, $7, $5, 'open', $6)
+		ON CONFLICT (id) DO NOTHING`,
+		clip(emp, 50), machineID, clip(strings.TrimSpace(req.Type), 64), sev, at, clip(req.Detail, 1000), action, id)
 	if err != nil {
 		return apiErr(c, http.StatusInternalServerError, "Failed to save alert")
 	}

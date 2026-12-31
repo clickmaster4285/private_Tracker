@@ -34,8 +34,14 @@ public sealed class UsbPlugAlertWorker : BackgroundService
                     // Restrictions removed on the web for the employee at the screen: no monitoring.
                     if (!TrackingStop.Active)
                     {
-                        MachineAccountWorker.RaiseSecurityAlert("usb_plugged_in", blocked ? "high" : "medium", detail,
-                            action: blocked || !d.Working ? "blocked" : "alerted");
+                        // USB blocked by policy: the employee's tracker locks the screen until an
+                        // administrator unlocks it. Same id for both, so the web shows ONE alert, with
+                        // the camera picture and the screenshot the tracker uploads.
+                        var id = Guid.NewGuid().ToString();
+                        var locks = (blocked || !d.Working) && UsbLockEvent.Write(id, d.Name, Short(d.Id), _log);
+                        MachineAccountWorker.RaiseSecurityAlert("usb_plugged_in", blocked ? "high" : "medium",
+                            locks ? detail + " The PC screen was locked until an administrator unlocks it." : detail,
+                            action: blocked || !d.Working ? "blocked" : "alerted", id: id);
                         OfflineTamperGuard.OnUnusualActivity("USB storage plugged in");
                     }
                 }

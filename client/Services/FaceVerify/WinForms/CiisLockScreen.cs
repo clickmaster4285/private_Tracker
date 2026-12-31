@@ -140,6 +140,11 @@ internal sealed class CiisLockView
     /// <summary>Small grey line under the info bar (e.g. the administrator key). Empty = none.</summary>
     public string Hint = "";
 
+    /// <summary>Face Gate: who is on shift now, over the building picture on the left. Empty title = no panel.</summary>
+    public string RosterTitle = "";
+    public string RosterEmpty = "";
+    public IReadOnlyList<(string Name, string Detail, string Time)> Roster = Array.Empty<(string, string, string)>();
+
     /// <summary>Null = no bar. Negative = indeterminate (moving) bar.</summary>
     public double? Progress;
 }
@@ -285,6 +290,7 @@ internal sealed class CiisLockSurface : Control
         if (clip.IntersectsWith(R(1380, 24, 270, 84))) PaintClock(g);
         if (clip.IntersectsWith(R(0, 130, BaseW, 116))) PaintBanner(g);
         if (clip.IntersectsWith(R(320, 262, 1032, 516))) PaintCenter(g);
+        if (View.RosterTitle.Length > 0 && clip.IntersectsWith(R(0, 262, 318, 360))) PaintRoster(g);
         if (clip.IntersectsWith(Rectangle.Inflate(Rectangle.Round(LogoRect()), 3, 3))) PaintLogo(g);
         if (clip.IntersectsWith(R(0, 800, BaseW, 141))) PaintInfo(g);
     }
@@ -424,6 +430,42 @@ internal sealed class CiisLockSurface : Control
             g.DrawLine(gp, 1169 * Sx, 830 * Sy, 1169 * Sx, 888 * Sy);
         }
         DrawImageFit(g, Masjid.Value, RF(1190, 812, 451, 94));
+    }
+
+    /// <summary>"ON SHIFT NOW" panel: at most four people, then "+N more".</summary>
+    private void PaintRoster(Graphics g)
+    {
+        var box = RF(12, 266, 294, 350);
+        using (var path = Round(box, 12 * Sf))
+        using (var fill = new SolidBrush(Color.FromArgb(225, 5, 18, 44)))
+        using (var pen = new Pen(PanelLine, Math.Max(1f, 1.5f * Sf)))
+        {
+            g.FillPath(fill, path);
+            g.DrawPath(pen, path);
+        }
+        using (var f = F(17, Ty.InterBold)) DrawCentered(g, View.RosterTitle, f, Yellow, RF(18, 274, 282, 30));
+        using (var line = new Pen(Color.FromArgb(70, 110, 170), Math.Max(1f, Sf)))
+            g.DrawLine(line, 26 * Sx, 308 * Sy, 292 * Sx, 308 * Sy);
+        if (View.Roster.Count == 0)
+        {
+            DrawFitted(g, View.RosterEmpty, 15, 10, Ty.InterMedium, Color.White, RF(24, 320, 270, 120), wrap: true);
+            return;
+        }
+        const int max = 4;
+        const float rowH = 74;
+        // More than four: three people + a "+N more" line.
+        var shown = View.Roster.Count > max ? max - 1 : View.Roster.Count;
+        for (var i = 0; i < shown; i++)
+        {
+            var y = 314 + i * rowH;
+            var (name, detail, time) = View.Roster[i];
+            DrawFitted(g, name, 17, 10, Ty.InterSemiBold, Color.White, RF(20, y, 278, 24));
+            DrawFitted(g, detail, 12.5f, 9, Ty.InterRegular, Color.FromArgb(190, 205, 230), RF(20, y + 24, 278, 19));
+            DrawFitted(g, time, 14, 9, Ty.InterSemiBold, Gold, RF(20, y + 43, 278, 22));
+        }
+        if (View.Roster.Count > shown)
+            using (var f = F(15, Ty.InterSemiBold))
+                DrawCentered(g, $"+{View.Roster.Count - shown} more", f, Color.White, RF(20, 314 + shown * rowH, 278, 40));
     }
 
     // ── Dynamic parts ─────────────────────────────────────────────────────────────────────────

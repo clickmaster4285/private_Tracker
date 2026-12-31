@@ -2344,6 +2344,7 @@ export type ScreenGuardEventType =
   | 'PERSON_ALERT'
   | 'WRISTWATCH_ALERT'
   | 'EARBUDS_ALERT'
+  | 'USB_ALERT'
   | 'SESSION_END';
 
 export interface ScreenGuardEvent {
@@ -2400,6 +2401,8 @@ export const screenGuardApi = {
   snapshotSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/snapshot`,
   /** Desktop screenshot captured with the alert. */
   screenSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/screen`,
+  /** Same webcam picture without the detection drawings (404 for alerts from PCs older than 0.0.92). */
+  cleanSrc: (id: string) => `${API_BASE}/screen-guard/events/${encodeURIComponent(id)}/clean`,
   /** Blocked screens (status=active: still locked; all: full history, newest first, cursor paged). */
   locks: (params: {
     status?: 'active' | 'all';
@@ -2439,8 +2442,17 @@ export interface ScreenGuardLock {
   unlockNote: string;
   hasSnapshot: boolean;
   hasScreen: boolean;
-  /** Why the PC locked: capture | multiple_persons | unknown_person | camera_blocked. */
+  /** Why the PC locked: capture | multiple_persons | unknown_person | camera_blocked | wristwatch | earbuds | usb. */
   reason: string;
+  /** Did the unlock reach the PC? (server-decided, migration 134) */
+  delivery: 'locked' | 'sending' | 'waiting_pc' | 'delivered' | 'applied';
+  /** The PC last asked the server about this lock (it asks every 5 s while locked). */
+  lastPollAt: string | null;
+  deliveredAt: string | null;
+  /** The PC confirmed the lock screen is gone (PCs on 0.0.98 or newer). */
+  appliedAt: string | null;
+  pcName: string;
+  pcLastSeenAt: string | null;
 }
 
 // ──────────────────────────

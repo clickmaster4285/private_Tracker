@@ -1,6 +1,7 @@
 package services
 
 import (
+	"path"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -31,14 +32,14 @@ var ScreenGuardModelNames = []string{
 var ScreenGuardEventTypes = map[string]bool{
 	"SESSION_START": true, "PERSON_ENTER": true, "PERSON_ABSENT": true,
 	"PERSON_RETURN": true, "CAPTURE_ALERT": true, "PERSON_ALERT": true, "SESSION_END": true,
-	// v3.1 wearables (migration 107): alert only, never a lock.
-	"WRISTWATCH_ALERT": true, "EARBUDS_ALERT": true,
+	// v3.1 wearables (migration 107); USB storage plugged in while blocked (migration 133).
+	"WRISTWATCH_ALERT": true, "EARBUDS_ALERT": true, "USB_ALERT": true,
 }
 
 // isScreenGuardAlert: event types copied into the one alert inbox (dlp_alerts, same id).
 func isScreenGuardAlert(eventType string) bool {
 	switch eventType {
-	case "CAPTURE_ALERT", "PERSON_ALERT", "WRISTWATCH_ALERT", "EARBUDS_ALERT":
+	case "CAPTURE_ALERT", "PERSON_ALERT", "WRISTWATCH_ALERT", "EARBUDS_ALERT", "USB_ALERT":
 		return true
 	}
 	return false
@@ -157,10 +158,19 @@ func (s *ScreenGuardService) writeMedia(ev *repository.ScreenGuardEvent, name st
 	return rel, nil
 }
 
+// CleanRelPath is where the clean (undrawn) webcam picture of an event is stored, or "" when the event
+// has no snapshot. The file may not exist (alert from an older PC).
+func CleanRelPath(ev *repository.ScreenGuardEvent) string {
+	if ev == nil || ev.SnapshotRelPath == "" {
+		return ""
+	}
+	return path.Join(path.Dir(ev.SnapshotRelPath), ev.ID+"_clean.jpg")
+}
+
 // Save stores one uploaded event (+ optional webcam JPEG snapshot + optional desktop screenshot JPEG).
 // A bad / oversized desktop screenshot is dropped rather than failing the upload, so the alert itself
 // is never lost. Replays return replay=true.
-func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuardEvent, snapshot, screen []byte) (replay bool, err error) {
+func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuardEvent, snapshot, screen, clean []byte) (replay bool, err error) {
 	if existing, err := s.repo.Get(ctx, ev.ID); err != nil {
 		return false, err
 	} else if existing != nil {
@@ -183,6 +193,12 @@ func (s *ScreenGuardService) Save(ctx context.Context, ev *repository.ScreenGuar
 		}
 		ev.SnapshotRelPath = rel
 		ev.SnapshotBytes = len(snapshot)
+		// Clean evidence copy (no drawings) sits next to the snapshot as <id>_clean.jpg; no DB column.
+		if len(clean) > 0 && int64(len(clean)) <= s.maxSnapBytes && bytes.HasPrefix(clean, []byte{0xFF, 0xD8, 0xFF}) {
+			if _, err := s.writeMedia(ev, ev.ID+"_clean.jpg", clean); err != nil {
+				log.Printf("[screen-guard] clean picture for %s not stored: %v", ev.ID, err)
+			}
+		}
 	}
 
 	if len(screen) > 0 && int64(len(screen)) <= s.maxSnapBytes && bytes.HasPrefix(screen, []byte{0xFF, 0xD8, 0xFF}) {
@@ -265,13 +281,22 @@ func (s *ScreenGuardService) GetLockByEvent(ctx context.Context, eventID string)
 }
 
 // isLockingAlert: a capture alert or a person alert (2+ faces / not the employee) that locked the PC.
-// Wristwatch / earbuds alerts never lock (even if a payload says lock=true).
+// A wristwatch, earbuds or a USB stick lock the PC too when the PC says so (payload.lock); older PCs
+// never send the flag for those.
 func isLockingAlert(ev *repository.ScreenGuardEvent) bool {
-	return (ev.EventType == "CAPTURE_ALERT" || ev.EventType == "PERSON_ALERT") && payloadFlag(ev.Payload, "lock")
+	return isScreenGuardAlert(ev.EventType) && payloadFlag(ev.Payload, "lock")
 }
 
 func (s *ScreenGuardService) ListLocks(ctx context.Context, f repository.ScreenGuardLockFilter) ([]repository.ScreenGuardLock, error) {
 	return s.repo.ListLocks(ctx, f)
+}
+
+func (s *ScreenGuardService) TouchLockPoll(ctx context.Context, eventID string) error {
+	return s.repo.TouchLockPoll(ctx, eventID)
+}
+
+func (s *ScreenGuardService) AckLockUnlocked(ctx context.Context, eventID, employeeID string) (bool, error) {
+	return s.repo.AckLockUnlocked(ctx, eventID, employeeID)
 }
 
 func (s *ScreenGuardService) UnlockAll(ctx context.Context, employeeID, userID, note string) (int64, error) {
@@ -299,6 +324,7 @@ func screenGuardAlertText(ev *repository.ScreenGuardEvent) (string, string, stri
 		Lock      bool     `json:"lock"`
 		Conf      *float64 `json:"conf"`
 		Count     int      `json:"count"`
+		Device    string   `json:"device"`
 	}
 	_ = json.Unmarshal(ev.Payload, &p)
 	sure := func() string {
@@ -313,9 +339,26 @@ func screenGuardAlertText(ev *repository.ScreenGuardEvent) (string, string, stri
 	}
 	switch ev.EventType {
 	case "WRISTWATCH_ALERT":
+		if p.Lock {
+			return "wristwatch", "high", "A wristwatch / smartwatch was seen on the employee at the PC" + sure() + ". The PC screen was locked until an administrator unlocks it."
+		}
 		return "wristwatch", "high", "A wristwatch / smartwatch was seen on the employee at the PC" + sure() + "."
 	case "EARBUDS_ALERT":
+		if p.Lock {
+			return "earbuds", "high", "Earbuds or a handsfree were seen on the employee at the PC" + sure() + ". The PC screen was locked until an administrator unlocks it."
+		}
 		return "earbuds", "high", "Earbuds or a handsfree were seen on the employee at the PC" + sure() + "."
+	case "USB_ALERT":
+		device := ""
+		if p.Device != "" {
+			device = ": " + p.Device
+		}
+		note := "USB storage device plugged in" + device + ". USB storage is blocked, the device was refused."
+		if p.Lock {
+			note += " The PC screen was locked until an administrator unlocks it."
+		}
+		// Same type and id as the alert the PC's service raises itself: the web shows one alert.
+		return "usb_plugged_in", "high", note
 	}
 	locked := ""
 	if p.Lock {

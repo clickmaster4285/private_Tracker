@@ -55,7 +55,7 @@ public sealed record ScreenGuardOptions
     public int StreakOff { get; init; } = 3;
     public double SnapshotCooldownSec { get; init; } = 3.0;
     public bool SaveSnapshots { get; init; } = true;
-    public int SnapshotJpegQuality { get; init; } = 80;
+    public int SnapshotJpegQuality { get; init; } = 92; // evidence pictures: was 80 / 85
     /// <summary>SCRFD det_10g square input size (640 = the face lock's setting).</summary>
     public int FaceDetInputSize { get; init; } = 640;
     /// <summary>SCRFD score floor (the face lock uses 0.5).</summary>
@@ -614,7 +614,7 @@ public sealed class SgEngine : IDisposable
         _personArmed = false;
         _statPersonAlerts++;
         byte[]? jpeg = null;
-        try { Cv2.ImEncode(".jpg", annotated, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 85)); }
+        try { Cv2.ImEncode(".jpg", annotated, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, _opt.SnapshotJpegQuality)); }
         catch { /* the alert still goes out without the picture */ }
         Session.LogPersonAlert(reason, near.Count, activePid, frontS, jpeg);
     }
@@ -716,12 +716,17 @@ public sealed class SgEngine : IDisposable
         // A fresh phone result was computed on an OLDER frame (a phone check takes seconds on a slow
         // CPU). Draw it on that frame, so the alert picture shows the phone that was actually seen —
         // not the newest frame, where the phone may already be gone.
+        var clean = frameBgr;
         if (fresh && (det.Mobiles.Count > 0 || det.Watches.Count > 0 || det.Earbuds.Count > 0)
             && _analysedFrame is { IsDisposed: false } seen && seen.Rows == h && seen.Cols == w)
         {
             annotated.Dispose();
             annotated = seen.Clone();
+            clean = seen;
         }
+        // Evidence: an alert raised during this frame also carries the same picture WITHOUT the
+        // boxes / skeleton (SgEvent.CleanJpeg). Reference only — encoded only when an alert fires.
+        Session.CleanFrame = clean;
 
         var gadgets = GadgetHud();
         SgRecorder.RenderAnnotations(annotated, tracked, det, Session, activePid, frontS, AlertActive, PosStreak,
@@ -733,6 +738,7 @@ public sealed class SgEngine : IDisposable
 
         var (snap, clip) = _recorder.Step(annotated, AlertActive, fresh ? maxP : 0.0, _capture.AlertThresh, activePid, frontS,
             phoneAlert: fresh && (phoneSeen || (_opt.MergedPhone && maxP > 0.0)));
+        Session.CleanFrame = null; // the frame belongs to the caller / is replaced next frame
 
         var status = new JsonObject
         {

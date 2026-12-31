@@ -357,7 +357,7 @@ public sealed class MachineAccountWorker : BackgroundService
 
     // ─── Security alerts from the tracker (camera off, phone at the screen, …) ──────────
 
-    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt, string Action = "blocked");
+    private sealed record PendingAlert(string Type, string Severity, string EmployeeId, string Detail, DateTimeOffset OccurredAt, string Action = "blocked", string? Id = null);
 
     private static readonly System.Collections.Concurrent.ConcurrentQueue<PendingAlert> PendingAlerts = new();
     private static readonly HttpClient AlertHttp = MachineRequestSigningHandler.NewClient(TimeSpan.FromSeconds(15)); // signed: per-PC certificate
@@ -397,10 +397,10 @@ public sealed class MachineAccountWorker : BackgroundService
         }
     }
 
-    internal static void RaiseSecurityAlert(string type, string severity, string detail, string action = "blocked", string employeeId = "")
+    internal static void RaiseSecurityAlert(string type, string severity, string detail, string action = "blocked", string employeeId = "", string? id = null)
     {
         if (PendingAlerts.Count < 500)
-            PendingAlerts.Enqueue(new PendingAlert(type, severity, employeeId, detail.Length > 1000 ? detail[..1000] : detail, DateTimeOffset.UtcNow, action));
+            PendingAlerts.Enqueue(new PendingAlert(type, severity, employeeId, detail.Length > 1000 ? detail[..1000] : detail, DateTimeOffset.UtcNow, action, id));
         _ = FlushAlertsAsync(CancellationToken.None);
     }
 
@@ -433,7 +433,7 @@ public sealed class MachineAccountWorker : BackgroundService
                 req.Headers.Authorization = new AuthenticationHeaderValue("Machine", auth.Token);
                 req.Content = JsonContent.Create(new
                 {
-                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt, action = a.Action,
+                    type = a.Type, severity = a.Severity, employeeId = a.EmployeeId, detail = a.Detail, occurredAt = a.OccurredAt, action = a.Action, id = a.Id,
                 });
                 using var resp = await AlertHttp.SendAsync(req, ct);
                 if (!resp.IsSuccessStatusCode && (int)resp.StatusCode >= 500) return; // server trouble: retry later

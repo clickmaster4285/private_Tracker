@@ -55,6 +55,7 @@ export const ALERT_TYPE_LABELS: Record<string, string> = {
   wifi_block_skipped: 'Wi-Fi not blocked (no network cable)',
   disk_removed: 'Disk / volume removed',
   disk_changed: 'Disk / volume changed',
+  siren_stopped: 'Siren stopped by an administrator',
   power_button: 'Power button / shutdown',
   power_suspend: 'Sleep / hibernate',
   machine_disconnected: 'PC disconnected from server',

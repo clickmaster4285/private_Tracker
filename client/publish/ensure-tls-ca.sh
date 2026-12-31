@@ -13,7 +13,12 @@
 # not trust the server and every login would fail with "SSL connection could not be
 # established". For a publicly trusted certificate set ALPHA_TLS_CA_FILE=none.
 #
-# ⚠️ Only rootCA.pem is ever copied. A file containing a PRIVATE KEY is refused.
+# Extra CAs (e.g. the FortiGate SSL-inspection CA) are ALSO trusted on every PC:
+#   every *.pem / *.cer / *.crt in client/certs/extra/, plus ALPHA_TLS_EXTRA_CA_FILES
+#   (environment, then client/.env; several paths separated by ';'). They are copied to
+#   publish/windows/tls/extra/<name>.pem and the installer adds each one to LocalMachine\Root.
+#
+# ⚠️ Only public certificates are ever copied. A file containing a PRIVATE KEY is refused.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -29,6 +34,39 @@ env_value() {
   [ -f "$ENV_FILE" ] || return 0
   grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 | sed -E "s/^[[:space:]]*${key}=//; s/[[:space:]]+$//; s/^[\"']//; s/[\"']$//" | tr -d '\r' || true   # key absent → empty, not a pipefail exit
 }
+
+# ── Extra CAs (independent of the main root CA below) ─────────────────────────
+bundle_extra() {
+  local src="$1" name out
+  [ -f "$src" ] || { echo "  FAILED: extra CA $src not found." >&2; exit 1; }
+  if grep -q "PRIVATE KEY" "$src"; then
+    echo "  FAILED: $src contains a PRIVATE KEY — refusing to bundle it." >&2; exit 1
+  fi
+  name="$(basename "$src")"; name="${name%.*}"
+  out="$TLS_DIR/extra/$name.pem"
+  mkdir -p "$TLS_DIR/extra"
+  if grep -q "BEGIN CERTIFICATE" "$src"; then
+    tr -d '\r' < "$src" > "$out"
+  elif command -v openssl >/dev/null 2>&1 && openssl x509 -inform DER -in "$src" -out "$out" 2>/dev/null; then
+    :  # binary (DER) certificate converted to PEM
+  else
+    echo "  FAILED: $src is not a certificate (PEM or DER)." >&2; exit 1
+  fi
+  echo "  TLS CA: extra CA bundled $src → $out"
+}
+EXTRA_LIST="${ALPHA_TLS_EXTRA_CA_FILES:-$(env_value ALPHA_TLS_EXTRA_CA_FILES)}"
+shopt -s nullglob
+for f in "$PROJECT_DIR"/certs/extra/*.pem "$PROJECT_DIR"/certs/extra/*.cer "$PROJECT_DIR"/certs/extra/*.crt; do
+  bundle_extra "$f"
+done
+shopt -u nullglob
+if [ -n "$EXTRA_LIST" ]; then
+  IFS=';' read -ra EXTRA_ARR <<< "$EXTRA_LIST"
+  for f in "${EXTRA_ARR[@]}"; do
+    f="$(echo "$f" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+    [ -n "$f" ] && bundle_extra "$(cygpath -u "$f" 2>/dev/null || echo "$f")"
+  done
+fi
 
 SERVER_URL="${ALPHA_SERVER_URL:-$(env_value ALPHA_SERVER_URL)}"
 CA_FILE="${ALPHA_TLS_CA_FILE:-$(env_value ALPHA_TLS_CA_FILE)}"

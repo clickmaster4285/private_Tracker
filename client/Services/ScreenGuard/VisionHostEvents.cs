@@ -47,7 +47,8 @@ internal static class VisionHostEvents
     /// New events of the host for <paramref name="employeeId"/>, oldest first. Each is returned
     /// once (remembered across tracker restarts). Read only — the host prunes the folder.
     /// </summary>
-    public static List<SgEvent> TakeNew(string employeeId)
+    /// <param name="usbOnly">Only the service's USB_ALERT events; the host's own stay untouched.</param>
+    public static List<SgEvent> TakeNew(string employeeId, bool usbOnly = false)
     {
         var list = new List<SgEvent>();
         try
@@ -56,7 +57,8 @@ internal static class VisionHostEvents
             lock (Gate)
             {
                 LoadDone();
-                foreach (var f in Directory.EnumerateFiles(EventsDir, "*.json").OrderBy(p => p, StringComparer.Ordinal))
+                var changed = false;
+                foreach (var f in Directory.EnumerateFiles(EventsDir, usbOnly ? "*.usb.json" : "*.json").OrderBy(p => p, StringComparer.Ordinal))
                 {
                     var name = Path.GetFileNameWithoutExtension(f);
                     if (_done!.Contains(name)) continue;
@@ -67,6 +69,7 @@ internal static class VisionHostEvents
                     if (!string.Equals(doc["employeeId"]?.GetValue<string>(), employeeId, StringComparison.OrdinalIgnoreCase))
                     {
                         MarkDone(name); // another employee's session: never ours
+                        changed = true;
                         continue;
                     }
                     var jpg = Path.ChangeExtension(f, ".jpg");
@@ -83,10 +86,13 @@ internal static class VisionHostEvents
                         CaptureProb = Num(doc["captureProb"]),
                         Payload = doc["payload"]?.DeepClone() as JsonObject ?? new JsonObject(),
                         SnapshotJpeg = File.Exists(jpg) ? File.ReadAllBytes(jpg) : null,
+                        CleanJpeg = File.Exists(Path.ChangeExtension(f, ".clean.jpg"))
+                            ? File.ReadAllBytes(Path.ChangeExtension(f, ".clean.jpg")) : null,
                     });
                     MarkDone(name);
+                    changed = true;
                 }
-                SaveDone();
+                if (changed) SaveDone();
             }
         }
         catch { /* next poll */ }

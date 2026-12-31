@@ -790,6 +790,11 @@ if (OperatingSystem.IsWindows())
 // On-screen watermark (officer / seat / time) while an officer is signed in.
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.Watermark.WatermarkService>();
+#if FACE_WINFORMS_LOCKER
+// Secret Ctrl+Shift+F11 on the desktop while the tamper siren sounds: stop it (administrator password).
+if (OperatingSystem.IsWindows())
+    builder.Services.AddHostedService<client.Services.FaceVerify.WinForms.SirenStopService>();
+#endif
 // Every blocked browser download attempt → one alert (reads the browsers' own History).
 if (OperatingSystem.IsWindows())
     builder.Services.AddHostedService<client.Services.Security.DownloadBlockAlertWatcher>();

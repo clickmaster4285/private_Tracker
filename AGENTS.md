@@ -3,6 +3,30 @@
 > **Last audited:** 2026-11-19
 > **Changelog:**
 >
+> - 2026-12-31: **Unlock delivery status (0.0.98, server + web + client).** The web shows whether an admin
+>   unlock reached the PC. Migration **134**: `screen_guard_locks.last_poll_at / delivered_at / applied_at`
+>   (old unlocked rows count as delivered). `GET /screen-guard/lock/:eventId` (the PC's 5 s check) stamps
+>   `last_poll_at`, and `delivered_at` the first time it answers "unlocked" — so it works with older PCs too.
+>   New DeviceAuth `POST /screen-guard/lock/:eventId/ack` (0.0.98: sent after the lock screen is removed) →
+>   `applied_at`. Locks carry `delivery` (pure `LockDelivery`): locked | sending | waiting_pc | delivered |
+>   applied, plus `pcName`, `pcLastSeenAt`. `status=active` now also lists unlocks of the last 24 h that are
+>   not delivered. Web `/screen-guard`: status line under every lock, a warning before unlocking a PC that is
+>   not in contact, 3 s refresh while an unlock is on its way. Restart API (**134**).
+>
+> - 2026-12-31: **Camera cover, earbuds and USB lock the PC; secret siren stop key; shift list on the gate
+>   (0.0.97, server + web + DlpService + client).** **Camera cover:** `CheckCameraBlocked` returned early when the
+>   tracker had no engine, which is always so since ScreenGuard runs in the vision host → a covered camera never
+>   locked. It now runs on the host's picture and raises PERSON_ALERT `camera_blocked` itself. **Earbuds** lock like
+>   the wristwatch (administrator unlock). **USB:** a storage device plugged in while USB is blocked →
+>   `UsbLockEvent` writes `vision\events\*.usb.json` (employee at the screen, not an administrator) → tracker takes
+>   screenshot + camera picture and locks (`USB_ALERT`, migration **133**); the service's `usb_plugged_in` alert has
+>   the same id (`POST /machines/self/alerts` accepts `id`), so the web shows one alert. **Stop siren:** secret Ctrl+Shift+F11 on the
+>   desktop, face lock, ScreenGuard lock and gate while `dlp\siren.on` is fresh; asks for a Windows administrator of
+>   the PC (pipe `StopSiren`, `LogonUser` in the service, works offline, 5 wrong tries → 5 min), snoozes 10 min,
+>   alert `siren_stopped`. **Gate:** "ON SHIFT NOW" / "NEXT SHIFT" panel (pipe `GateRoster`, from `ShiftStore`).
+>   Restart the API (**133**) BEFORE PCs get 0.0.97: an older API refuses USB_ALERT and makes no lock row for
+>   earbuds, so nobody could unlock those from the web.
+>
 > - 2026-12-21: **Lock screens never cut a sentence with "…" (client).** The banner's second line was one
 >   fixed-height line with `StringTrimming.EllipsisWord`, so long explanations ended in "…". `CiisLockSurface`
 >   now shows every text in full: a long banner explanation gets two balanced lines (title slightly smaller),

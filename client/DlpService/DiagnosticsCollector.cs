@@ -56,6 +56,10 @@ S 'Face lock steps per employee (last 30 lines each)'
 Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\face-lock.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Get-Content $_.FullName -Tail 30 }
 S 'Tracker start-up per employee (ready / ScreenGuard lines, last 15 each)'
 Get-ChildItem 'C:\Users\*\AppData\Local\AlphaAITracker\dotnetrunlog.txt' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.FullName)"; Select-String -Path $_.FullName -Pattern 'Tracker ready|ScreenGuard' | Select-Object -Last 15 | ForEach-Object { $_.Line } }
+S 'Trusted organisation certificates (LocalMachine Root) + Face Gate saved employee list'
+Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -match 'Fortinet|mkcert' } | ForEach-Object { "$($_.Thumbprint)  $($_.Subject)  until $($_.NotAfter)" }
+Get-ChildItem (Join-Path $env:ProgramFiles 'Alpha*\tls') -Recurse -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName -Tail 3 }
+$fg = Join-Path $vh 'dlp\face_gate_users.json'; if (Test-Path $fg) { 'face_gate_users.json: ' + (Get-Content $fg -Raw) } else { 'face_gate_users.json: not written yet' }
 S 'Lock screen shell settings (saved earlier values, per account SID)'
 $ls = Join-Path $vh 'dlp\lock_shell.json'; if (Test-Path $ls) { Get-Content $ls -Raw } else { 'none written yet' }
 Get-ChildItem Registry::HKEY_USERS -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object {

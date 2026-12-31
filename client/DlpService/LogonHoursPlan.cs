@@ -93,6 +93,13 @@ internal static class LogonHoursPlan
         return new OpenState(false, null, next, zone);
     }
 
+    /// <summary>Every window (not merged) that has not ended yet, earliest first — for showing people.</summary>
+    internal static List<(DateTimeOffset Start, DateTimeOffset End)> Upcoming(DateTimeOffset nowUtc, Shift shift, out TimeZoneInfo zone)
+    {
+        zone = ResolveZone(shift.Timezone);
+        return Windows(nowUtc, shift, zone, 0).Where(w => w.End > nowUtc && w.End > w.Start).OrderBy(w => w.Start).ToList();
+    }
+
     /// <summary>Sorted, with touching / overlapping windows joined.</summary>
     internal static List<(DateTimeOffset Start, DateTimeOffset End)> Merge(
         IEnumerable<(DateTimeOffset Start, DateTimeOffset End)> windows)

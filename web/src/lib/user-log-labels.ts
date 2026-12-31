@@ -25,6 +25,9 @@ export const TYPE_LABELS: Record<string, string> = {
   face_failed: 'Face check failed',
   guard_lock_capture: 'PC locked: phone / screen capture seen',
   guard_lock_camera_blocked: 'PC locked: camera blocked',
+  guard_lock_wristwatch: 'PC locked: wristwatch',
+  guard_lock_earbuds: 'PC locked: earbuds',
+  guard_lock_usb: 'PC locked: USB device',
   guard_lock_unknown_person: 'PC locked: unknown person',
   guard_lock_multiple_faces: 'PC locked: more than one face',
 };

@@ -62,6 +62,7 @@ internal sealed class FaceVerifyLockerForm : Form
         _surface.View.CenterTitle = "Preparing";
         _surface.View.CenterBody = "Starting the camera and face check.";
         Controls.Add(_surface);
+        SirenStopPanel.Attach(this);
 
         Load += async (_, _) => await OnLoadedAsync();
         FormClosing += OnFormClosing;

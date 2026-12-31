@@ -77,6 +77,7 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
         string json;
         byte[]? jpg = null;
         byte[]? screen = null;
+        byte[]? clean = null;
         try
         {
             json = await File.ReadAllTextAsync(jsonPath, ct).ConfigureAwait(false);
@@ -84,6 +85,8 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
             if (File.Exists(jpgPath)) jpg = await File.ReadAllBytesAsync(jpgPath, ct).ConfigureAwait(false);
             var screenPath = ScreenGuardPendingStore.ScreenPathFor(jsonPath);
             if (File.Exists(screenPath)) screen = await File.ReadAllBytesAsync(screenPath, ct).ConfigureAwait(false);
+            var cleanPath = ScreenGuardPendingStore.CleanPathFor(jsonPath);
+            if (File.Exists(cleanPath)) clean = await File.ReadAllBytesAsync(cleanPath, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             // Queued under a different employee on this Windows profile: our token would mis-attribute it.
             if (doc.RootElement.TryGetProperty("employeeId", out var e) && e.GetString() is { Length: > 0 } owner &&
@@ -113,6 +116,13 @@ public sealed class ScreenGuardSyncWorker : BackgroundService
             var file = new ByteArrayContent(screen);
             file.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
             content.Add(file, "screen", Path.GetFileName(ScreenGuardPendingStore.ScreenPathFor(jsonPath)));
+        }
+        if (clean is { Length: > 0 })
+        {
+            // Older servers ignore this part (best effort, like "screen").
+            var file = new ByteArrayContent(clean);
+            file.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+            content.Add(file, "clean", Path.GetFileName(ScreenGuardPendingStore.CleanPathFor(jsonPath)));
         }
 
         var url = _config.ServerUrl!.Trim().TrimEnd('/') + "/api/v1/screen-guard/events/upload";

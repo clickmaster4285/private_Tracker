@@ -40,6 +40,9 @@ public static class ScreenGuardPendingStore
     /// <summary>Desktop screenshot that rides with an event (sibling of the webcam .jpg).</summary>
     public static string ScreenPathFor(string jsonPath) => Path.ChangeExtension(jsonPath, ".screen.jpg");
 
+    /// <summary>Webcam picture without the detection drawings (evidence copy), when the event has one.</summary>
+    public static string CleanPathFor(string jsonPath) => Path.ChangeExtension(jsonPath, ".clean.jpg");
+
     // Set when an event is queued: the sync worker uploads at once instead of waiting for its next poll.
     private static readonly SemaphoreSlim Queued = new(0, 1);
 
@@ -82,6 +85,8 @@ public static class ScreenGuardPendingStore
                 File.WriteAllBytes(basePath + ".jpg", jpg);
             if (screenJpeg is { Length: > 0 })
                 File.WriteAllBytes(basePath + ".screen.jpg", screenJpeg);
+            if (ev.CleanJpeg is { Length: > 0 } clean)
+                File.WriteAllBytes(basePath + ".clean.jpg", clean);
             var tmp = basePath + ".json.tmp";
             File.WriteAllText(tmp, doc.ToJsonString());
             File.Move(tmp, basePath + ".json", overwrite: true);
@@ -108,6 +113,7 @@ public static class ScreenGuardPendingStore
         TryDelete(jsonPath);
         TryDelete(Path.ChangeExtension(jsonPath, ".jpg"));
         TryDelete(ScreenPathFor(jsonPath));
+        TryDelete(CleanPathFor(jsonPath));
     }
 
     public static void MoveToRejected(string jsonPath)
@@ -121,6 +127,8 @@ public static class ScreenGuardPendingStore
             if (File.Exists(jpg)) File.Move(jpg, Path.Combine(dir, Path.GetFileName(jpg)), overwrite: true);
             var screen = ScreenPathFor(jsonPath);
             if (File.Exists(screen)) File.Move(screen, Path.Combine(dir, Path.GetFileName(screen)), overwrite: true);
+            var clean = CleanPathFor(jsonPath);
+            if (File.Exists(clean)) File.Move(clean, Path.Combine(dir, Path.GetFileName(clean)), overwrite: true);
         }
         catch { Delete(jsonPath); }
     }

@@ -219,6 +219,15 @@ public static class ScreenGuardLockHost
         "camera_blocked" => ("YOUR CAMERA IS COVERED",
         "The camera cannot see anything. It is covered by a hand, tape, paper, a sticker or the "
             + "privacy shutter. Uncover the camera. It must see you at all times while you work.", "Camera Covered"),
+        "wristwatch" => ("WRISTWATCH DETECTED",
+        "This screen opened because a wristwatch or smartwatch was seen on you at this PC. "
+            + "Watches and smartwatches are not allowed at the PC. Take it off and keep it away from the desk.", "Watch Detected"),
+        "earbuds" => ("EARBUDS DETECTED",
+        "This screen opened because earbuds or a handsfree were seen on you at this PC. "
+            + "They are not allowed at the PC. Take them out and keep them away from the desk.", "Earbuds Detected"),
+        "usb" => ("USB DEVICE DETECTED",
+        "This screen opened because a USB storage device was plugged in to this PC. "
+            + "USB drives are not allowed. Unplug it and give it to your administrator.", "USB Detected"),
         "unknown_person" => ("UNAUTHORISED PERSON DETECTED",
         "This screen opened because the person in front of the camera is not the employee "
             + "signed in to this PC.", "Face Not Recognized"),
@@ -267,6 +276,7 @@ public static class ScreenGuardLockHost
             };
             v.CameraLabel = "Camera: " + Environment.UserName;
             Controls.Add(_surface);
+            if (primary) SirenStopPanel.Attach(this);
 
             FormClosing += (_, e) =>
             {

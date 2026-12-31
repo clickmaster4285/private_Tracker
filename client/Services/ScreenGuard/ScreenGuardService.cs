@@ -38,6 +38,7 @@ public sealed class ScreenGuardService : BackgroundService
     private DateTime _nextModelCheckUtc = DateTime.MinValue;
     private bool _modelsReady;
     private volatile string _liveStatus = "SCREENGUARD: waiting for login";
+    private GuardFrameReader? _guardIn;
     private DateTime _nextLockPollUtc = DateTime.MinValue;
     private DateTime _nextStandbyCheckUtc = DateTime.MinValue;
     private volatile bool _warmedUp;
@@ -73,6 +74,27 @@ public sealed class ScreenGuardService : BackgroundService
     /// </summary>
     public ScreenFrame? GetLiveFrame()
     {
+        // ScreenGuard runs in the vision host: show ITS analysed frame with the detection drawn on it.
+        if (_engine is null && GuardFrameReader.IsActive())
+        {
+            try
+            {
+                _guardIn ??= new GuardFrameReader();
+                if (_guardIn.TryRead(out var guardBgr) && guardBgr is not null)
+                {
+                    using (guardBgr)
+                    using (var gBgra = new Mat())
+                    {
+                        Cv2.CvtColor(guardBgr, gBgra, ColorConversionCodes.BGR2BGRA);
+                        var gBytes = new byte[gBgra.Rows * gBgra.Cols * 4];
+                        Marshal.Copy(gBgra.Data, gBytes, 0, gBytes.Length);
+                        return new ScreenFrame { Bgra = gBytes, Width = gBgra.Cols, Height = gBgra.Rows,
+                            TimestampMs = Environment.TickCount64 };
+                    }
+                }
+            }
+            catch { /* fall back to the plain webcam picture below */ }
+        }
         var frame = _webcam.GetLatestFrame();
         if (frame is null) return null;
         using var bgr = ToBgr(frame);
@@ -188,7 +210,17 @@ public sealed class ScreenGuardService : BackgroundService
             ScreenGuardLock.EnsureStandby();
         }
 
-        if (VisionHostEvents.ReadyFor(emp.EmployeeId))
+        var hostReady = VisionHostEvents.ReadyFor(emp.EmployeeId);
+        if (!hostReady)
+        {
+            // USB plug-ins come from the service, not from the camera: act on them in every mode.
+            var usbName = string.IsNullOrWhiteSpace(emp.Name) ? emp.EmployeeId : emp.Name.Trim();
+            foreach (var ev in VisionHostEvents.TakeNew(emp.EmployeeId, usbOnly: true))
+                HandleEngineEvent(ev, emp.EmployeeId, usbName, _config.ClientId,
+                    act: DateTimeOffset.UtcNow - ev.Timestamp < TimeSpan.FromSeconds(60));
+        }
+
+        if (hostReady)
         {
             if (_engine is not null) CloseSession("vision_host");
             if (!_hostMode)
@@ -203,6 +235,7 @@ public sealed class ScreenGuardService : BackgroundService
                 // Act only on fresh alerts (a lock for something a minute ago helps nobody); older
                 // ones (tracker just started) are still uploaded as evidence.
                 var fresh = DateTimeOffset.UtcNow - ev.Timestamp < TimeSpan.FromSeconds(60);
+                if (ev.Event != "USB_ALERT") _hostLast = ev;
                 HandleEngineEvent(ev, emp.EmployeeId, name, _config.ClientId, act: fresh);
             }
             var hostFrame = _webcam.GetLatestFrame();
@@ -210,7 +243,7 @@ public sealed class ScreenGuardService : BackgroundService
             {
                 _lastFrameTs = hostFrame.TimestampMs;
                 using var hostBgr = ToBgr(hostFrame);
-                if (CheckCameraBlocked(hostBgr, FaceVerifyYield.ShouldYield)) return 500;
+                if (CheckCameraBlocked(hostBgr, FaceVerifyYield.ShouldYield, emp.EmployeeId, name)) return 300;
             }
             return 300;
         }
@@ -286,7 +319,7 @@ public sealed class ScreenGuardService : BackgroundService
 
         // Camera covered (hand / tape / paper on the lens): lock at once, only an admin unlocks.
         // Checked before the face-lock pause and the phone check - a covered camera blinds both.
-        if (CheckCameraBlocked(bgr, yielding))
+        if (CheckCameraBlocked(bgr, yielding, emp.EmployeeId, emp.Name ?? ""))
             return 500;
 
         // ScreenGuard runs 24/7: it keeps detecting phones / people through the face lock and the
@@ -324,16 +357,16 @@ public sealed class ScreenGuardService : BackgroundService
         return Math.Max(Math.Max(50, minRest), intervalMs - spent);
     }
 
-    /// <summary>Primary-monitor screenshot as JPEG (≤ 1600 px wide, q75), or null when capture fails.</summary>
+    /// <summary>Primary-monitor screenshot as JPEG (≤ 1920 px wide, q90), or null when capture fails.</summary>
     private byte[]? CaptureDesktopJpeg()
     {
         try
         {
             var capture = _services.GetService(typeof(ScreenCaptureService)) as ScreenCaptureService;
-            var frame = capture?.CaptureStill(1600);
+            var frame = capture?.CaptureStill(1920); // evidence: full HD (was 1600)
             if (frame is null || frame.Width <= 0 || frame.Height <= 0) return null;
             using var bgr = ToBgr(frame);
-            Cv2.ImEncode(".jpg", bgr, out var jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 75));
+            Cv2.ImEncode(".jpg", bgr, out var jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 90)); // was 75
             return jpeg;
         }
         catch (Exception ex)
@@ -538,9 +571,11 @@ public sealed class ScreenGuardService : BackgroundService
     /// of that: PERSON_ALERT reason "camera_blocked" -> ScreenGuard lock (admin unlock) + alert with
     /// the picture and the desktop. Fires once; re-arms when the camera sees again.
     /// </summary>
-    private bool CheckCameraBlocked(Mat bgr, bool faceLockOpen)
+    private bool CheckCameraBlocked(Mat bgr, bool faceLockOpen, string employeeId, string employeeName)
     {
-        if (!_config.ScreenGuardLockOnCameraBlocked || _engine is null) return false;
+        // In vision-host mode this process has no engine of its own (_engine is null): the check must
+        // still run, on the host's picture. It silently did nothing there before 0.0.97.
+        if (!_config.ScreenGuardLockOnCameraBlocked || (_engine is null && !_hostMode)) return false;
         double mean, detail;
         try
         {
@@ -582,16 +617,74 @@ public sealed class ScreenGuardService : BackgroundService
 
         _blockedArmed = false;
         byte[]? jpeg = null;
-        try { Cv2.ImEncode(".jpg", bgr, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 85)); }
+        try { Cv2.ImEncode(".jpg", bgr, out jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 92)); }
         catch { /* the alert still goes out without the picture */ }
         _logger.LogWarning("ScreenGuard: camera covered (brightness {Mean:F0}, detail {Detail:F1}) - locking the PC", mean, detail);
-        _engine.Session.LogPersonAlert("camera_blocked", 0, "", 0, jpeg, new Dictionary<string, double>
+        var coveredS = (DateTime.UtcNow - _coveredSinceUtc.Value).TotalSeconds;
+        if (_engine is not null)
         {
-            ["brightness"] = mean,
-            ["detail"] = detail,
-            ["covered_s"] = (DateTime.UtcNow - _coveredSinceUtc.Value).TotalSeconds,
-        });
+            _engine.Session.LogPersonAlert("camera_blocked", 0, "", 0, jpeg, new Dictionary<string, double>
+            {
+                ["brightness"] = mean,
+                ["detail"] = detail,
+                ["covered_s"] = coveredS,
+            });
+            return true;
+        }
+        HandleEngineEvent(CameraBlockedEvent(_hostLast, jpeg, mean, detail, coveredS),
+            employeeId, employeeName, _config.ClientId, act: true);
         return true;
+    }
+
+    /// <summary>Newest event of the vision host's session (its session id and presence totals).</summary>
+    private SgEvent? _hostLast;
+    private static readonly string FallbackSessionId = Guid.NewGuid().ToString();
+
+    /// <summary>
+    /// Same event as SgSessionTracker.LogPersonAlert("camera_blocked"), for the vision-host mode. It joins
+    /// the host's session with that session's own totals, so the web's presence figures stay right.
+    /// </summary>
+    internal static SgEvent CameraBlockedEvent(SgEvent? hostLast, byte[]? jpeg, double mean, double detail, double coveredS) => new()
+    {
+        SessionId = hostLast?.SessionId is { Length: > 0 } sid ? sid : FallbackSessionId,
+        Event = "PERSON_ALERT",
+        PersonId = "UNKNOWN",
+        FrontS = 0,
+        PresentTotalS = hostLast?.PresentTotalS ?? 0,
+        AbsentTotalS = hostLast?.AbsentTotalS ?? 0,
+        SnapshotJpeg = jpeg,
+        Payload = new System.Text.Json.Nodes.JsonObject
+        {
+            ["reason"] = "camera_blocked",
+            ["face_count"] = 0,
+            ["person_id"] = "UNKNOWN",
+            ["brightness"] = Math.Round(mean, 2),
+            ["detail"] = Math.Round(detail, 2),
+            ["covered_s"] = Math.Round(coveredS, 2),
+        },
+    };
+
+    /// <summary>Lock screen reason for an alert that locks the PC (administrator unlock).</summary>
+    internal static string LockReasonFor(SgEvent ev) => ev.Event switch
+    {
+        "PERSON_ALERT" => ev.Payload["reason"]?.ToString() ?? "multiple_persons",
+        "WRISTWATCH_ALERT" => "wristwatch",
+        "EARBUDS_ALERT" => "earbuds",
+        "USB_ALERT" => "usb",
+        _ => "capture",
+    };
+
+    /// <summary>The newest webcam picture as JPEG (evidence for an alert the camera did not raise).</summary>
+    private byte[]? LatestWebcamJpeg()
+    {
+        try
+        {
+            if (_webcam.GetLatestFrame() is not { } f) return null;
+            using var bgr = ToBgr(f);
+            Cv2.ImEncode(".jpg", bgr, out var jpeg, new ImageEncodingParam(ImwriteFlags.JpegQuality, 92));
+            return jpeg;
+        }
+        catch { return null; }
     }
 
     /// <summary>
@@ -610,14 +703,12 @@ public sealed class ScreenGuardService : BackgroundService
                 EmployeeId = employeeId,
                 LockedAt = ev.Timestamp,
                 CaptureProb = ev.CaptureProb,
-                Reason = ev.Event == "PERSON_ALERT"
-                    ? ev.Payload["reason"]?.ToString() ?? "multiple_persons"
-                    : "capture",
+                Reason = LockReasonFor(ev),
             });
             ScreenGuardLock.LaunchWindow();
             _nextLockPollUtc = DateTime.UtcNow.AddSeconds(10);
             _logger.LogWarning("ScreenGuard: {What} (p={P}) — PC locked until an administrator unlocks it (ref {Id})",
-                ev.Event == "PERSON_ALERT" ? ev.Payload["reason"]?.ToString() : "screen capture", ev.CaptureProb, ev.Id);
+                LockReasonFor(ev), ev.CaptureProb, ev.Id);
         }
         catch (Exception ex)
         {
@@ -664,11 +755,38 @@ public sealed class ScreenGuardService : BackgroundService
                 ScreenGuardLock.Clear(); // the lock window turns into the admin's unlock message, then closes
                 ScreenGuardLock.LaunchWindow(); // shows the message if the lock window was not running
                 _logger.LogInformation("ScreenGuard: PC unlocked by an administrator (ref {Id})", state.EventId);
+                _ = ConfirmUnlockAsync(baseUrl, deviceToken, state.EventId);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "ScreenGuard: lock status check failed (offline?) — staying locked");
+        }
+    }
+
+    /// <summary>
+    /// Tell the server the lock screen is gone, so the web shows "Unlocked on the PC". Best effort
+    /// (3 tries): without it the web still shows "Delivered" from the answer this PC just received.
+    /// An older server answers 404 / 405 and is not asked again.
+    /// </summary>
+    private async Task ConfirmUnlockAsync(string baseUrl, string deviceToken, string eventId)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/v1/screen-guard/lock/{eventId}/ack");
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Device", deviceToken);
+                ClientIdentityHeaders.Apply(req);
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var resp = await _http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode || (int)resp.StatusCode is >= 400 and < 500) return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "ScreenGuard: unlock confirmation not sent (try {Try})", attempt + 1);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         }
     }
 
@@ -706,14 +824,15 @@ public sealed class ScreenGuardService : BackgroundService
     {
         byte[]? screen = null;
         if (!act) { /* older event (tracker just started): upload only */ }
-        else if (ev.Event is "WRISTWATCH_ALERT" or "EARBUDS_ALERT")
+        else if (ev.Event is "WRISTWATCH_ALERT" or "EARBUDS_ALERT" or "USB_ALERT")
         {
-            // Office policy: no watch / earbuds at the PC. Alert only (no lock, no face lock):
-            // the camera picture + the desktop go to the server like a capture alert.
+            // Office policy: no watch, no earbuds, no USB stick at the PC. Desktop picture first
+            // (before the lock covers it), then the administrator-unlock screen, like a phone.
             screen = CaptureDesktopJpeg();
-            _logger.LogWarning("ScreenGuard: {What} seen on the employee at the PC (conf {Conf}) — alert sent",
-                ev.Event == "WRISTWATCH_ALERT" ? "wristwatch / smartwatch" : "earbuds / handsfree",
+            ev.SnapshotJpeg ??= LatestWebcamJpeg(); // a USB alert comes without a camera picture
+            _logger.LogWarning("ScreenGuard: {What} at the PC (conf {Conf}) — locking", LockReasonFor(ev),
                 ev.Payload["conf"]?.ToJsonString());
+            TryLockOnAlert(ev, employeeId);
         }
         else if (ev.Event is "CAPTURE_ALERT" or "PERSON_ALERT")
         {

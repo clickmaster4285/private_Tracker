@@ -6,6 +6,7 @@ package handlers
 import (
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 )
@@ -27,6 +28,9 @@ func (h *MachineHandler) UploadDiagnostics(c echo.Context) error {
 	if req.Report == "" {
 		return apiErr(c, http.StatusBadRequest, "Empty report")
 	}
+	// PostgreSQL TEXT cannot hold a zero byte; Windows tools (certutil, setup logs) write UTF-16
+	// files whose bytes show up as \x00 when a script reads them. Drop them instead of a 500.
+	req.Report = strings.ToValidUTF8(strings.ReplaceAll(req.Report, "\x00", ""), "?")
 	if len(req.Report) > maxDiagnosticsReport {
 		req.Report = req.Report[:maxDiagnosticsReport] + "\n…(truncated)"
 	}

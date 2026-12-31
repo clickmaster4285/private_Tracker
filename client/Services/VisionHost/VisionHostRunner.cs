@@ -100,7 +100,8 @@ internal static class VisionHostRunner
                         continue;
                     }
                     openFails = 0;
-                    Log($"camera opened {(int)cam.Get(VideoCaptureProperties.FrameWidth)}x{(int)cam.Get(VideoCaptureProperties.FrameHeight)}");
+                    Log($"camera opened {(int)cam.Get(VideoCaptureProperties.FrameWidth)}x{(int)cam.Get(VideoCaptureProperties.FrameHeight)}"
+                        + $" @ {cam.Get(VideoCaptureProperties.Fps):0.#} fps, format {FourCcText(cam.Get(VideoCaptureProperties.FourCC))}");
                 }
 
                 var sw = Stopwatch.StartNew();
@@ -151,21 +152,51 @@ internal static class VisionHostRunner
         error = "";
         try
         {
-            var cam = new VideoCapture(0, VideoCaptureAPIs.DSHOW);
-            if (!cam.IsOpened()) { cam.Dispose(); cam = new VideoCapture(0); }
-            if (!cam.IsOpened()) { cam.Dispose(); error = "Could not open webcam device 0"; return null; }
             var w = cfg.WebcamWidth > 0 ? cfg.WebcamWidth : 1280;
             var h = cfg.WebcamHeight > 0 ? cfg.WebcamHeight : 720;
-            cam.Set(VideoCaptureProperties.FrameWidth, w);
-            cam.Set(VideoCaptureProperties.FrameHeight, h);
-            using var probe = new Mat();
-            for (var i = 0; i < 10; i++)
-                if (cam.Read(probe) && !probe.Empty()) return cam;
-            cam.Dispose();
+            // Above 720p most webcams give full speed only in MJPG (uncompressed drops to ~5 fps);
+            // try it first and fall back to the driver's default format if it gives no picture.
+            var cam = TryOpen(w, h, mjpg: w * h > 1280 * 720) ?? TryOpen(w, h, mjpg: false);
+            if (cam != null) return cam;
             error = "camera opened but delivered no picture";
             return null;
         }
         catch (Exception ex) { error = ex.Message; return null; }
+    }
+
+    private static VideoCapture? TryOpen(int w, int h, bool mjpg)
+    {
+        var cam = new VideoCapture(0, VideoCaptureAPIs.DSHOW);
+        if (!cam.IsOpened()) { cam.Dispose(); cam = new VideoCapture(0); }
+        if (!cam.IsOpened()) { cam.Dispose(); throw new InvalidOperationException("Could not open webcam device 0"); }
+        if (mjpg) cam.Set(VideoCaptureProperties.FourCC, VideoWriter.FourCC('M', 'J', 'P', 'G'));
+        cam.Set(VideoCaptureProperties.FrameWidth, w);
+        cam.Set(VideoCaptureProperties.FrameHeight, h);
+        ImproveExposure(cam);
+        using var probe = new Mat();
+        for (var i = 0; i < 10; i++)
+            if (cam.Read(probe) && !probe.Empty()) return cam;
+        cam.Dispose();
+        return null;
+    }
+
+    /// <summary>
+    /// Picture quality only: automatic exposure + backlight compensation, so a person sitting in
+    /// front of a bright window is not a dark shape. Brightness is NOT forced up (that washes a
+    /// backlit picture out further). Drivers that do not support a property simply ignore it.
+    /// </summary>
+    private static void ImproveExposure(VideoCapture cam)
+    {
+        try { cam.Set(VideoCaptureProperties.AutoExposure, 0.75); } catch { }  // DirectShow: 0.75 = auto
+        try { cam.Set(VideoCaptureProperties.BackLight, 1); } catch { }       // backlight compensation on
+    }
+
+    private static string FourCcText(double v)
+    {
+        var n = (int)v;
+        if (n <= 0) return "default";
+        var c = new[] { (char)(n & 0xFF), (char)((n >> 8) & 0xFF), (char)((n >> 16) & 0xFF), (char)((n >> 24) & 0xFF) };
+        return c.All(ch => ch >= ' ' && ch < 127) ? new string(c) : n.ToString();
     }
 
     private static bool ParentAlive(int pid)

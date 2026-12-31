@@ -63,6 +63,16 @@ internal static class FaceGate
 
     private static readonly object Gate = new();
     private static Dictionary<string, string> _employeeUsers = new(StringComparer.OrdinalIgnoreCase); // employeeId → windows user
+    private static bool _usersFromServer;   // _employeeUsers came from a server answer in this run
+    private static bool _savedUsersTried;   // the saved copy was read once (offline start)
+
+    /// <summary>
+    /// Last employee → Windows account list the server sent for this PC. Lets the gate open a profile
+    /// while the network is down right after a restart / service update (the list used to live in
+    /// memory only, so offline every face match was refused). SYSTEM-owned; the server's next answer
+    /// always replaces it, so an employee removed on the web loses access at the next sync.
+    /// </summary>
+    internal static string UsersPath => Path.Combine(DlpDataPaths.DlpRoot, "face_gate_users.json");
     private static string? _authorizedUser;          // recognised by face, not signed in yet
     private static DateTimeOffset _authorizedAt;
     private static DateTimeOffset _adminWindowUntil; // Ctrl+Shift+F12: normal sign-in for admins
@@ -103,11 +113,18 @@ internal static class FaceGate
     /// <summary>Apply the web switch + the employees assigned to this PC.</summary>
     internal static void Apply(bool enabled, IEnumerable<(string EmployeeId, string WindowsUser)> employees, ILogger log)
     {
+        Dictionary<string, string> map;
+        bool listChanged;
         lock (Gate)
         {
-            _employeeUsers = employees.Where(e => e.WindowsUser.Length > 0)
+            map = employees.Where(e => e.WindowsUser.Length > 0)
                 .GroupBy(e => e.EmployeeId).ToDictionary(g => g.Key, g => g.First().WindowsUser, StringComparer.OrdinalIgnoreCase);
+            listChanged = !_usersFromServer || !SameUsers(map, _employeeUsers);
+            _employeeUsers = map;
+            _usersFromServer = true;
+            _savedUsersTried = true;
         }
+        if (listChanged) SaveUsers(map, log);
 
         if (enabled)
         {
@@ -251,9 +268,24 @@ internal static class FaceGate
     {
         if (!Enabled) return new { ok = false, error = "face_gate_off" };
         string? user;
-        lock (Gate) _employeeUsers.TryGetValue(employeeId, out user);
+        bool fromServer;
+        lock (Gate)
+        {
+            if (UseSavedUsers())
+                log.LogWarning("Face Gate: no server answer yet — using the saved employee list ({Count} employee(s))", _employeeUsers.Count);
+            _employeeUsers.TryGetValue(employeeId, out user);
+            fromServer = _usersFromServer;
+        }
         if (string.IsNullOrEmpty(user))
-            return new { ok = false, error = "employee_not_assigned_to_this_pc" };
+        {
+            var message = fromServer
+                ? "You are not assigned to this PC. Ask your administrator to assign you on the web."
+                : "This PC has not received its employee list from the server yet. Connect the network once, or ask the administrator (Ctrl + Shift + F12).";
+            if (ShouldLogRefusal(employeeId + "|not_assigned", DateTimeOffset.UtcNow))
+                log.LogWarning("Face Gate: recognised {Employee} but no Windows account is known for them on this PC (server list received: {FromServer})",
+                    employeeId, fromServer);
+            return new { ok = false, error = "employee_not_assigned_to_this_pc", message };
+        }
 
         // Restrictions removed on the web for this employee on this PC ("Remove restrictions"):
         // no shift check and no reservation for them — their sign-in hours are lifted too.
@@ -312,6 +344,95 @@ internal static class FaceGate
             SessionGuardEnforcer.LogoffSession(callerSession);
         });
         return new { ok = true, user };
+    }
+
+    /// <summary>Started without network: use the list the server sent last time. Call inside the lock;
+    /// true only when the saved list was taken over just now.</summary>
+    private static bool UseSavedUsers()
+    {
+        if (_usersFromServer || _savedUsersTried) return false;
+        _savedUsersTried = true;
+        var saved = LoadUsers();
+        if (saved.Count == 0) return false;
+        _employeeUsers = saved;
+        return true;
+    }
+
+    /// <summary>Employees assigned to this PC (server list, or the saved one while offline).</summary>
+    internal static List<string> AssignedEmployeeIds()
+    {
+        lock (Gate)
+        {
+            UseSavedUsers();
+            return _employeeUsers.Keys.ToList();
+        }
+    }
+
+    private static bool SameUsers(Dictionary<string, string> a, Dictionary<string, string> b) =>
+        a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out var v) && string.Equals(v, kv.Value, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Pure: <c>{"employees":[{"employeeId":"…","windowsUser":"…"}]}</c> → map (bad entries skipped).</summary>
+    internal static Dictionary<string, string> ParseUsers(string json)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object
+            || !doc.RootElement.TryGetProperty("employees", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return map;
+        foreach (var e in arr.EnumerateArray())
+        {
+            if (e.ValueKind != JsonValueKind.Object) continue;
+            var id = e.TryGetProperty("employeeId", out var i) && i.ValueKind == JsonValueKind.String ? (i.GetString() ?? "").Trim() : "";
+            var user = e.TryGetProperty("windowsUser", out var u) && u.ValueKind == JsonValueKind.String ? (u.GetString() ?? "").Trim() : "";
+            if (id.Length > 0 && user.Length > 0) map.TryAdd(id, user);
+        }
+        return map;
+    }
+
+    internal static string SerializeUsers(Dictionary<string, string> map, DateTimeOffset at) =>
+        JsonSerializer.Serialize(new
+        {
+            savedAt = at.ToString("o"),
+            employees = map.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new { employeeId = kv.Key, windowsUser = kv.Value }),
+        });
+
+    private static Dictionary<string, string> LoadUsers()
+    {
+        try
+        {
+            // Only a file the service wrote (SYSTEM / Administrators owner, no link) is believed.
+            if (!TrackingStop.IsTrusted(UsersPath)) return new(StringComparer.OrdinalIgnoreCase);
+            return ParseUsers(File.ReadAllText(UsersPath));
+        }
+        catch { return new(StringComparer.OrdinalIgnoreCase); }
+    }
+
+    private static void SaveUsers(Dictionary<string, string> map, ILogger log)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string? tmp = null;
+        try
+        {
+            Directory.CreateDirectory(DlpDataPaths.DlpRoot);
+            tmp = UsersPath + ".tmp";
+            File.WriteAllText(tmp, SerializeUsers(map, DateTimeOffset.UtcNow));
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var sec = new FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.SetOwner(system);
+            sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            new FileInfo(tmp).SetAccessControl(sec);
+            File.Move(tmp, UsersPath, overwrite: true);
+            tmp = null;
+        }
+        catch (Exception ex) { log.LogDebug(ex, "Face Gate: employee list not saved (retried next sync)"); }
+        finally
+        {
+            if (tmp != null) { try { File.Delete(tmp); } catch { /* ignore */ } }
+        }
     }
 
     /// <summary>Ctrl+Shift+F12: show the normal Windows sign-in once (admin / IT).</summary>
@@ -478,6 +599,7 @@ internal static class FaceGate
         if (string.IsNullOrWhiteSpace(windowsUser)) return null;
         lock (Gate)
         {
+            UseSavedUsers();
             foreach (var (emp, user) in _employeeUsers)
             {
                 var plain = user.Contains('\\') ? user[(user.LastIndexOf('\\') + 1)..] : user;

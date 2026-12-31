@@ -21,6 +21,8 @@ public sealed class SgEvent
     public JsonObject Payload { get; init; } = new();
     /// <summary>Annotated JPEG for CAPTURE_ALERT (null for the other events).</summary>
     public byte[]? SnapshotJpeg { get; set; }
+    /// <summary>The same picture WITHOUT the detection drawings (evidence copy), when available.</summary>
+    public byte[]? CleanJpeg { get; set; }
 }
 
 /// <summary>
@@ -96,9 +98,29 @@ public sealed class SgSessionTracker
             CaptureProb = prob,
             Payload = ev,
             SnapshotJpeg = snapshot,
+            CleanJpeg = snapshot is { Length: > 0 } ? EncodeClean() : null,
         };
         _onEvent?.Invoke(sgEvent);
         return sgEvent;
+    }
+
+    /// <summary>
+    /// The engine's frame being analysed right now, before any drawing (set by SgEngine.ProcessFrame
+    /// around its alert checks, null otherwise). Not owned here.
+    /// </summary>
+    internal OpenCvSharp.Mat? CleanFrame { get; set; }
+
+    private byte[]? EncodeClean()
+    {
+        try
+        {
+            var f = CleanFrame;
+            if (f is null || f.IsDisposed || f.Empty()) return null;
+            OpenCvSharp.Cv2.ImEncode(".jpg", f, out var jpeg,
+                new OpenCvSharp.ImageEncodingParam(OpenCvSharp.ImwriteFlags.JpegQuality, 92));
+            return jpeg;
+        }
+        catch { return null; } // the alert still goes out with its annotated picture
     }
 
     private void CloseSegment(string nowIso)

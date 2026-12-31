@@ -45,7 +45,7 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
         key: 'usbBlock',
         label: 'Block USB drives',
         what: 'Stops copying files to or from USB pen drives and external hard disks.',
-        on: 'USB drives do not open. Mouse, keyboard and headset still work.',
+        on: 'USB drives do not open, and plugging one in locks the PC until an administrator unlocks it. Mouse, keyboard and headset still work.',
         off: 'USB drives work normally.',
       },
       {
@@ -186,14 +186,14 @@ const SECTIONS: { title: string; hint: string; flags: FlagDef[] }[] = [
         key: 'screenguardWatch',
         label: 'Detect wristwatch / smartwatch',
         what: 'ScreenGuard also looks for a wristwatch or smartwatch on the employee at the PC.',
-        on: 'A watch seen on the employee raises an alert with a camera photo and a screenshot. The PC is not locked.',
+        on: 'A watch seen on the employee locks the PC until an administrator unlocks it, and raises an alert with a camera photo and a screenshot.',
         off: 'Watches are ignored.',
       },
       {
         key: 'screenguardEarbuds',
         label: 'Detect earbuds / handsfree',
         what: "ScreenGuard also looks for earbuds or a handsfree in the employee's ears at the PC.",
-        on: 'Earbuds seen on the employee raise an alert with a camera photo and a screenshot. The PC is not locked.',
+        on: 'Earbuds seen on the employee lock the PC until an administrator unlocks it, and raise an alert with a camera photo and a screenshot.',
         off: 'Earbuds and handsfree are ignored.',
       },
       {

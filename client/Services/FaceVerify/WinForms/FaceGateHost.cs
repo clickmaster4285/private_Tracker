@@ -137,6 +137,45 @@ internal sealed class FaceGateForm : Form
 
         KeyDown += OnKeyDown;
         Shown += (_, _) => new Thread(Loop) { IsBackground = true, Name = "face-gate" }.Start();
+        Shown += (_, _) => new Thread(RosterLoop) { IsBackground = true, Name = "gate-roster" }.Start();
+        SirenStopPanel.Attach(this);
+    }
+
+    private sealed record RosterReply(bool Ok, List<RosterRow>? Employees);
+    internal sealed record RosterRow(string EmployeeId, string Shift, bool OnNow, string Time, string Day);
+
+    /// <summary>"On shift now" panel, refreshed every 10 s from the service (its own shift store, so offline too).</summary>
+    private void RosterLoop()
+    {
+        while (!_stop)
+        {
+            try
+            {
+                var (ok, body) = DlpPipeClient.SendAsync(new { op = "GateRoster" },
+                    connectTimeoutMs: 3_000, responseTimeoutMs: 5_000).GetAwaiter().GetResult();
+                if (ok && JsonSerializer.Deserialize<RosterReply>(body, Json) is { Ok: true } reply)
+                {
+                    var rows = reply.Employees ?? new List<RosterRow>();
+                    BeginInvokeSafe(() =>
+                    {
+                        FillRoster(_surface.View, rows, _names);
+                        _surface.Invalidate();
+                    });
+                }
+            }
+            catch (Exception ex) { Console.Error.WriteLine("[gate] shift list: " + ex.Message); }
+            for (var i = 0; i < 20 && !_stop; i++) Thread.Sleep(500);
+        }
+    }
+
+    internal static void FillRoster(CiisLockView v, IReadOnlyList<RosterRow> rows, IReadOnlyDictionary<string, string> names)
+    {
+        v.RosterTitle = rows.Count == 0 || rows[0].OnNow ? "ON SHIFT NOW" : "NEXT SHIFT";
+        v.RosterEmpty = "No shift is planned for the employees of this PC.";
+        v.Roster = rows.Select(r => (
+            names.TryGetValue(r.EmployeeId, out var n) ? n : r.EmployeeId,
+            r.Shift.Length > 0 ? $"{r.EmployeeId}  •  {r.Shift}" : r.EmployeeId,
+            r.OnNow || r.Day == "today" ? r.Time : char.ToUpperInvariant(r.Day[0]) + r.Day[1..] + ", " + r.Time)).ToList();
     }
 
     // The gate is the session's shell: it must not be closed by the user (Alt+F4 etc.).

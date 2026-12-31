@@ -11,7 +11,7 @@ import (
 	"github.com/alpha-ai-tracker/server/internal/repository"
 )
 
-func TestScreenGuardWearableAlertsAreInboxAlertsWithoutLock(t *testing.T) {
+func TestScreenGuardWearableAlerts(t *testing.T) {
 	for _, tc := range []struct {
 		event, wantType, wantText string
 	}{
@@ -28,16 +28,32 @@ func TestScreenGuardWearableAlertsAreInboxAlertsWithoutLock(t *testing.T) {
 		if tc.event == "EARBUDS_ALERT" {
 			conf = 0.64
 		}
-		payload, _ := json.Marshal(map[string]any{"conf": conf, "count": 1, "lock": true,
+		// Alert without lock (older PCs / lock off): plain alert text, no lock.
+		payload, _ := json.Marshal(map[string]any{"conf": conf, "count": 1,
 			"boxes": [][]float64{{1, 2, 3, 4, conf}}, "stats": map[string]any{}})
 		ev := &repository.ScreenGuardEvent{EventType: tc.event, Payload: payload}
 		if isLockingAlert(ev) {
-			t.Fatalf("%s must never lock", tc.event)
+			t.Fatalf("%s without lock flag must not lock", tc.event)
 		}
 		typ, sev, note := screenGuardAlertText(ev)
 		if typ != tc.wantType || sev != "high" || note != tc.wantText {
 			t.Fatalf("%s → %q %q %q", tc.event, typ, sev, note)
 		}
+	}
+	// Watch, earbuds and USB lock the PC when the PC says so, and the inbox text says it was locked.
+	lockPayload, _ := json.Marshal(map[string]any{"conf": 0.87, "count": 1, "lock": true, "device": "Kingston"})
+	for _, event := range []string{"WRISTWATCH_ALERT", "EARBUDS_ALERT", "USB_ALERT"} {
+		ev := &repository.ScreenGuardEvent{EventType: event, Payload: lockPayload}
+		if !isLockingAlert(ev) {
+			t.Fatalf("%s with lock=true must lock", event)
+		}
+		if _, _, note := screenGuardAlertText(ev); !strings.Contains(note, "was locked") {
+			t.Fatalf("%s lock text: %q", event, note)
+		}
+	}
+	// A presence event never locks, whatever its payload says.
+	if isLockingAlert(&repository.ScreenGuardEvent{EventType: "PERSON_ABSENT", Payload: lockPayload}) {
+		t.Fatal("PERSON_ABSENT must never lock")
 	}
 	// Without a confidence the sentence has no "% sure".
 	ev := &repository.ScreenGuardEvent{EventType: "WRISTWATCH_ALERT", Payload: json.RawMessage(`{}`)}
