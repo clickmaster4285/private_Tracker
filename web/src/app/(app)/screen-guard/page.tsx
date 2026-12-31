@@ -226,37 +226,37 @@ function DeliveryStatus({ lock: l }: { lock: ScreenGuardLock }) {
     const stale = !l.lastPollAt || Date.now() - Date.parse(l.lastPollAt) > 45_000;
     if (!stale) return null;
     return (
-      <div className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
-        <WifiOff className="w-3.5 h-3.5 shrink-0" />
+      <div className="flex items-start gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+        <WifiOff className="mt-px w-3.5 h-3.5 shrink-0" />
         {pc} is not in contact{last ? ` (last ${last})` : ''}. An unlock will wait until it reconnects.
       </div>
     );
   }
   if (l.delivery === 'applied')
     return (
-      <div className="flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+      <div className="flex items-start gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="mt-px w-3.5 h-3.5 shrink-0" />
         Unlocked on {pc} at {fmtClock(l.appliedAt)}
       </div>
     );
   if (l.delivery === 'delivered')
     return (
-      <div className="flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+      <div className="flex items-start gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+        <CheckCircle2 className="mt-px w-3.5 h-3.5 shrink-0" />
         Delivered to {pc} at {fmtClock(l.deliveredAt)}
       </div>
     );
   if (l.delivery === 'sending')
     return (
-      <div className="flex items-center gap-1 text-xs font-medium text-sky-700 dark:text-sky-400">
-        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+      <div className="flex items-start gap-1 text-xs font-medium text-sky-700 dark:text-sky-400">
+        <Loader2 className="mt-px w-3.5 h-3.5 shrink-0 animate-spin" />
         Sending to {pc}. It arrives within a few seconds.
       </div>
     );
   const last = lastContact(l);
   return (
-    <div className="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
+    <div className="flex items-start gap-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+      <WifiOff className="mt-px w-3.5 h-3.5 shrink-0" />
       Not delivered: {pc} is offline{last ? ` since ${last}` : ''}. It unlocks when it reconnects.
     </div>
   );
